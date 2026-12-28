@@ -102,6 +102,28 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Zero-allocation cosine similarity directly against raw little-endian f32 bytes.
+#[inline]
+pub fn cosine_similarity_le_bytes(query: &[f32], query_norm: f32, bytes: &[u8]) -> f32 {
+    if query_norm == 0.0 || bytes.len() != query.len() * 4 {
+        return 0.0;
+    }
+    let mut dot = 0.0_f32;
+    let mut nb = 0.0_f32;
+    for (i, &a) in query.iter().enumerate() {
+        let off = i * 4;
+        let b = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        dot += a * b;
+        nb += b * b;
+    }
+    let denom = query_norm * nb.sqrt();
+    if denom == 0.0 {
+        0.0
+    } else {
+        dot / denom
+    }
+}
+
 /// Compute index & vector projection mutations for a row insert/update/delete.
 pub fn emit_row_index_edits(
     cat: &TableCatalogEntry,
@@ -212,11 +234,11 @@ pub fn transactional_vector_search(
 ) -> Result<Vec<VectorHit>, String> {
     let prefix = vector_proj_prefix(&cat.name, col);
     let entries = store.scan_prefix(&prefix, branch)?;
+    let q_norm = query_vec.iter().map(|&x| x * x).sum::<f32>().sqrt();
     let mut scored: Vec<(f32, Vec<u8>)> = Vec::with_capacity(entries.len());
     for (k, v_bytes) in entries {
         if let Some(pk) = k.strip_prefix(prefix.as_slice()) {
-            let vec = decode_f32_slice(&v_bytes);
-            let sim = cosine_similarity(query_vec, &vec);
+            let sim = cosine_similarity_le_bytes(query_vec, q_norm, &v_bytes);
             scored.push((sim, pk.to_vec()));
         }
     }

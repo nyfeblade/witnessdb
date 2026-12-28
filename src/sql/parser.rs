@@ -195,6 +195,70 @@ impl Parser {
                 let keep_history = self.eat_kw("KEEP_HISTORY");
                 Ok(SqlStmt::VacuumGc { keep_history })
             }
+            "SEARCH" => {
+                self.next();
+                let _ = self.eat_kw("BM25");
+                let query = self.expect_string()?;
+                let limit = if self.eat_kw("LIMIT") {
+                    self.parse_i64()?.max(1) as usize
+                } else {
+                    10
+                };
+                Ok(SqlStmt::SearchBm25 { query, limit })
+            }
+            "WITNESS" => {
+                self.next();
+                let entity = match self.peek() {
+                    SqlTok::Str(_) => self.expect_string()?,
+                    _ => self.expect_ident()?,
+                };
+                let attribute = if *self.peek() == SqlTok::Dot {
+                    self.next();
+                    self.expect_ident()?
+                } else {
+                    match self.peek() {
+                        SqlTok::Str(_) => self.expect_string()?,
+                        _ => self.expect_ident()?,
+                    }
+                };
+                let as_of_date = if self.eat_kw("AS") {
+                    self.expect_kw("OF")?;
+                    Some(self.expect_string()?)
+                } else if self.eat_kw("AT") {
+                    Some(self.expect_string()?)
+                } else {
+                    None
+                };
+                Ok(SqlStmt::Witness {
+                    entity,
+                    attribute,
+                    as_of_date,
+                })
+            }
+            "GRAPH" => {
+                self.next();
+                self.expect_kw("WALK")?;
+                let start_id = match self.peek() {
+                    SqlTok::Str(_) => self.expect_string()?,
+                    _ => self.expect_ident()?,
+                };
+                let mut max_hops = 2usize;
+                let mut max_nodes = 32usize;
+                loop {
+                    if self.eat_kw("MAX_HOPS") || self.eat_kw("HOPS") {
+                        max_hops = self.parse_i64()?.max(0) as usize;
+                    } else if self.eat_kw("MAX_NODES") || self.eat_kw("LIMIT") {
+                        max_nodes = self.parse_i64()?.max(1) as usize;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(SqlStmt::GraphWalk {
+                    start_id,
+                    max_hops,
+                    max_nodes,
+                })
+            }
             other => Err(format!("unsupported SQL command '{}'", other)),
         }
     }

@@ -77,6 +77,23 @@ pub enum SqlStmt {
     VacuumGc {
         keep_history: bool,
     },
+    /// Unified v1/v3 SQL seam: transactional BM25 search over sources & assertions.
+    SearchBm25 {
+        query: String,
+        limit: usize,
+    },
+    /// Unified v1/v3 SQL seam: 5-stage epistemic proof witness query with resolved SourceRefs.
+    Witness {
+        entity: String,
+        attribute: String,
+        as_of_date: Option<String>,
+    },
+    /// Unified v1/v3 SQL seam: bounded BFS graph walk over `idx/dep/*`, `idx/conf/*`, `idx/repl_by/*`.
+    GraphWalk {
+        start_id: String,
+        max_hops: usize,
+        max_nodes: usize,
+    },
 }
 
 #[derive(Clone, Debug)]

@@ -7,6 +7,7 @@ use std::process;
 
 use witnessdb::bench::{
     run_10m_disk_benchmark, run_benchmarks, run_forced_split_ripple_benchmark, run_v2_benchmark,
+    run_vector_benchmark,
 };
 use witnessdb::demo::run_demo;
 use witnessdb::engine::WitnessDB;
@@ -66,6 +67,7 @@ fn run() -> Result<(), String> {
         "bench" => run_benchmarks(),
         "bench-v2" => run_v2_benchmark(),
         "bench-ripple" => run_forced_split_ripple_benchmark(),
+        "bench-vec" => run_vector_benchmark(),
         "bench-10m" => {
             let num_keys: u64 = positional
                 .get(1)
@@ -374,6 +376,7 @@ fn print_usage() {
     println!("  witness bench                         Run v1 epistemic benchmarks");
     println!("  witness bench-v2                      Run v2 relational, WAL, DBSP, lens, auto-index, GC bench");
     println!("  witness bench-ripple                  Benchmark forced-split ripple cost on boundary-free runs");
+    println!("  witness bench-vec                     Benchmark linear cosine top-k at 10k-50k embeddings");
     println!("  witness bench-10m [N]                 Run real 10M-key on-disk scale benchmark");
     println!("  witness init <dir>                    Initialize a persistent WitnessDB on disk");
     println!("  witness [--db <dir>] [--json] exec <WQL>   Execute WQL statement(s)");

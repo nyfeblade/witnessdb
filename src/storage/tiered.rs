@@ -70,6 +70,28 @@ impl TieredStore {
         &self.repo
     }
 
+    pub fn repo_mut(&mut self) -> &mut Repo {
+        &mut self.repo
+    }
+
+    /// Checkpoint active Memtable (if any), apply Prolly edits atomically onto the active branch's
+    /// canonical Prolly Tree, and record a Commit in the Commit DAG. Used by the unified v1/v3 seam
+    /// so epistemic sources/assertions/BM25/graph edges share the exact same Prolly Tree as SQL tables!
+    pub fn commit_prolly_edits(
+        &mut self,
+        edits: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        author: &str,
+        role: &str,
+        message: &str,
+    ) -> Result<ContentHash, String> {
+        let branch = self.repo.current_branch().to_string();
+        self.checkpoint(Some(&branch), author, "pre-unified-edit checkpoint")?;
+        let base_tree = self.repo.tree_for_branch(&branch)?;
+        let new_tree = base_tree.apply_batch(edits)?;
+        self.repo
+            .commit_on(&branch, &new_tree, Vec::new(), author, role, message)
+    }
+
     pub fn current_branch(&self) -> &str {
         self.repo.current_branch()
     }

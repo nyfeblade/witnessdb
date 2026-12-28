@@ -632,6 +632,153 @@ fn exec_one(
                 command_tag: "VACUUM GC".into(),
             })
         }
+        SqlStmt::SearchBm25 { query, limit } => {
+            let mut guard = db.write().map_err(SqlError::runtime)?;
+            let tree = guard
+                .store_mut()
+                .branch_tree_checkpointed(&session.branch)
+                .map_err(SqlError::runtime)?;
+            let hits = crate::engine::crystallize::search_bm25(
+                &tree,
+                guard.store().repo().cas(),
+                &query,
+                limit,
+                &session.clearance,
+            )
+            .map_err(SqlError::runtime)?;
+            let rows: Vec<Vec<Option<String>>> = hits
+                .into_iter()
+                .map(|h| {
+                    vec![
+                        Some(h.doc_id),
+                        Some(h.doc_kind),
+                        Some(format!("{:.4}", h.score)),
+                        Some(h.snippet),
+                    ]
+                })
+                .collect();
+            let n = rows.len();
+            Ok(SqlResultSet {
+                columns: vec!["doc_id".into(), "doc_kind".into(), "score".into(), "snippet".into()],
+                rows,
+                command_tag: format!("SEARCH BM25 {}", n),
+            })
+        }
+        SqlStmt::Witness {
+            entity,
+            attribute,
+            as_of_date,
+        } => {
+            let mut guard = db.write().map_err(SqlError::runtime)?;
+            let tree = guard
+                .store_mut()
+                .branch_tree_checkpointed(&session.branch)
+                .map_err(SqlError::runtime)?;
+            let mut ctx = crate::engine::QueryContext {
+                clearance: session.clearance.clone(),
+                ..crate::engine::QueryContext::default()
+            };
+            if let Some(d) = as_of_date {
+                ctx.as_of_date = d;
+            }
+            let empty = BTreeMap::new();
+            let res = crate::engine::resolver::resolve(
+                &tree,
+                &entity,
+                &attribute,
+                None,
+                &empty,
+                &ctx,
+            )
+            .map_err(SqlError::runtime)?;
+            let resolved_sources = res.resolved_sources(&tree).map_err(SqlError::runtime)?;
+            let vals: Vec<String> = res.values.iter().map(|v| v.to_string()).collect();
+            let cited_ids: Vec<String> = res
+                .cited
+                .iter()
+                .chain(res.disputed_sides.iter())
+                .map(|c| c.id.clone())
+                .collect();
+            let src_refs: Vec<String> = resolved_sources
+                .iter()
+                .map(|s| format!("{}#{}", s.id, s.content_hash.short()))
+                .collect();
+            let quotes: Vec<String> = res
+                .cited
+                .iter()
+                .chain(res.disputed_sides.iter())
+                .filter_map(|c| c.quote.clone())
+                .collect();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "verdict".into(),
+                    "values".into(),
+                    "cited_ids".into(),
+                    "sources".into(),
+                    "quotes".into(),
+                ],
+                rows: vec![vec![
+                    Some(res.verdict.as_str().to_string()),
+                    Some(vals.join(" | ")),
+                    Some(cited_ids.join(", ")),
+                    Some(src_refs.join(", ")),
+                    Some(quotes.join(" | ")),
+                ]],
+                command_tag: "WITNESS 1".into(),
+            })
+        }
+        SqlStmt::GraphWalk {
+            start_id,
+            max_hops,
+            max_nodes,
+        } => {
+            let mut guard = db.write().map_err(SqlError::runtime)?;
+            let tree = guard
+                .store_mut()
+                .branch_tree_checkpointed(&session.branch)
+                .map_err(SqlError::runtime)?;
+            let opts = crate::engine::GraphWalkOptions {
+                max_hops,
+                max_nodes,
+                clearance: session.clearance.clone(),
+                ..crate::engine::GraphWalkOptions::default()
+            };
+            let walk = crate::engine::walk_graph(&tree, &[start_id.as_str()], &opts)
+                .map_err(SqlError::runtime)?;
+            let rows: Vec<Vec<Option<String>>> = walk
+                .nodes
+                .into_iter()
+                .map(|n| {
+                    let via = match n.discovered_via {
+                        Some(e) => format!("{} -[{}]-> {}", e.from, e.kind.as_str(), e.to),
+                        None => "seed".to_string(),
+                    };
+                    vec![
+                        Some(n.hop.to_string()),
+                        Some(n.id),
+                        Some(format!("{}.{}", n.entity, n.attribute)),
+                        Some(n.value.to_string()),
+                        Some(n.status.as_str().to_string()),
+                        Some(n.source_ids.join(", ")),
+                        Some(via),
+                    ]
+                })
+                .collect();
+            let n = rows.len();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "hop".into(),
+                    "node_id".into(),
+                    "subject".into(),
+                    "value".into(),
+                    "status".into(),
+                    "source_ids".into(),
+                    "via_edge".into(),
+                ],
+                rows,
+                command_tag: format!("GRAPH WALK {}", n),
+            })
+        }
     }
 }
 

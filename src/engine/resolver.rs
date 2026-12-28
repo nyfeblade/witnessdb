@@ -10,10 +10,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::engine::commit::load_source;
 use crate::json::Json;
 use crate::model::{
     add_days_ymd, Assertion, Clearance, CompletenessWitness, Confidentiality, EvidenceGrounding,
-    GapKind, KeySpec, NoReason, Polarity, PrecedenceRule, Status, Value, Verdict, Warning,
+    GapKind, KeySpec, NoReason, Polarity, PrecedenceRule, ResolvedSourceRef, SourceRef, Status,
+    Value, Verdict, Warning,
 };
 use crate::storage::ProllyTree;
 
@@ -222,6 +224,43 @@ impl ResolutionResult {
                 Json::Array(self.warnings.iter().map(|w| w.to_json()).collect()),
             ),
         ])
+    }
+
+    /// Resolve every `source_id` cited in this proof witness back to its `SourceArtifact`
+    /// metadata (canonical `SourceRef` such as `repo:path@commit`, `adr:id`, `run:id`, `eval:id`,
+    /// plus cryptographic CAS `content_hash`).
+    pub fn resolved_sources(&self, tree: &ProllyTree) -> Result<Vec<ResolvedSourceRef>, String> {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for c in self
+            .cited
+            .iter()
+            .chain(self.disputed_sides.iter())
+            .chain(self.hedged_rows.iter())
+            .chain(self.proposed_seen.iter())
+        {
+            for sid in &c.source_ids {
+                seen.insert(sid.clone());
+            }
+        }
+        let mut out = Vec::with_capacity(seen.len());
+        for sid in seen {
+            if let Some(src) = load_source(tree, &sid)? {
+                let parsed = SourceRef::parse(&src.id).ok();
+                let scheme = parsed
+                    .as_ref()
+                    .map(|r| r.scheme().to_string())
+                    .unwrap_or_else(|| "legacy".to_string());
+                out.push(ResolvedSourceRef {
+                    id: src.id,
+                    scheme,
+                    canonical: parsed,
+                    name: src.name,
+                    url: src.url,
+                    content_hash: src.content_hash,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 

@@ -16,6 +16,9 @@ use crate::engine::commit::{
 use crate::engine::crystallize::{
     crystallize_from_sources, index_document_tokens, search_bm25, CrystallizeReport, SearchHit,
 };
+use crate::engine::graph::{
+    edges_for_node, walk_graph, EdgeKind, GraphEdge, GraphWalkOptions, GraphWalkResult,
+};
 use crate::engine::merge::{put_assertion_with_indexes, three_way_merge, MergeReport};
 use crate::engine::procedure::{eval_procedure, ProcedureTrace};
 use crate::engine::resolver::{
@@ -27,8 +30,8 @@ use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::{
     ApprovalRecord, Assertion, CompletenessWitness, Confidentiality, GapEvent, KeySpec,
-    MergePolicy, PrecedenceRule, Procedure, Role, SourceArtifact, SourceType, Status, TriState,
-    Value, WatchEvent, WatchSpec,
+    MergePolicy, PrecedenceRule, Procedure, Role, SourceArtifact, SourceRef, SourceType, Status,
+    TriState, Value, WatchEvent, WatchSpec,
 };
 use crate::storage::repo::now_ms;
 use crate::storage::{Commit, DeltaBundle, DiffEntry, ProllyTree, Repo};
@@ -234,6 +237,100 @@ impl WitnessDB {
             &format!("register source {} ({})", id, name),
         )?;
         Ok(src)
+    }
+
+    /// Register a `SourceArtifact` under a locked canonical `SourceRef` ID
+    /// (`repo:<path>@<commit>`, `adr:<id>`, `run:<id>`, `eval:<id>`) with immutable content binding.
+    pub fn register_source_ref(
+        &mut self,
+        source_ref: &SourceRef,
+        name: &str,
+        url: Option<&str>,
+        source_type: Option<SourceType>,
+        creator: Option<String>,
+        source_date: Option<String>,
+        raw_content: Option<&[u8]>,
+        confidentiality: Confidentiality,
+        role: Role,
+        author: &str,
+    ) -> Result<SourceArtifact, CommitError> {
+        if !matches!(role, Role::Reviewer | Role::Owner | Role::System) {
+            return Err(CommitError::RoleViolation {
+                role,
+                action: "create source artifact".to_string(),
+                detail: "only Reviewer (or Owner/System) creates Source rows".to_string(),
+            });
+        }
+        let tree = self.current_tree()?;
+        let id = source_ref.as_canonical_id();
+        let content_hash = match raw_content {
+            Some(bytes) if !bytes.is_empty() => self.repo.cas().put(bytes)?,
+            _ => ContentHash::ZERO,
+        };
+        if let Some(existing) = crate::engine::commit::load_source(&tree, &id)? {
+            if existing.content_hash == content_hash {
+                return Ok(existing);
+            }
+            return Err(CommitError::InvariantViolation(format!(
+                "canonical SourceRef '{}' already bound to content {} (cannot overwrite with {})",
+                id,
+                existing.content_hash.short(),
+                content_hash.short()
+            )));
+        }
+        let resolved_url = url
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| source_ref.default_url());
+        let src = SourceArtifact {
+            id: id.clone(),
+            name: name.to_string(),
+            url: resolved_url.clone(),
+            source_type: source_type.unwrap_or_else(|| source_ref.default_source_type()),
+            creator,
+            source_date,
+            content_hash,
+            confidentiality,
+            notes: None,
+        };
+        let mut edits = BTreeMap::new();
+        edits.insert(
+            format!("src/{}", id).into_bytes(),
+            Some(src.to_json().to_compact_string().into_bytes()),
+        );
+        let mut index_text = format!("{} {} {}", id, name, resolved_url);
+        if let Some(bytes) = raw_content {
+            if let Ok(t) = std::str::from_utf8(bytes) {
+                index_text.push(' ');
+                index_text.push_str(t);
+            }
+        }
+        index_document_tokens(&mut edits, &format!("src:{}", id), &index_text);
+        let new_tree = tree.apply_batch(&edits)?;
+        let branch = self.current_branch().to_string();
+        self.repo.commit_on(
+            &branch,
+            &new_tree,
+            Vec::new(),
+            author,
+            role.as_str(),
+            &format!("register source {} ({})", id, name),
+        )?;
+        Ok(src)
+    }
+
+    /// Bounded deterministic BFS over `idx/dep/*`, `idx/conf/*`, and `idx/repl_by/*`.
+    pub fn walk_graph(
+        &self,
+        start_ids: &[&str],
+        opts: &GraphWalkOptions,
+    ) -> Result<GraphWalkResult, String> {
+        let tree = self.current_tree()?;
+        walk_graph(&tree, start_ids, opts)
+    }
+
+    pub fn edges_for(&self, node_id: &str, allowed: &[EdgeKind]) -> Result<Vec<GraphEdge>, String> {
+        let tree = self.current_tree()?;
+        edges_for_node(&tree, node_id, allowed)
     }
 
     pub fn register_key_spec(
@@ -1219,7 +1316,7 @@ fn encode_seq_map(map: &BTreeMap<String, u64>) -> Vec<u8> {
     Json::Object(obj).to_compact_string().into_bytes()
 }
 
-fn next_id(tree: &ProllyTree, counter: &str, prefix: &str) -> Result<(String, Vec<u8>), String> {
+pub(crate) fn next_id(tree: &ProllyTree, counter: &str, prefix: &str) -> Result<(String, Vec<u8>), String> {
     let mut map = load_seq_map(tree)?;
     let n = map.entry(counter.to_string()).or_insert(0);
     *n += 1;

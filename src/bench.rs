@@ -888,3 +888,108 @@ pub fn run_forced_split_ripple_benchmark() -> Result<(), String> {
     println!("==================================================================");
     Ok(())
 }
+
+/// Linear Cosine Top-K Vector Benchmark (`witness bench-vec`):
+/// Measures BOTH end-to-end transactional `RelationalDB::vector_search` (Prolly Tree scan +
+/// zero-alloc LE-byte cosine scoring + top-K row fetch + clearance check) AND raw flat-buffer
+/// linear cosine top-K scan across 10k, 25k, and 50k embeddings at 64, 384, and 1536 dims!
+pub fn run_vector_benchmark() -> Result<(), String> {
+    use crate::model::Clearance;
+    use crate::relational::index::cosine_similarity;
+    use crate::relational::{
+        Cell, ColType, ColumnDef, RelationalDB, RowMeta, Scalar, WorldMode,
+    };
+
+    println!("==================================================================");
+    println!("  WitnessDB Linear Cosine Top-10 Vector Benchmark (10k - 50k)");
+    println!("==================================================================");
+    println!(
+        "  {:>6} | {:>7} | {:>11} | {:>14} | {:>14} | {:>10}",
+        "Dim", "Vectors", "RawVecSize", "FlatLinear p50", "TxProlly p50", "QPS (Tx)"
+    );
+
+    let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+    let next_f32 = |r: &mut u64| -> f32 {
+        *r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let bits = ((*r >> 40) as f32) / ((1u32 << 24) as f32);
+        bits * 2.0 - 1.0
+    };
+
+    for &dim in &[64usize, 384, 1536] {
+        // Build query vector
+        let query: Vec<f32> = (0..dim).map(|_| next_f32(&mut rng)).collect();
+
+        for &n in &[10_000usize, 25_000, 50_000] {
+            // 1. Generate contiguous flat embeddings + populate RelationalDB in one checkpointed tree
+            let mut flat = vec![0.0_f32; n * dim];
+            for x in &mut flat {
+                *x = next_f32(&mut rng);
+            }
+
+            // Benchmark raw flat-slice linear cosine top-10 (median of 5 runs)
+            let mut flat_times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let mut best: Vec<(f32, usize)> = Vec::with_capacity(11);
+                for idx in 0..n {
+                    let slice = &flat[idx * dim..(idx + 1) * dim];
+                    let sim = cosine_similarity(&query, slice);
+                    if best.len() < 10 || sim > best.last().unwrap().0 {
+                        best.push((sim, idx));
+                        best.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        best.truncate(10);
+                    }
+                }
+                flat_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(best.len(), 10);
+            }
+            flat_times.sort_by(|a, b| a.total_cmp(b));
+            let flat_p50 = flat_times[flat_times.len() / 2];
+
+            // 2. Populate transactional RelationalDB (in-memory CAS + Prolly Tree checkpointed)
+            let mut db = RelationalDB::in_memory()?;
+            db.create_table(
+                "vecs",
+                WorldMode::Closed,
+                vec![
+                    ColumnDef::new("id", ColType::Int64),
+                    ColumnDef::new("emb", ColType::Vector(dim)),
+                ],
+                0,
+            )?;
+            let mut tx = db.begin_tx();
+            for idx in 0..n {
+                let v = flat[idx * dim..(idx + 1) * dim].to_vec();
+                db.tx_put(
+                    &mut tx,
+                    "vecs",
+                    None,
+                    vec![Cell::Known(Scalar::Int64(idx as i64)), Cell::Known(Scalar::Vector(v))],
+                    RowMeta::default(),
+                )?;
+            }
+            db.commit_tx(tx).map_err(|e| e.to_string())?;
+            db.checkpoint()?;
+
+            let mut tx_times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let hits =
+                    db.vector_search("vecs", "emb", &query, 10, None, &Clearance::admin(), None)?;
+                tx_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(hits.len(), 10);
+            }
+            tx_times.sort_by(|a, b| a.total_cmp(b));
+            let tx_p50 = tx_times[tx_times.len() / 2];
+            let raw_mb = (n * dim * 4) as f64 / (1024.0 * 1024.0);
+            let qps = 1000.0 / tx_p50.max(0.001);
+
+            println!(
+                "  {:>6} | {:>7} | {:>8.1} MiB | {:>11.2} ms | {:>11.2} ms | {:>10.1}",
+                dim, n, raw_mb, flat_p50, tx_p50, qps
+            );
+        }
+    }
+    println!("==================================================================");
+    Ok(())
+}

@@ -29,8 +29,18 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full systems specification.
   - Standing `IncrementalEquiJoin` (`Δ(L ⋈ R) = ΔL ⋈ R + L ⋈ ΔR + ΔL ⋈ ΔR` with confidentiality lattice join), `IncrementalGroupByAgg` (COUNT/SUM/MIN/MAX/AVG + Provenance Semiring disputed intervals + ref-counted confidentiality), and `O(|delta|)` commit-time cross-row invariants persisted across disk reopens.
 - **Unified Transactional Indexes, Adaptive Auto-Indexing & Vectors (`src/relational/index.rs`):**
   - Order-preserving binary secondary range indexes (`<`, `<=`, `>`, `>=`, `BETWEEN`), workload-driven **Adaptive Auto-Indexer**, and transactional `Vec<f32>` cosine similarity search inside the exact same Merkle snapshot.
+- **Unified v1/v3 Harness Seam, Canonical `SourceRef`s & Bounded Graph Walk (`src/unified.rs`, `src/engine/graph.rs`, `src/model/source_ref.rs`):**
+  - `WitnessHarness` exposes SQL, vectors, branching, transactional BM25 search, 5-stage Proof Witnesses, and causal/conflict/supersession edges (`idx/dep/*`, `idx/conf/*`, `idx/repl_by/*`) over **one shared `TieredStore` / Prolly Tree** (also exposed directly in SQL via `SEARCH BM25 '...'`, `WITNESS entity.attr`, and `GRAPH WALK '<id>' MAX_HOPS 2 MAX_NODES 20`).
+  - Locked canonical `SourceRef` ID convention (`repo:<path>@<commit>`, `adr:<id>`, `run:<id>`, `eval:<id>`) with immutable content-hash binding so every `ProofBundle` / Proof Witness resolves back to exact file commits, ADRs, runs, or evals.
+  - Deterministic bounded BFS `walk_graph(start_ids, GraphWalkOptions { max_hops, max_nodes, allowed_edges, clearance, .. })` for 1–2 hop context packing with clearance enforcement.
 - **Multi-Thread MVCC/OCC Transactions & Epistemic KB Kernel (`src/relational/concurrent.rs`, `src/engine/`, `src/query/`, `src/mcp.rs`):**
   - Shared `ConcurrentRelationalDB` (`RwLock` + per-session `SessionState` + serializable OCC read/write-set validation), plus the v1 6-valued open-world epistemic kernel, WQL REPL, and 10-tool stdio MCP server (`witness mcp`).
+
+---
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
 
 ---
 
@@ -40,7 +50,7 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full systems specification.
 # Build release binary (zero external crates, compiles offline)
 cargo build --release
 
-# Run all 42 unit, integration, pgwire TCP, CanonBench, Prolly & DBSP fuzz,
+# Run all 45 unit, integration, pgwire TCP, unified harness, CanonBench, Prolly & DBSP fuzz,
 # adversarial DoS/lens-law, 27-cycle OS SIGKILL crash, 40-seed DST, and 8-thread OCC tests
 cargo test --release
 
@@ -59,6 +69,9 @@ cargo run --release -- bench-10m
 
 # Benchmark worst-case forced-split ripple write amplification on boundary-free runs (known vs. random seed)
 cargo run --release -- bench-ripple
+
+# Benchmark linear cosine top-10 vector search at 10k-50k embeddings (64, 384, and 1536 dims)
+cargo run --release -- bench-vec
 
 # Run the interactive epistemic feature demo, v1 benchmarks, WQL REPL, or stdio MCP server
 cargo run --release -- demo
