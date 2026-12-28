@@ -1,0 +1,595 @@
+//! Content-Addressed Commit DAG, O(1) Branch References, LCA lookup, and Peer Delta Sync.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::hash::ContentHash;
+use crate::json::Json;
+use crate::storage::cas::CasStore;
+use crate::storage::prolly::{ProllyConfig, ProllyTree};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub tree_root: ContentHash,
+    pub parents: Vec<ContentHash>,
+    pub author: String,
+    pub role: String,
+    pub message: String,
+    pub timestamp_ms: u64,
+    pub branch: String,
+}
+
+impl Commit {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("author", Json::str(&self.author)),
+            ("branch", Json::str(&self.branch)),
+            ("message", Json::str(&self.message)),
+            (
+                "parents",
+                Json::Array(self.parents.iter().map(|h| Json::str(h.to_hex())).collect()),
+            ),
+            ("role", Json::str(&self.role)),
+            ("timestamp_ms", Json::Int(self.timestamp_ms as i64)),
+            ("tree_root", Json::str(self.tree_root.to_hex())),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let tree_root = ContentHash::from_hex(
+            j.get("tree_root")
+                .and_then(|v| v.as_str())
+                .ok_or("missing commit.tree_root")?,
+        )?;
+        let parents = j
+            .get("parents")
+            .and_then(|v| v.as_array())
+            .ok_or("missing commit.parents")?
+            .iter()
+            .map(|p| ContentHash::from_hex(p.as_str().ok_or("non-string parent hash")?))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Commit {
+            tree_root,
+            parents,
+            author: j
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or("system")
+                .to_string(),
+            role: j
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("System")
+                .to_string(),
+            message: j
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            timestamp_ms: j
+                .get("timestamp_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as u64,
+            branch: j
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("main")
+                .to_string(),
+        })
+    }
+}
+
+/// Portable content-addressed chunk bundle for local-first peer delta replication.
+#[derive(Clone, Debug)]
+pub struct DeltaBundle {
+    pub branch: String,
+    pub head_commit: ContentHash,
+    pub prolly_config: ProllyConfig,
+    pub objects: Vec<(ContentHash, Vec<u8>)>,
+}
+
+pub struct Repo {
+    root_dir: Option<PathBuf>,
+    cas: CasStore,
+    prolly_config: ProllyConfig,
+    refs: BTreeMap<String, ContentHash>,
+    /// Cached `tree_root` per branch head so hot `get()` calls avoid re-parsing Commit JSON!
+    tree_roots: HashMap<String, Option<ContentHash>>,
+    current_branch: String,
+}
+
+impl Repo {
+    pub fn in_memory() -> Result<Self, String> {
+        Self::in_memory_with_config(ProllyConfig::default())
+    }
+
+    pub fn in_memory_with_config(prolly_config: ProllyConfig) -> Result<Self, String> {
+        let cas = CasStore::in_memory();
+        let mut repo = Self {
+            root_dir: None,
+            cas,
+            prolly_config,
+            refs: BTreeMap::new(),
+            tree_roots: HashMap::new(),
+            current_branch: "main".to_string(),
+        };
+        let init = Commit {
+            tree_root: ContentHash::ZERO,
+            parents: Vec::new(),
+            author: "system".to_string(),
+            role: "System".to_string(),
+            message: "init repository".to_string(),
+            timestamp_ms: now_ms(),
+            branch: "main".to_string(),
+        };
+        let h = repo.store_commit(&init)?;
+        repo.refs.insert("main".to_string(), h);
+        repo.tree_roots.insert("main".to_string(), None);
+        Ok(repo)
+    }
+
+    pub fn open_disk(dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_disk_inner(dir, None)
+    }
+
+    pub fn open_disk_with_config(
+        dir: impl AsRef<Path>,
+        cfg: ProllyConfig,
+    ) -> Result<Self, String> {
+        Self::open_disk_inner(dir, Some(cfg))
+    }
+
+    fn open_disk_inner(
+        dir: impl AsRef<Path>,
+        explicit_cfg: Option<ProllyConfig>,
+    ) -> Result<Self, String> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(dir.join("refs/heads"))
+            .map_err(|e| format!("failed to create refs/heads: {}", e))?;
+        let cas = CasStore::open_disk(&dir)?;
+
+        // Load persisted ProllyConfig (including the repository's 128-bit SipHash boundary seed)
+        // from `meta.json`, or initialize a fresh cryptographic seed on new databases!
+        let meta_path = dir.join("meta.json");
+        let prolly_config = if meta_path.exists() {
+            let txt = fs::read_to_string(&meta_path)
+                .map_err(|e| format!("failed to read meta.json: {}", e))?;
+            let j = Json::parse(&txt)?;
+            if let Some(pc) = j.get("prolly_config") {
+                ProllyConfig::from_json(pc)?
+            } else {
+                explicit_cfg.unwrap_or_default()
+            }
+        } else {
+            let cfg = explicit_cfg.unwrap_or_else(ProllyConfig::with_random_seed);
+            write_meta_atomic(&meta_path, &cfg)?;
+            cfg
+        };
+        let mut refs = BTreeMap::new();
+        for entry in fs::read_dir(dir.join("refs/heads"))
+            .map_err(|e| format!("failed to list refs/heads: {}", e))?
+        {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    // Remove any stray temp ref left behind by a mid-write SIGKILL.
+                    if name.contains(".tmp.") {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    let hex = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                    let hash = ContentHash::from_hex(hex.trim())?;
+                    refs.insert(name.to_string(), hash);
+                }
+            }
+        }
+        let head_path = dir.join("HEAD");
+        let current_branch = if head_path.exists() {
+            fs::read_to_string(&head_path)
+                .map_err(|e| e.to_string())?
+                .trim()
+                .to_string()
+        } else {
+            "main".to_string()
+        };
+
+        let mut repo = Self {
+            root_dir: Some(dir.clone()),
+            cas,
+            prolly_config,
+            refs,
+            tree_roots: HashMap::new(),
+            current_branch,
+        };
+
+        // Pre-populate tree_roots cache for all existing branches on open.
+        let existing_refs: Vec<(String, ContentHash)> =
+            repo.refs.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        for (b, ch) in existing_refs {
+            if let Ok(c) = repo.load_commit(&ch) {
+                let r = if c.tree_root.is_zero() {
+                    None
+                } else {
+                    Some(c.tree_root)
+                };
+                repo.tree_roots.insert(b, r);
+            }
+        }
+
+        if !repo.refs.contains_key(&repo.current_branch) {
+            let init = Commit {
+                tree_root: ContentHash::ZERO,
+                parents: Vec::new(),
+                author: "system".to_string(),
+                role: "System".to_string(),
+                message: "init repository".to_string(),
+                timestamp_ms: now_ms(),
+                branch: repo.current_branch.clone(),
+            };
+            let h = repo.store_commit(&init)?;
+            let branch = repo.current_branch.clone();
+            repo.write_ref(&branch, h)?;
+            repo.write_head(&branch)?;
+        }
+
+        Ok(repo)
+    }
+
+    pub fn cas(&self) -> &CasStore {
+        &self.cas
+    }
+
+    pub fn prolly_config(&self) -> ProllyConfig {
+        self.prolly_config
+    }
+
+    pub fn current_branch(&self) -> &str {
+        &self.current_branch
+    }
+
+    pub fn list_branches(&self) -> Vec<(String, ContentHash)> {
+        self.refs.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
+    pub fn branch_head(&self, branch: &str) -> Result<ContentHash, String> {
+        self.refs
+            .get(branch)
+            .copied()
+            .ok_or_else(|| format!("branch '{}' does not exist", branch))
+    }
+
+    pub fn load_commit(&self, hash: &ContentHash) -> Result<Commit, String> {
+        let bytes = self.cas.get(hash)?;
+        let s = std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 in commit: {}", e))?;
+        let j = Json::parse(s)?;
+        Commit::from_json(&j)
+    }
+
+    pub fn store_commit(&self, commit: &Commit) -> Result<ContentHash, String> {
+        let bytes = commit.to_json().to_compact_string().into_bytes();
+        self.cas.put(&bytes)
+    }
+
+    pub fn tree_for_branch(&self, branch: &str) -> Result<ProllyTree, String> {
+        if let Some(&root_opt) = self.tree_roots.get(branch) {
+            return Ok(ProllyTree::from_root_with_config(
+                self.cas.clone(),
+                root_opt,
+                self.prolly_config,
+            ));
+        }
+        let head = self.branch_head(branch)?;
+        self.tree_for_commit(&head)
+    }
+
+    pub fn tree_for_commit(&self, commit_hash: &ContentHash) -> Result<ProllyTree, String> {
+        let commit = self.load_commit(commit_hash)?;
+        let root_opt = if commit.tree_root.is_zero() {
+            None
+        } else {
+            Some(commit.tree_root)
+        };
+        Ok(ProllyTree::from_root_with_config(
+            self.cas.clone(),
+            root_opt,
+            self.prolly_config,
+        ))
+    }
+
+    /// O(1) copy-on-write branch fork: writes a single 64-byte commit pointer!
+    pub fn fork_branch(&mut self, from_branch: &str, new_branch: &str) -> Result<ContentHash, String> {
+        validate_branch_name(new_branch)?;
+        if self.refs.contains_key(new_branch) {
+            return Err(format!("branch '{}' already exists", new_branch));
+        }
+        let head = self.branch_head(from_branch)?;
+        self.write_ref(new_branch, head)?;
+        Ok(head)
+    }
+
+    pub fn checkout(&mut self, branch: &str) -> Result<(), String> {
+        if !self.refs.contains_key(branch) {
+            return Err(format!("branch '{}' does not exist", branch));
+        }
+        self.current_branch = branch.to_string();
+        self.write_head(branch)
+    }
+
+    pub fn commit_on(
+        &mut self,
+        branch: &str,
+        tree: &ProllyTree,
+        extra_parents: Vec<ContentHash>,
+        author: &str,
+        role: &str,
+        message: &str,
+    ) -> Result<ContentHash, String> {
+        let parent = self.branch_head(branch)?;
+        let mut parents = vec![parent];
+        for p in extra_parents {
+            if !parents.contains(&p) {
+                parents.push(p);
+            }
+        }
+        let commit = Commit {
+            tree_root: tree.root_hash(),
+            parents,
+            author: author.to_string(),
+            role: role.to_string(),
+            message: message.to_string(),
+            timestamp_ms: now_ms(),
+            branch: branch.to_string(),
+        };
+        let hash = self.store_commit(&commit)?;
+        self.write_ref(branch, hash)?;
+        Ok(hash)
+    }
+
+    pub fn log(&self, branch: &str, limit: usize) -> Result<Vec<(ContentHash, Commit)>, String> {
+        let mut out = Vec::new();
+        let mut cur = self.branch_head(branch)?;
+        let mut visited = HashSet::new();
+        while out.len() < limit && visited.insert(cur) {
+            if !self.cas.has(&cur) {
+                break;
+            }
+            let c = self.load_commit(&cur)?;
+            let next = c.parents.first().copied();
+            out.push((cur, c));
+            match next {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Find the Lowest Common Ancestor (LCA) of two commits in the DAG via dual BFS.
+    /// Gracefully stops walking past any historical parent pruned by `gc_compact(false)`.
+    pub fn find_lca(&self, a: ContentHash, b: ContentHash) -> Result<Option<ContentHash>, String> {
+        if a == b {
+            return Ok(Some(a));
+        }
+        let mut dist_a: HashMap<ContentHash, usize> = HashMap::new();
+        let mut q = VecDeque::new();
+        dist_a.insert(a, 0);
+        q.push_back(a);
+        while let Some(cur) = q.pop_front() {
+            let d = dist_a[&cur];
+            let Ok(commit) = self.load_commit(&cur) else {
+                continue;
+            };
+            for p in commit.parents {
+                if self.cas.has(&p) && !dist_a.contains_key(&p) {
+                    dist_a.insert(p, d + 1);
+                    q.push_back(p);
+                }
+            }
+        }
+
+        let mut visited_b = HashSet::new();
+        let mut qb = VecDeque::new();
+        visited_b.insert(b);
+        qb.push_back((b, 0usize));
+        let mut best: Option<(usize, ContentHash)> = None;
+        while let Some((cur, db)) = qb.pop_front() {
+            if let Some(&da) = dist_a.get(&cur) {
+                let score = da + db;
+                if best.map_or(true, |(bs, _)| score < bs) {
+                    best = Some((score, cur));
+                }
+                continue;
+            }
+            let Ok(commit) = self.load_commit(&cur) else {
+                continue;
+            };
+            for p in commit.parents {
+                if self.cas.has(&p) && visited_b.insert(p) {
+                    qb.push_back((p, db + 1));
+                }
+            }
+        }
+        Ok(best.map(|(_, h)| h))
+    }
+
+    /// Export only the CAS chunks and commits missing since `remote_head` (local-first delta sync).
+    pub fn export_delta(
+        &self,
+        branch: &str,
+        remote_head: Option<ContentHash>,
+    ) -> Result<DeltaBundle, String> {
+        let local_head = self.branch_head(branch)?;
+        let local_commit = self.load_commit(&local_head)?;
+        let remote_tree_root = match remote_head {
+            Some(rh) if self.cas.has(&rh) => {
+                let rc = self.load_commit(&rh)?;
+                if rc.tree_root.is_zero() {
+                    None
+                } else {
+                    Some(rc.tree_root)
+                }
+            }
+            _ => None,
+        };
+        let tree = self.tree_for_commit(&local_head)?;
+        let mut hashes = tree.collect_missing_hashes(remote_tree_root)?;
+
+        // Also include missing commit objects and referenced raw artifact blobs.
+        let mut seen: HashSet<ContentHash> = hashes.iter().copied().collect();
+        let mut q = VecDeque::new();
+        q.push_back(local_head);
+        while let Some(ch) = q.pop_front() {
+            if Some(ch) == remote_head || !seen.insert(ch) {
+                continue;
+            }
+            hashes.push(ch);
+            if let Ok(c) = self.load_commit(&ch) {
+                for p in c.parents {
+                    q.push_back(p);
+                }
+            }
+        }
+
+        // Include raw source artifact blobs referenced by `src/` keys.
+        for (_, val) in tree.scan_prefix(b"src/")? {
+            if let Ok(s) = std::str::from_utf8(&val) {
+                if let Ok(j) = Json::parse(s) {
+                    if let Some(bh) = j.get("content_hash").and_then(|v| v.as_str()) {
+                        if let Ok(h) = ContentHash::from_hex(bh) {
+                            if !h.is_zero() && self.cas.has(&h) && seen.insert(h) {
+                                hashes.push(h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut objects = Vec::with_capacity(hashes.len());
+        for h in hashes {
+            objects.push((h, self.cas.get(&h)?));
+        }
+
+        let _ = local_commit;
+        Ok(DeltaBundle {
+            branch: branch.to_string(),
+            head_commit: local_head,
+            prolly_config: self.prolly_config,
+            objects,
+        })
+    }
+
+    /// Import a content-addressed DeltaBundle from a peer and update the target branch pointer.
+    pub fn import_delta(&mut self, bundle: &DeltaBundle) -> Result<usize, String> {
+        let mut imported = 0usize;
+        for (expected_hash, bytes) in &bundle.objects {
+            let actual = self.cas.put(bytes)?;
+            if actual != *expected_hash {
+                return Err(format!(
+                    "delta sync hash mismatch: expected {}, got {}",
+                    expected_hash, actual
+                ));
+            }
+            imported += 1;
+        }
+        if self.prolly_config != bundle.prolly_config {
+            self.prolly_config = bundle.prolly_config;
+            if let Some(ref root) = self.root_dir {
+                write_meta_atomic(&root.join("meta.json"), &self.prolly_config)?;
+            }
+        }
+        self.write_ref(&bundle.branch, bundle.head_commit)?;
+        Ok(imported)
+    }
+
+    fn write_ref(&mut self, branch: &str, hash: ContentHash) -> Result<(), String> {
+        if let Some(ref root) = self.root_dir {
+            // Ordering invariant for SIGKILL crash-safety:
+            // 1. Durably fsync all CAS objects (Prolly nodes + Commit object) FIRST.
+            self.cas.sync()?;
+            // 2. Write temp ref file and fsync it.
+            let refs_dir = root.join("refs/heads");
+            let path = refs_dir.join(branch);
+            let tmp = refs_dir.join(format!("{}.tmp.{}", branch, std::process::id()));
+            {
+                use std::io::Write;
+                let mut f = fs::File::create(&tmp)
+                    .map_err(|e| format!("failed to create temp ref {}: {}", branch, e))?;
+                f.write_all(format!("{}\n", hash.to_hex()).as_bytes())
+                    .map_err(|e| format!("failed to write temp ref {}: {}", branch, e))?;
+                f.sync_all()
+                    .map_err(|e| format!("failed to fsync temp ref {}: {}", branch, e))?;
+            }
+            // 3. Atomic POSIX rename into refs/heads/<branch>.
+            fs::rename(&tmp, &path)
+                .map_err(|e| format!("failed to rename ref {}: {}", branch, e))?;
+            // 4. Sync parent directory so rename is durable.
+            if let Ok(dir_f) = fs::File::open(&refs_dir) {
+                let _ = dir_f.sync_all();
+            }
+        }
+        self.refs.insert(branch.to_string(), hash);
+        if let Ok(c) = self.load_commit(&hash) {
+            let r = if c.tree_root.is_zero() {
+                None
+            } else {
+                Some(c.tree_root)
+            };
+            self.tree_roots.insert(branch.to_string(), r);
+        }
+        Ok(())
+    }
+
+    fn write_head(&self, branch: &str) -> Result<(), String> {
+        if let Some(ref root) = self.root_dir {
+            fs::write(root.join("HEAD"), format!("{}\n", branch))
+                .map_err(|e| format!("failed to write HEAD: {}", e))?;
+        }
+        Ok(())
+    }
+}
+
+fn write_meta_atomic(meta_path: &Path, cfg: &ProllyConfig) -> Result<(), String> {
+    use std::io::Write;
+    let meta = Json::obj(vec![
+        ("engine", Json::str("WitnessDB")),
+        ("format_version", Json::Int(2)),
+        ("prolly_config", cfg.to_json()),
+    ]);
+    let tmp = meta_path.with_extension(format!("json.tmp.{}", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("create meta tmp: {}", e))?;
+        f.write_all(meta.to_pretty_string().as_bytes())
+            .map_err(|e| format!("write meta tmp: {}", e))?;
+        f.sync_all().map_err(|e| format!("fsync meta tmp: {}", e))?;
+    }
+    fs::rename(&tmp, meta_path).map_err(|e| format!("rename meta.json: {}", e))?;
+    if let Some(parent) = meta_path.parent() {
+        if let Ok(df) = fs::File::open(parent) {
+            let _ = df.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn validate_branch_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("invalid branch name '{}'", name));
+    }
+    Ok(())
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

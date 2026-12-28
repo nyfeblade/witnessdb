@@ -1,0 +1,951 @@
+//! Canonical database records stored inside the unified Prolly Tree.
+
+use std::collections::BTreeMap;
+
+use crate::hash::ContentHash;
+use crate::json::Json;
+use crate::model::lattice::Confidentiality;
+use crate::model::types::{
+    Clock4, CommitLane, EvidenceGrounding, MergePolicy, Polarity, Provenance, SourceType, Status,
+    TriState, Value, Verdict,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Assertion {
+    pub id: String,
+    pub entity: String,
+    pub attribute: String,
+    pub value: Value,
+    pub polarity: Polarity,
+    pub claim: String,
+    pub particulars: Option<String>,
+    pub kind: String,
+    pub status: Status,
+    pub hedged: TriState,
+    pub provenance: Provenance,
+    pub grounding: EvidenceGrounding,
+    pub source_ids: Vec<String>,
+    pub source_timestamp: Option<String>,
+    pub feature_version: Option<String>,
+    pub clocks: Clock4,
+    pub properties: BTreeMap<String, Value>,
+    pub key_spec: Option<String>,
+    pub replaces: Vec<String>,
+    pub replaced_by: Vec<String>,
+    pub conflicts_with: Vec<String>,
+    pub related_to: Vec<String>,
+    /// Causal read-set lineage (upstream assertions this assertion was derived from).
+    pub derived_from: Vec<String>,
+    /// Automatically populated by Causal Truth Maintenance when an upstream premise flips.
+    pub premise_tainted: Option<String>,
+    pub confidentiality: Confidentiality,
+    pub author: String,
+    pub lane: CommitLane,
+    pub approval_id: Option<String>,
+    pub reject_reason: Option<String>,
+    pub merged_into: Option<String>,
+}
+
+impl Assertion {
+    pub fn to_json(&self) -> Json {
+        let mut props = BTreeMap::new();
+        for (k, v) in &self.properties {
+            props.insert(k.clone(), v.to_json());
+        }
+        Json::obj(vec![
+            (
+                "approval_id",
+                self.approval_id
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            ("attribute", Json::str(&self.attribute)),
+            ("author", Json::str(&self.author)),
+            ("claim", Json::str(&self.claim)),
+            ("clocks", self.clocks.to_json()),
+            ("confidentiality", self.confidentiality.to_json()),
+            (
+                "conflicts_with",
+                Json::Array(self.conflicts_with.iter().map(Json::str).collect()),
+            ),
+            (
+                "derived_from",
+                Json::Array(self.derived_from.iter().map(Json::str).collect()),
+            ),
+            ("entity", Json::str(&self.entity)),
+            (
+                "feature_version",
+                self.feature_version
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            ("grounding", self.grounding.to_json()),
+            ("hedged", self.hedged.to_json()),
+            ("id", Json::str(&self.id)),
+            (
+                "key_spec",
+                self.key_spec
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            ("kind", Json::str(&self.kind)),
+            ("lane", Json::str(self.lane.as_str())),
+            (
+                "merged_into",
+                self.merged_into
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "particulars",
+                self.particulars
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            ("polarity", Json::str(self.polarity.as_str())),
+            (
+                "premise_tainted",
+                self.premise_tainted
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            ("properties", Json::Object(props)),
+            ("provenance", Json::str(self.provenance.as_str())),
+            (
+                "reject_reason",
+                self.reject_reason
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "related_to",
+                Json::Array(self.related_to.iter().map(Json::str).collect()),
+            ),
+            (
+                "replaced_by",
+                Json::Array(self.replaced_by.iter().map(Json::str).collect()),
+            ),
+            (
+                "replaces",
+                Json::Array(self.replaces.iter().map(Json::str).collect()),
+            ),
+            (
+                "source_ids",
+                Json::Array(self.source_ids.iter().map(Json::str).collect()),
+            ),
+            (
+                "source_timestamp",
+                self.source_timestamp
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            ("status", Json::str(self.status.as_str())),
+            ("value", self.value.to_json()),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let mut properties = BTreeMap::new();
+        if let Some(obj) = j.get("properties").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                properties.insert(k.clone(), Value::from_json(v)?);
+            }
+        }
+        Ok(Self {
+            id: req_str(j, "id")?,
+            entity: req_str(j, "entity")?,
+            attribute: req_str(j, "attribute")?,
+            value: Value::from_json(j.get("value").unwrap_or(&Json::Null))?,
+            polarity: Polarity::parse(j.get("polarity").and_then(|v| v.as_str()).unwrap_or("positive"))?,
+            claim: j.get("claim").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            particulars: opt_str(j, "particulars"),
+            kind: j.get("kind").and_then(|v| v.as_str()).unwrap_or("fact").to_string(),
+            status: Status::parse(req_str(j, "status")?.as_str())?,
+            hedged: j
+                .get("hedged")
+                .map(TriState::from_json)
+                .transpose()?
+                .unwrap_or(TriState::Unattested),
+            provenance: Provenance::parse(
+                j.get("provenance")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("recorded"),
+            )?,
+            grounding: j
+                .get("grounding")
+                .map(EvidenceGrounding::from_json)
+                .transpose()?
+                .unwrap_or(EvidenceGrounding::NoQuoteYet),
+            source_ids: str_vec(j, "source_ids"),
+            source_timestamp: opt_str(j, "source_timestamp"),
+            feature_version: opt_str(j, "feature_version"),
+            clocks: j.get("clocks").map(Clock4::from_json).unwrap_or_default(),
+            properties,
+            key_spec: opt_str(j, "key_spec"),
+            replaces: str_vec(j, "replaces"),
+            replaced_by: str_vec(j, "replaced_by"),
+            conflicts_with: str_vec(j, "conflicts_with"),
+            related_to: str_vec(j, "related_to"),
+            derived_from: str_vec(j, "derived_from"),
+            premise_tainted: opt_str(j, "premise_tainted"),
+            confidentiality: j
+                .get("confidentiality")
+                .map(Confidentiality::from_json)
+                .transpose()?
+                .unwrap_or_else(Confidentiality::public),
+            author: j.get("author").and_then(|v| v.as_str()).unwrap_or("system").to_string(),
+            lane: CommitLane::parse(
+                j.get("lane")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("lane1_autonomous"),
+            )?,
+            approval_id: opt_str(j, "approval_id"),
+            reject_reason: opt_str(j, "reject_reason"),
+            merged_into: opt_str(j, "merged_into"),
+        })
+    }
+
+    pub fn proposition_tuple_key(&self) -> String {
+        format!(
+            "{}\0{}\0{}\0{}",
+            self.entity,
+            self.attribute,
+            self.polarity.as_str(),
+            self.value.canonical_key()
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceArtifact {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub source_type: SourceType,
+    pub creator: Option<String>,
+    pub source_date: Option<String>,
+    pub content_hash: ContentHash,
+    pub confidentiality: Confidentiality,
+    pub notes: Option<String>,
+}
+
+impl SourceArtifact {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("confidentiality", self.confidentiality.to_json()),
+            ("content_hash", Json::str(self.content_hash.to_hex())),
+            (
+                "creator",
+                self.creator.as_deref().map(Json::str).unwrap_or(Json::Null),
+            ),
+            ("id", Json::str(&self.id)),
+            ("name", Json::str(&self.name)),
+            (
+                "notes",
+                self.notes.as_deref().map(Json::str).unwrap_or(Json::Null),
+            ),
+            (
+                "source_date",
+                self.source_date
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            ("source_type", Json::str(self.source_type.as_str())),
+            ("url", Json::str(&self.url)),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let content_hash = ContentHash::from_hex(
+            j.get("content_hash")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ContentHash::ZERO.to_hex()),
+        )?;
+        Ok(Self {
+            id: req_str(j, "id")?,
+            name: req_str(j, "name")?,
+            url: j.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            source_type: SourceType::parse(
+                j.get("source_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("official_doc"),
+            )?,
+            creator: opt_str(j, "creator"),
+            source_date: opt_str(j, "source_date"),
+            content_hash,
+            confidentiality: j
+                .get("confidentiality")
+                .map(Confidentiality::from_json)
+                .transpose()?
+                .unwrap_or_else(Confidentiality::public),
+            notes: opt_str(j, "notes"),
+        })
+    }
+}
+
+/// Explicit, scoped, NON-TRANSITIVE precedence rule (never a trust float).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrecedenceRule {
+    pub id: String,
+    pub winner_source_id: String,
+    pub loser_source_id: String,
+    /// Strict scope: must match entity and/or attribute, or explicit `whole_database = true`.
+    pub scope_entity: Option<String>,
+    pub scope_attr: Option<String>,
+    pub whole_database: bool,
+    pub status: Status,
+    pub hedged: TriState,
+    pub source_ids: Vec<String>,
+    pub rationale: String,
+}
+
+impl PrecedenceRule {
+    pub fn applies_to(&self, entity: &str, attr: &str) -> bool {
+        if self.status != Status::InEffect || self.hedged.is_true() {
+            return false;
+        }
+        if self.whole_database {
+            return true;
+        }
+        if self.scope_entity.is_none() && self.scope_attr.is_none() {
+            // Canonbase rule: an unscoped precedence row settles nothing!
+            return false;
+        }
+        if let Some(ref se) = self.scope_entity {
+            if se != entity {
+                return false;
+            }
+        }
+        if let Some(ref sa) = self.scope_attr {
+            if sa != attr {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("hedged", self.hedged.to_json()),
+            ("id", Json::str(&self.id)),
+            ("loser_source_id", Json::str(&self.loser_source_id)),
+            ("rationale", Json::str(&self.rationale)),
+            (
+                "scope_attr",
+                self.scope_attr
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "scope_entity",
+                self.scope_entity
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "source_ids",
+                Json::Array(self.source_ids.iter().map(Json::str).collect()),
+            ),
+            ("status", Json::str(self.status.as_str())),
+            ("whole_database", Json::Bool(self.whole_database)),
+            ("winner_source_id", Json::str(&self.winner_source_id)),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            id: req_str(j, "id")?,
+            winner_source_id: req_str(j, "winner_source_id")?,
+            loser_source_id: req_str(j, "loser_source_id")?,
+            scope_entity: opt_str(j, "scope_entity"),
+            scope_attr: opt_str(j, "scope_attr"),
+            whole_database: j
+                .get("whole_database")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            status: Status::parse(
+                j.get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("in_effect"),
+            )?,
+            hedged: j
+                .get("hedged")
+                .map(TriState::from_json)
+                .transpose()?
+                .unwrap_or(TriState::Unattested),
+            source_ids: str_vec(j, "source_ids"),
+            rationale: j
+                .get("rationale")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+}
+
+/// Scoped Closed-World Witness (`these are all for <key, scope>`).
+/// Closes ONLY the named scope; never turns the whole database closed-world.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompletenessWitness {
+    pub id: String,
+    pub key_spec: String,
+    pub scope_entity: Option<String>,
+    pub scope_attr: Option<String>,
+    pub scope_props: BTreeMap<String, Value>,
+    pub status: Status,
+    pub hedged: TriState,
+    pub source_ids: Vec<String>,
+    pub note: String,
+}
+
+impl CompletenessWitness {
+    pub fn covers(
+        &self,
+        entity: Option<&str>,
+        attr: Option<&str>,
+        props: &BTreeMap<String, Value>,
+    ) -> bool {
+        if self.status != Status::InEffect || self.hedged.is_true() {
+            return false;
+        }
+        // Must have an explicit scope (key_spec + at least one scope constraint).
+        if self.key_spec.is_empty()
+            || (self.scope_entity.is_none()
+                && self.scope_attr.is_none()
+                && self.scope_props.is_empty())
+        {
+            return false;
+        }
+        if let Some(ref se) = self.scope_entity {
+            if entity != Some(se.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref sa) = self.scope_attr {
+            if attr != Some(sa.as_str()) {
+                return false;
+            }
+        }
+        for (k, v) in &self.scope_props {
+            match props.get(k) {
+                Some(actual) if actual.equals_loose(v) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub fn scope_display(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref e) = self.scope_entity {
+            parts.push(format!("entity={}", e));
+        }
+        if let Some(ref a) = self.scope_attr {
+            parts.push(format!("attr={}", a));
+        }
+        for (k, v) in &self.scope_props {
+            parts.push(format!("{}={}", k, v));
+        }
+        format!("key:{} [{}]", self.key_spec, parts.join(", "))
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut props = BTreeMap::new();
+        for (k, v) in &self.scope_props {
+            props.insert(k.clone(), v.to_json());
+        }
+        Json::obj(vec![
+            ("hedged", self.hedged.to_json()),
+            ("id", Json::str(&self.id)),
+            ("key_spec", Json::str(&self.key_spec)),
+            ("note", Json::str(&self.note)),
+            (
+                "scope_attr",
+                self.scope_attr
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "scope_entity",
+                self.scope_entity
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+            ("scope_props", Json::Object(props)),
+            (
+                "source_ids",
+                Json::Array(self.source_ids.iter().map(Json::str).collect()),
+            ),
+            ("status", Json::str(self.status.as_str())),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let mut scope_props = BTreeMap::new();
+        if let Some(obj) = j.get("scope_props").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                scope_props.insert(k.clone(), Value::from_json(v)?);
+            }
+        }
+        Ok(Self {
+            id: req_str(j, "id")?,
+            key_spec: req_str(j, "key_spec")?,
+            scope_entity: opt_str(j, "scope_entity"),
+            scope_attr: opt_str(j, "scope_attr"),
+            scope_props,
+            status: Status::parse(
+                j.get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("in_effect"),
+            )?,
+            hedged: j
+                .get("hedged")
+                .map(TriState::from_json)
+                .transpose()?
+                .unwrap_or(TriState::Unattested),
+            source_ids: str_vec(j, "source_ids"),
+            note: j
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+}
+
+/// Functional key & policy schema for a class of facts or attributes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeySpec {
+    pub name: String,
+    /// Property names forming the functional key (e.g. ["entity", "attribute"] or ["place", "kind"]).
+    pub key_fields: Vec<String>,
+    pub merge_policy: MergePolicy,
+    pub min_provenance: Provenance,
+    pub recheck_days: Option<u32>,
+    pub requires_owner_approval: bool,
+}
+
+impl KeySpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.is_empty() {
+            return Err("KeySpec name cannot be empty".to_string());
+        }
+        if self.key_fields.is_empty() {
+            return Err("KeySpec must list at least one key field".to_string());
+        }
+        for f in &self.key_fields {
+            if f.eq_ignore_ascii_case("subject")
+                || f.eq_ignore_ascii_case("name")
+                || f.eq_ignore_ascii_case("key")
+                || f.eq_ignore_ascii_case("completeness")
+            {
+                return Err(format!(
+                    "invalid key field '{}': subject/name/key/completeness cannot be used as functional keys",
+                    f
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn compute_tuple(&self, a: &Assertion) -> Option<String> {
+        let mut parts = Vec::with_capacity(self.key_fields.len());
+        for f in &self.key_fields {
+            let val = match f.as_str() {
+                "entity" => Some(a.entity.clone()),
+                "attribute" => Some(a.attribute.clone()),
+                "kind" => Some(a.kind.clone()),
+                other => a.properties.get(other).map(|v| v.canonical_key()),
+            };
+            parts.push(val?);
+        }
+        Some(parts.join("\0"))
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            (
+                "key_fields",
+                Json::Array(self.key_fields.iter().map(Json::str).collect()),
+            ),
+            ("merge_policy", Json::str(self.merge_policy.as_str())),
+            ("min_provenance", Json::str(self.min_provenance.as_str())),
+            ("name", Json::str(&self.name)),
+            (
+                "recheck_days",
+                self.recheck_days
+                    .map(|d| Json::Int(d as i64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "requires_owner_approval",
+                Json::Bool(self.requires_owner_approval),
+            ),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            name: req_str(j, "name")?,
+            key_fields: str_vec(j, "key_fields"),
+            merge_policy: MergePolicy::parse(
+                j.get("merge_policy")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("materialize_dispute"),
+            )?,
+            min_provenance: Provenance::parse(
+                j.get("min_provenance")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("reported"),
+            )?,
+            recheck_days: j
+                .get("recheck_days")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as u32),
+            requires_owner_approval: j
+                .get("requires_owner_approval")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcedureBranch {
+    pub entity: String,
+    pub attribute: String,
+    pub expected: Value,
+    pub is_otherwise: bool,
+    pub next_step: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcedureStep {
+    pub step_num: u32,
+    pub actor: Option<String>,
+    pub action: String,
+    pub branches: Vec<ProcedureBranch>,
+    /// `None` means `Next: end.` when `ends == true`, or missing next step when `ends == false`.
+    pub next: Option<u32>,
+    pub ends: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Procedure {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<ProcedureStep>,
+}
+
+impl Procedure {
+    pub fn to_json(&self) -> Json {
+        let steps_j = self
+            .steps
+            .iter()
+            .map(|s| {
+                let branches_j = s
+                    .branches
+                    .iter()
+                    .map(|b| {
+                        Json::obj(vec![
+                            ("attribute", Json::str(&b.attribute)),
+                            ("entity", Json::str(&b.entity)),
+                            ("expected", b.expected.to_json()),
+                            ("is_otherwise", Json::Bool(b.is_otherwise)),
+                            ("next_step", Json::Int(b.next_step as i64)),
+                        ])
+                    })
+                    .collect();
+                Json::obj(vec![
+                    ("action", Json::str(&s.action)),
+                    (
+                        "actor",
+                        s.actor.as_deref().map(Json::str).unwrap_or(Json::Null),
+                    ),
+                    ("branches", Json::Array(branches_j)),
+                    ("ends", Json::Bool(s.ends)),
+                    (
+                        "next",
+                        s.next.map(|n| Json::Int(n as i64)).unwrap_or(Json::Null),
+                    ),
+                    ("step_num", Json::Int(s.step_num as i64)),
+                ])
+            })
+            .collect();
+        Json::obj(vec![
+            ("id", Json::str(&self.id)),
+            ("name", Json::str(&self.name)),
+            ("steps", Json::Array(steps_j)),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        let mut steps = Vec::new();
+        if let Some(arr) = j.get("steps").and_then(|v| v.as_array()) {
+            for item in arr {
+                let mut branches = Vec::new();
+                if let Some(barr) = item.get("branches").and_then(|v| v.as_array()) {
+                    for b in barr {
+                        branches.push(ProcedureBranch {
+                            entity: b
+                                .get("entity")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            attribute: b
+                                .get("attribute")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            expected: Value::from_json(b.get("expected").unwrap_or(&Json::Null))?,
+                            is_otherwise: b
+                                .get("is_otherwise")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            next_step: b
+                                .get("next_step")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as u32,
+                        });
+                    }
+                }
+                steps.push(ProcedureStep {
+                    step_num: item
+                        .get("step_num")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as u32,
+                    actor: opt_str(item, "actor"),
+                    action: item
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    branches,
+                    next: item
+                        .get("next")
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as u32),
+                    ends: item.get("ends").and_then(|v| v.as_bool()).unwrap_or(false),
+                });
+            }
+        }
+        Ok(Self {
+            id: req_str(j, "id")?,
+            name: req_str(j, "name")?,
+            steps,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapKind {
+    Miss,
+    Conflict,
+    Duplicate,
+    Stale,
+}
+
+impl GapKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GapKind::Miss => "miss",
+            GapKind::Conflict => "conflict",
+            GapKind::Duplicate => "duplicate",
+            GapKind::Stale => "stale",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "miss" => Ok(GapKind::Miss),
+            "conflict" => Ok(GapKind::Conflict),
+            "duplicate" => Ok(GapKind::Duplicate),
+            "stale" => Ok(GapKind::Stale),
+            _ => Err(format!("unknown gap kind '{}'", s)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GapEvent {
+    pub id: String,
+    pub kind: GapKind,
+    pub summary: String,
+    pub rows_found: Vec<String>,
+    pub timestamp_ms: u64,
+}
+
+impl GapEvent {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("id", Json::str(&self.id)),
+            ("kind", Json::str(self.kind.as_str())),
+            (
+                "rows_found",
+                Json::Array(self.rows_found.iter().map(Json::str).collect()),
+            ),
+            ("summary", Json::str(&self.summary)),
+            ("timestamp_ms", Json::Int(self.timestamp_ms as i64)),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            id: req_str(j, "id")?,
+            kind: GapKind::parse(req_str(j, "kind")?.as_str())?,
+            summary: j
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            rows_found: str_vec(j, "rows_found"),
+            timestamp_ms: j
+                .get("timestamp_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as u64,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRecord {
+    pub id: String,
+    pub approver: String,
+    pub scope: String,
+    pub approved_at_ms: u64,
+    pub note: String,
+}
+
+impl ApprovalRecord {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("approved_at_ms", Json::Int(self.approved_at_ms as i64)),
+            ("approver", Json::str(&self.approver)),
+            ("id", Json::str(&self.id)),
+            ("note", Json::str(&self.note)),
+            ("scope", Json::str(&self.scope)),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            id: req_str(j, "id")?,
+            approver: req_str(j, "approver")?,
+            scope: req_str(j, "scope")?,
+            approved_at_ms: j
+                .get("approved_at_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as u64,
+            note: j
+                .get("note")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchSpec {
+    pub id: String,
+    pub entity: String,
+    pub attribute: String,
+    pub last_verdict: Option<String>,
+    pub events_fired: u64,
+}
+
+impl WatchSpec {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("attribute", Json::str(&self.attribute)),
+            ("entity", Json::str(&self.entity)),
+            ("events_fired", Json::Int(self.events_fired as i64)),
+            ("id", Json::str(&self.id)),
+            (
+                "last_verdict",
+                self.last_verdict
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            id: req_str(j, "id")?,
+            entity: req_str(j, "entity")?,
+            attribute: req_str(j, "attribute")?,
+            last_verdict: opt_str(j, "last_verdict"),
+            events_fired: j
+                .get("events_fired")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as u64,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchEvent {
+    pub watch_id: String,
+    pub entity: String,
+    pub attribute: String,
+    pub from_verdict: Option<Verdict>,
+    pub to_verdict: Verdict,
+    pub trigger_row: String,
+}
+
+impl WatchEvent {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("attribute", Json::str(&self.attribute)),
+            ("entity", Json::str(&self.entity)),
+            (
+                "from_verdict",
+                self.from_verdict
+                    .map(|v| Json::str(v.as_str()))
+                    .unwrap_or(Json::Null),
+            ),
+            ("to_verdict", Json::str(self.to_verdict.as_str())),
+            ("trigger_row", Json::str(&self.trigger_row)),
+            ("watch_id", Json::str(&self.watch_id)),
+        ])
+    }
+}
+
+fn req_str(j: &Json, key: &str) -> Result<String, String> {
+    j.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("missing string field '{}'", key))
+}
+
+fn opt_str(j: &Json, key: &str) -> Option<String> {
+    j.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn str_vec(j: &Json, key: &str) -> Vec<String> {
+    j.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}

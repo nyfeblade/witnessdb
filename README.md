@@ -1,0 +1,95 @@
+# WitnessDB
+
+**WitnessDB** is a clean-slate, zero-dependency Rust database engine built to rethink how general-purpose databases work—from storage physics and schema evolution to incremental computation, transactions, vectors, and epistemic truth semantics.
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full systems specification.
+
+---
+
+## Core Capabilities (v3 SQL + PgWire + v2 General-Purpose Engine + v1 Epistemic Kernel)
+
+- **PostgreSQL v3.0 Wire Protocol TCP Server & Full SQL Engine (`src/pgwire.rs`, `src/sql/`):**
+  - Speaks real PostgreSQL Frontend/Backend Protocol v3.0 (`SSLRequest`, `StartupMessage`, Simple `'Q'` and Extended `'P'/'B'/'D'/'E'/'C'/'S'` with `$1..$N` parameter binding, SQLSTATE error codes `40001`/`23514`/`42601`/`25P02`, per-connection `SessionState`).
+  - Standard relational SQL (`CREATE TABLE/INDEX`, `INSERT`, `UPDATE`, `DELETE`, `SELECT`, Hash `JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXPLAIN`, `BEGIN/COMMIT/ROLLBACK`) **plus additive WitnessDB extensions:**
+    - `CREATE/USE/MERGE/DIFF/SHOW BRANCH` — `O(1)` copy-on-write branches & per-column algebraic 3-way merges (`MERGE SUM`, `MERGE MATERIALIZE_DISPUTE`, `MERGE STRICT_ABORT`, `MERGE LATEST_WINS`)
+    - `SELECT ... AS OF COMMIT '<hash>' [AT VALID <ts>]` — zero-mutation cryptographic time-travel & bi-temporal queries
+    - `ALTER TABLE ... EVOLVE (RENAME|ADD|DROP|WIDEN|SPLIT ...)` + `SET schema_version.<table> = N` — `O(1)` zero-rewrite bidirectional schema lenses live across concurrent sessions
+    - `CREATE INCREMENTAL VIEW ...` & `CREATE INVARIANT ... CHECK SUM >= N` — persistent DBSP standing views (`O(1)` reads) and `O(|delta|)` commit-time invariants surviving restarts
+    - `WORLD OPEN` + `UNKNOWN`, `REFUTED`, `PROVISIONAL(x)`, `DISPUTED(a, b)` + `IS DISPUTED / IS UNKNOWN` — first-class epistemic cell states
+    - `ORDER BY emb <-> [1.0, 0.0, ...] LIMIT k` — transactional vector top-k search inside the same Merkle snapshot
+    - `CHECKPOINT` and `VACUUM GC` — explicit Prolly materialization and online mark-and-sweep segment compaction
+- **Hybrid WAL + Memtable → Amortized Prolly Tree + Sealed `.idx` Footers + Reachability GC (`src/storage/`):**
+  - Self-verifying binary WAL (`WWAL`, SHA-256 per frame, torn-tail truncation recovery) + per-branch sorted Memtable overlay for fast random OLTP writes (`~131k–167k random writes/s` on disk).
+  - Strictly history-independent rolling-hash **Prolly Tree** using keyed SipHash-2-4 boundaries (128-bit per-DB OS-entropy seed in `meta.json` — note: `hash_seed` is part of repository identity, so cross-repo root equality requires a shared `ProllyConfig` or `DeltaBundle` sync) plus zero-lookahead hard node caps (`max_leaf_entries = 512`, `max_leaf_bytes = 64 KiB`, `max_internal_entries = 256`), backed by 128 MiB crash-safe segment packfiles (`seg-*.pack`) with SHA-256-verified `.idx` sidecar footers (`27.4 ms` cold reopen on 10,000,000 keys), bounded 64 MiB read cache, zero-allocation raw-slice `get()`, `O(1)` branch forks, `O(changed)` Merkle diffs (`99.89%` subtree skip on 10M keys), peer delta sync, and LCA-preserving online mark-and-sweep segment GC (`93.3%` reclamation on 15× overwrite churn).
+- **Compact Binary Typed Relations & Zero-Cost Epistemic Cells (`src/relational/codec.rs`):**
+  - Zero JSON on the hot path (`i64`, `f64`, `bool`, `text`, `bytes`, `timestamp`, `vec<f32>`), per-table `Closed` vs `Open` world modes, native bi-temporal `[valid_from, valid_to)` and confidentiality lattice labels (`flags = 0x00` = 1-byte overhead when unused).
+- **O(1) Bidirectional Versioned Schema Lenses (`src/relational/schema.rs`):**
+  - `RenameColumn`, `AddColumn`, `DropColumn`, `WidenIntToFloat`, `SplitColumn`, `JoinColumns` (`v1 ↔ v2 ↔ v3 ↔ v4`). Instant `O(1)` schema evolution with zero rows rewritten; legacy and modern clients read & write the exact same live rows concurrently.
+- **Persistent DBSP / Z-Set Incremental Dataflow & Commit Invariants (`src/relational/ivm.rs`):**
+  - Standing `IncrementalEquiJoin` (`Δ(L ⋈ R) = ΔL ⋈ R + L ⋈ ΔR + ΔL ⋈ ΔR` with confidentiality lattice join), `IncrementalGroupByAgg` (COUNT/SUM/MIN/MAX/AVG + Provenance Semiring disputed intervals + ref-counted confidentiality), and `O(|delta|)` commit-time cross-row invariants persisted across disk reopens.
+- **Unified Transactional Indexes, Adaptive Auto-Indexing & Vectors (`src/relational/index.rs`):**
+  - Order-preserving binary secondary range indexes (`<`, `<=`, `>`, `>=`, `BETWEEN`), workload-driven **Adaptive Auto-Indexer**, and transactional `Vec<f32>` cosine similarity search inside the exact same Merkle snapshot.
+- **Multi-Thread MVCC/OCC Transactions & Epistemic KB Kernel (`src/relational/concurrent.rs`, `src/engine/`, `src/query/`, `src/mcp.rs`):**
+  - Shared `ConcurrentRelationalDB` (`RwLock` + per-session `SessionState` + serializable OCC read/write-set validation), plus the v1 6-valued open-world epistemic kernel, WQL REPL, and 10-tool stdio MCP server (`witness mcp`).
+
+---
+
+## Quickstart & Benchmarks
+
+```bash
+# Build release binary (zero external crates, compiles offline)
+cargo build --release
+
+# Run all 42 unit, integration, pgwire TCP, CanonBench, Prolly & DBSP fuzz,
+# adversarial DoS/lens-law, 27-cycle OS SIGKILL crash, 40-seed DST, and 8-thread OCC tests
+cargo test --release
+
+# Launch the PostgreSQL v3.0 wire protocol TCP server (connect with psql or any Postgres driver)
+cargo run --release -- --db ./my.witnessdb serve --pg 127.0.0.1:5432
+
+# Run one-shot SQL or start the interactive SQL REPL
+cargo run --release -- --db ./my.witnessdb sql "SELECT version();"
+cargo run --release -- --db ./my.witnessdb sql-repl
+
+# Run the v2 general-purpose benchmark (WAL OLTP, DBSP IVM, Schema Lenses, Auto-Index, Vector, Segment GC)
+cargo run --release -- bench-v2
+
+# Run the real 10,000,000-key (10M) on-disk scale benchmark (stream build + fsync + 27.4ms .idx reopen + Merkle diff)
+cargo run --release -- bench-10m
+
+# Benchmark worst-case forced-split ripple write amplification on boundary-free runs (known vs. random seed)
+cargo run --release -- bench-ripple
+
+# Run the interactive epistemic feature demo, v1 benchmarks, WQL REPL, or stdio MCP server
+cargo run --release -- demo
+cargo run --release -- bench
+cargo run --release -- --db ./my.witnessdb repl
+cargo run --release -- --db ./my.witnessdb mcp
+```
+
+## Example WQL Session
+
+```sql
+-- Lane 0 operational commit (microseconds)
+ASSERT deal_beta.arr = 100000 LANE 0
+
+-- Register raw source document into CAS + transactional BM25 index
+SOURCE "Docs" URL "https://docs.example.com" TYPE official_doc BODY "lamp.on_time = 09:00."
+
+-- Lazy progressive crystallization (memoized by content hash)
+CRYSTALLIZE "lamp" BUDGET 5 STAGE
+
+-- Counterfactual "what-if" query without mutating canonical state
+GET lamp.on_time WITH PROPOSAL A-0002
+
+-- Uncertainty-preserving aggregation
+AGG SUM(arr)
+
+-- O(1) agent sandbox branch, diff, and conflict-tolerant 3-way merge
+BRANCH FORK experiment FROM main
+BRANCH CHECKOUT experiment
+ASSERT svc.limit = 1000 LANE 0
+BRANCH CHECKOUT main
+DIFF main experiment
+MERGE experiment INTO main
+```

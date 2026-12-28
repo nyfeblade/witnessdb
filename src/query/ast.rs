@@ -1,0 +1,163 @@
+//! AST for WQL (Witness Query Language).
+
+use crate::engine::AggOp;
+use crate::model::{CommitLane, MergePolicy, Polarity, Provenance, Role, SourceType, Value};
+
+#[derive(Clone, Debug)]
+pub enum Statement {
+    Ask {
+        entity: String,
+        attribute: String,
+        expected: Value,
+        as_of: Option<String>,
+        branch: Option<String>,
+        proposals: Vec<String>,
+        include_evidence: bool,
+    },
+    Get {
+        entity: String,
+        attribute: String,
+        as_of: Option<String>,
+        branch: Option<String>,
+        proposals: Vec<String>,
+        include_evidence: bool,
+    },
+    Agg {
+        op: AggOp,
+        attribute: String,
+        where_eq: Vec<(String, Value)>,
+        as_of: Option<String>,
+        branch: Option<String>,
+    },
+    Search {
+        query: String,
+        limit: usize,
+        branch: Option<String>,
+    },
+    Crystallize {
+        query: String,
+        budget: usize,
+        stage: bool,
+    },
+    Trace {
+        id: String,
+    },
+    EvalProcedure {
+        proc_id: String,
+        as_of: Option<String>,
+    },
+    Source {
+        name: String,
+        url: String,
+        source_type: SourceType,
+        source_date: Option<String>,
+        label: Option<String>,
+        body: Option<String>,
+        role: Role,
+        author: String,
+    },
+    KeySpec {
+        name: String,
+        fields: Vec<String>,
+        merge_policy: MergePolicy,
+        min_provenance: Provenance,
+        recheck_days: Option<u32>,
+        requires_approval: bool,
+        role: Role,
+        author: String,
+    },
+    Assert {
+        entity: String,
+        attribute: String,
+        value: Value,
+        polarity: Polarity,
+        lane: CommitLane,
+        claim: Option<String>,
+        source_ids: Vec<String>,
+        quote: Option<String>,
+        key_spec: Option<String>,
+        provenance: Option<Provenance>,
+        start_date: Option<String>,
+        end_date: Option<String>,
+        source_date: Option<String>,
+        derived_from: Vec<String>,
+        label: Option<String>,
+        role: Role,
+        author: String,
+    },
+    Accept {
+        id: String,
+        hedged: Option<bool>,
+        approval_id: Option<String>,
+        role: Role,
+        author: String,
+    },
+    Reject {
+        id: String,
+        reason: String,
+        merged_into: Option<String>,
+        role: Role,
+        author: String,
+    },
+    Verify {
+        id: String,
+        date: String,
+        role: Role,
+        author: String,
+    },
+    Replace {
+        old_id: String,
+        new_id: String,
+        role: Role,
+        author: String,
+    },
+    Conflict {
+        id_a: String,
+        id_b: String,
+        role: Role,
+        author: String,
+    },
+    Precedence {
+        winner_source: String,
+        loser_source: String,
+        scope_entity: Option<String>,
+        scope_attr: Option<String>,
+        whole_db: bool,
+        note: String,
+        role: Role,
+        author: String,
+    },
+    Close {
+        key_spec: String,
+        scope_entity: Option<String>,
+        scope_attr: Option<String>,
+        note: String,
+        role: Role,
+        author: String,
+    },
+    Watch {
+        entity: String,
+        attribute: String,
+    },
+    BranchFork {
+        new_branch: String,
+        from_branch: Option<String>,
+    },
+    BranchCheckout {
+        branch: String,
+    },
+    Diff {
+        base: String,
+        head: String,
+    },
+    Merge {
+        source: String,
+        target: Option<String>,
+    },
+    Gaps,
+    Branches,
+    Log {
+        limit: usize,
+    },
+    Status,
+}

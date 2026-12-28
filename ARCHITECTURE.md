@@ -1,0 +1,135 @@
+# WitnessDB Architecture
+
+**WitnessDB** is a clean-slate, zero-dependency Rust database engine designed for a world where autonomous agents, ephemeral generated software, and humans share operational and epistemic state.
+
+Rather than bolting vector sidecars, audit logs, and Markdown governance specs onto a 1970s mutable-table engine, WitnessDB compiles **truth semantics, cryptographic history, causal dependency tracking, information-flow security, and progressive structuring** into a single cohesive kernel.
+
+---
+
+## 1. Three Irreducible Primitives
+
+Everything in WitnessDB reduces to three orthogonal building blocks:
+
+### Primitive A: Content-Addressed Prolly-Tree Storage (`src/storage/`)
+- Every persisted object lives in a content-addressed store (`CAS`, keyed by SHA-256).
+- All state for a branch—primary assertions, secondary indexes, symmetric conflict edges, causal dependency graphs, transactional BM25 full-text postings, memoized crystallizations, and gap queues—lives inside **one unified Rolling-Hash Merkle Search Tree (Prolly Tree)**.
+- **Properties & Explicit Trade-Offs:**
+  - **History independence (scoped to `ProllyConfig`):** Within a repository—and across any replicas sharing the same `ProllyConfig` (`hash_seed`, masks, and node caps)—identical logical state produces the exact same 32-byte Merkle root hash regardless of insertion/deletion order.
+  - **Per-DB seed as repository identity:** Fresh on-disk databases generate a random 128-bit OS-entropy SipHash-2-4 `hash_seed` persisted in `meta.json` to defeat adversarial key-crafting DoS. Consequently, **the `hash_seed` (and `ProllyConfig`) is part of a repository's canonical identity**: two independently initialized DBs containing identical logical data will NOT share a root hash or CAS chunks unless initialized with a shared `ProllyConfig` (`Repo::open_disk_with_config`) or synced from a common origin via `DeltaBundle` (which propagates `prolly_config`).
+  - **Bounded nodes & forced-split ripple cost:** Zero-lookahead post-push caps (`max_leaf_entries = 512`, `max_leaf_bytes = 64 KiB`, `max_internal_entries = 256`) strictly bound node size even under boundary-free key runs while keeping strict history independence. Trade-off: an edit inside a boundary-free run shifts every subsequent forced-cap leaf until the next natural boundary (`O(L / max_leaf_entries)` rewrites). Under an unknown random seed, natural runs rarely exceed 512 keys (`P = (127/128)^512 ≈ 1.8%`) and `TieredStore` amortizes edits across WAL checkpoints; under a known/shared seed with adversarial keys, run `witness bench-ripple` to measure the exact linear ripple cost (`~51 KiB / 0.53 ms` at `L = 1k` up to `~2.55 MiB / 24.4 ms` at `L = 50k`).
+  - **`O(1)` copy-on-write branching:** Forking an entire database for an agent sandbox writes a single 64-char hex commit pointer.
+  - **`O(changed_chunks)` structural Merkle diff:** Comparing two branches or commits within the same repo/seed skips identical subtrees in `O(1)`.
+  - **Zero-sidecar transactional indexes:** Full-text postings, conflict graphs, and causal links branch and roll back atomically with the data.
+  - **Local-first delta sync:** Export/import only the CAS chunks missing between two Merkle roots (`DeltaBundle` carries `prolly_config`).
+
+### Primitive B: Open-World Epistemic Algebra & Provenance Semirings (`src/model/`, `src/engine/resolver.rs`, `src/engine/semiring.rs`)
+- **Six-Valued Open-World Verdicts:** Every query returns a typed verdict (`Yes`, `No`, `Disputed`, `Hedged`, `NotStated`, `Hypothetical`) accompanied by a machine-verifiable **Proof Witness** (exact assertion IDs, quotes, source links, resolution trail, and warnings).
+- **Strict Open-World Default + Scoped Closed-World Witnesses:** Missing data is `NotStated`, never `No`. `No` is only derivable from:
+  1. An explicit negative assertion (`Polarity::Negative`)
+  2. A functional key (`KeySpec`) with a single active unhedged value
+  3. An explicit scoped `CompletenessWitness` (`CLOSE ON <keys> WHERE <scope>`)
+  4. Failing the query's own equality filter
+- **Deterministic 5-Stage Read Resolution Pipeline:**
+  `Replacement DAG (cycle guard + valid-time splicing)` -> `Scoped Non-Transitive Precedence` -> `Dispute Detection (symmetric conflict edges + functional key collisions)` -> `Functional Key Exclusion` -> `Scoped Completeness Closure`.
+- **Four Orthogonal Clocks:** `source_time`, `valid_window ([start, end))`, `verified_time` (drives computed `recheck_due` staleness), and `tx_time` (write metadata). The engine forbids conflating them.
+- **Evidence Grounding & Categorical Provenance:** Assertions anchor to content-addressed `SourceArtifact` blobs via verbatim `EvidenceSpan`s (`Full`, `Partial`, `Unquotable`, `Axiomatic`, or `MarkedMissingQuote`). Confidence is categorical (`Axiomatic`, `Recorded`, `Seen`, `Reported`) with per-kind minimum thresholds—never uncalibrated floats.
+- **Tri-State Attestation:** Qualifiers such as `hedged` are `AttestedTrue`, `AttestedFalse { by, at }`, or `Unattested`, eliminating the boolean-default lie.
+- **Uncertainty-Preserving Math (Provenance Semirings):** Aggregations (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`) never ban math and never lie with fake precision. They return `{ confirmed_floor, disputed_interval: [min, max], hedged_delta, bound: Exact(witness) | OpenWorldLowerBound, confidentiality_join, proofs }`.
+- **Safe Open-World Procedure Execution:** Branch conditions evaluate against the epistemic engine. An `otherwise` branch fires only when every prior branch is proven `No`; on `NotStated` or `Disputed`, execution explicitly **suspends (`Waiting`)** with the blocking predicate.
+- **Information-Flow Confidentiality Lattice:** Every assertion and artifact carries a label set (`Public`, `Team(x)`, `Private(x)`, `Secret`). Any join, aggregate, or derived assertion automatically inherits the lattice join (`L1 ⊔ L2`). The commit kernel rejects leaking higher-classified derivations into lower-classified scopes.
+
+### Primitive C: Multi-Lane Commit Kernel, Causal Truth Maintenance & Progressive Crystallization (`src/engine/`)
+- **Multi-Lane Commits:**
+  - **Lane 0 (Axiomatic):** Authorized operational events commit directly to `InEffect` in microseconds (the signed event is its own source).
+  - **Lane 1 (Autonomous):** Invariant-checked automated writes auto-commit if evidence thresholds pass and no key collision arises (or follow the attribute's `MergePolicy`).
+  - **Lane 2 (Governed):** Full separation-of-powers enforcement (`Contributor` append-only proposals; `Reviewer` content/hedged/sources/accept/reject/merge; `Maintainer` verified_time/supersession/conflicts; causal `approved_at < committed_at` checks for owner-gated kinds).
+- **Conflict-Tolerant 3-Way Branch Merge:** Using the Commit DAG's lowest common ancestor (LCA), each predicate merges according to its `MergePolicy`: `StrictAbort`, `MaterializeDispute` (zero data loss—concurrent contradictions materialize as a symmetric `Disputed` pair!), `CrdtCounter`, `CrdtAddSet`, or `LatestAxiomatic`.
+- **Counterfactual Overlays (`WITH PROPOSAL`):** Apply proposed records onto an ephemeral in-memory Prolly snapshot without mutating branch refs, tagging all derived verdicts `Hypothetical` and surfacing prospective conflicts before acceptance.
+- **Incremental Causal Truth Maintenance (TMS):** Derived assertions record their `derived_from` read-set. When an upstream assertion is superseded, rejected, hedged, or enters `Disputed`, reverse-index BFS immediately marks downstream derivations `StalePremise` with the exact root cause.
+- **Standing Epistemic Triggers (`WATCH`):** Fire only on meaningful epistemic state transitions (`NotStated -> Yes`, `Yes -> Disputed`, `Fresh -> Stale`, `Clean -> Tainted`).
+- **Read-Driven Gap Telemetry:** Queries returning `NotStated`, `Disputed`, `Duplicate`, or `Stale` automatically emit privacy-safe `GapEvent` records into the branch's maintenance queue.
+- **Progressive Crystallization:** Raw unstructured documents ingest immediately into CAS and the transactional BM25 index. Budgeted extractors run lazily over matching spans, memoized by `(artifact_hash, extractor_id)`, automatically verifying verbatim quote grounding and emitting candidate assertions.
+
+---
+
+## 2. On-Disk Layout
+
+```
+<db_path>/
+├── objects/
+│   ├── seg-NNNNNN.pack  # 128 MiB crash-safe append-only CAS frames ("WDB1" + len + SHA-256 + payload)
+│   └── seg-NNNNNN.idx   # SHA-256-verified sealed segment index sidecar ("WIDX", sub-25ms cold reopen)
+├── wal/
+│   └── <branch>.wal     # Self-verifying binary WAL ("WWAL" + SHA-256 per tx batch, torn-tail truncation)
+├── refs/
+│   └── heads/
+│       └── <branch>     # 64-char hex Commit hash (atomic tmp+fsync+rename; O(1) branch fork)
+├── HEAD                 # Current active branch name
+└── meta.json            # Format version & DB config
+```
+
+## 3. Unified Prolly Keyspace
+
+All state for a single branch commit lives in one Prolly Tree keyed by structured prefixes:
+
+| Prefix | Contents |
+|---|---|
+| `a/<id>` | Canonical `Assertion` JSON |
+| `idx/ea/<entity>\0<attr>\0<id>` | Secondary lookup index by `(entity, attribute)` |
+| `idx/key/<spec>\0<key_tuple>\0<id>` | Functional key index |
+| `idx/conf/<id_a>\0<id_b>` | Symmetric conflict adjacency (stored in both directions) |
+| `idx/repl_by/<old_id>\0<new_id>` | Forward supersession edge |
+| `idx/dep/<upstream_id>\0<downstream_id>` | Reverse causal lineage index for TMS propagation |
+| `src/<source_id>` | `SourceArtifact` metadata + CAS blob hash |
+| `prec/<rule_id>` | Scoped non-transitive `PrecedenceRule` |
+| `comp/<witness_id>` | Scoped `CompletenessWitness` |
+| `keyspec/<name>` | `KeySpec` (functional key fields, merge policy, min provenance) |
+| `proc/<proc_id>` | Checkable `Procedure` |
+| `tok/<term>\0<doc_id>` | Transactional BM25 inverted index posting |
+| `doclen/<doc_id>` | Document token length for BM25 scoring |
+| `crys/<artifact_hash>\0<extractor>` | Memoized progressive crystallization output |
+| `gap/<gap_id>` | Read-driven `GapEvent` |
+| `appr/<approval_id>` | `ApprovalRecord` (`approved_at`, approver, scope) |
+| `watch/<watch_id>` | Standing reactive `WatchSpec` |
+| `meta/seq` | Monotonic ID allocator state |
+
+---
+
+## 4. WitnessDB v2: General-Purpose Relational, Storage & Dataflow Architecture (`src/relational/`, `src/storage/{wal,tiered}.rs`)
+
+Beyond knowledge bases, v2 generalizes WitnessDB into a full general-purpose transactional, analytical, and reactive engine built directly on top of the Content-Addressed Prolly Tree:
+
+1. **Hybrid WAL + Memtable → Amortized Prolly Tree + Online Segment GC (`src/storage/{wal,tiered,cas}.rs`):**
+   - Append-only self-verifying binary WAL (`WWAL`, SHA-256 per batch frame) + per-branch sorted `BTreeMap` Memtable absorbs random OLTP writes in `O(log M)` without per-key leaf rewrite amplification.
+   - Merged range scans (`scan_range`) combine Memtable + Prolly base in sorted order; checkpoints amortize into one `O(K log N)` canonical Prolly batch and truncate the WAL cleanly.
+   - `CasStore::gc_compact` performs online mark-and-sweep compaction across live branch roots into fresh pack segments and unlinks obsolete dead segments.
+2. **Compact Binary Tuples & Zero-Cost Epistemic Cells (`src/relational/codec.rs`):**
+   - Raw binary encoding (`i64`, `f64`, `bool`, `text`, `bytes`, `timestamp`, `vec<f32>`), 1-byte zero-overhead metadata flags when valid-time and confidentiality are default, order-preserving binary index keys (sign-flipped `i64`, IEEE-754 sortable `f64`, null-escaped UTF-8), and tagged cell states (`Known | Unknown | Refuted | Provisional | Disputed`).
+3. **O(1) Bidirectional Versioned Schema Lenses (`src/relational/schema.rs`):**
+   - Every binary row carries its `schema_version: u32`. Composable bidirectional lenses (`RenameColumn`, `AddColumn`, `DropColumn`, `WidenIntToFloat`, `SplitColumn`, `JoinColumns`) allow `O(1)` schema evolution with zero table rewrites while `v1` and `vN` clients concurrently read and write live rows.
+4. **DBSP / Z-Set Incremental Dataflow & Commit Invariants (`src/relational/ivm.rs`):**
+   - Standing `IncrementalEquiJoin` (`Δ(L ⋈ R) = ΔL ⋈ R + L ⋈ ΔR + ΔL ⋈ ΔR`), `IncrementalGroupByAgg` (with exact Provenance Semiring disputed intervals and ref-counted confidentiality), and `O(|delta|)` commit-time `IvmInvariant` validation before WAL/storage writes.
+5. **Unified Transactional Range, Adaptive Auto-Index, and Vector Search (`src/relational/index.rs`):**
+   - Secondary range indexes (`rel/idx/<table>/<col>/<order_key>/<pk>`) and vector projections (`rel/vec/<table>/<col>/<pk>`) live inside the exact same Merkle snapshot. `AutoIndexTracker` promotes hot unindexed filter predicates to transactional indexes automatically.
+6. **OCC Transactions & Per-Column Algebraic 3-Way Merge (`src/relational/engine.rs`):**
+   - Serializable Snapshot OCC (`begin_tx` / `commit_tx` / `rollback_tx`) for short OLTP; `O(1)` branches with per-column merge laws (`StrictAbort`, `MaterializeDispute`, `CrdtCounter`, `LatestWins`) for concurrent long-lived workflows.
+
+---
+
+## 5. WitnessDB v3: Drop-In PostgreSQL Adoption Layer, Sealed `.idx` Footers & DST (`src/sql/`, `src/pgwire.rs`, `src/relational/concurrent.rs`)
+
+v3 makes WitnessDB directly consumable by existing SQL applications, drivers, and concurrent multi-session workloads without sacrificing any v2 storage or semantic breakthroughs:
+
+1. **Sealed Cryptographic `.idx` Segment Footers (`src/storage/cas.rs`):**
+   - On segment rollover, `sync()` (`>= 256 KiB`), and `gc_compact()`, WitnessDB atomically writes a compact `"WIDX"` `.idx` sidecar (`seg-NNNNNN.idx`) recording `(pack_len, entry_count, entries[], sha256_footer)`.
+   - On cold reopen, `open_disk()` verifies BOTH the SHA-256 footer AND exact `.pack` file length before fast-loading the entire segment index—cutting 10M-key cold reopen from `1,603.4 ms` to **`22.5 ms` (`71×` faster)** while falling back cleanly to full sequential frame scan + torn-tail truncation on any crash or corruption.
+2. **LCA-Preserving Online Segment GC (`src/storage/tiered.rs`, `src/storage/repo.rs`):**
+   - Even when `gc_compact(keep_history = false)` purges obsolete overwrite history, WitnessDB automatically preserves pairwise branch LCAs and their lightweight commit-header links so active 3-way branch merges retain their exact common-ancestor snapshot across arbitrary GC cycles.
+3. **Persistent DBSP Views & Commit Invariants (`src/relational/{ivm,engine}.rs`):**
+   - Standing DBSP view definitions (`rel/ivm/def/<name>`) and invariants (`rel/ivm/inv/<name>`) persist inside the branch snapshot and automatically restore on `RelationalDB::open_disk()` and `checkout()`.
+4. **Full SQL Engine + Cost-Based Planner (`src/sql/`):**
+   - Zero-dependency SQL lexer, recursive-descent parser, and cost-based planner choosing `O(1)` DBSP `IncrementalViewScan`, `TimeTravelCommitScan`, `TransactionalVectorTopKScan`, `PrimaryKeySeek`, `SecondaryIndexRangeScan` (with Adaptive Auto-Indexing), `HashJoin`, and `SemiringGroupBy`.
+5. **Zero-Dependency PostgreSQL v3.0 Wire Protocol TCP Server (`src/pgwire.rs`, `witness serve --pg`):**
+   - Speaks real Postgres Frontend/Backend Protocol v3.0 (Simple `'Q'` and Extended `'P'/'B'/'D'/'E'/'C'/'S'` with `$1..$N` binding, SQLSTATE errors, multi-thread `ConcurrentRelationalDB` with per-connection `SessionState` isolating branch, schema-version pins, clearance, and active OCC transaction).
+6. **Deterministic Simulation Testing & Multi-Thread Concurrency Verification (`tests/v3_dst_simulator.rs`):**
+   - 40-seed fault-injection simulator interleaving ledger transfers, branch forks/merges, schema evolutions, online GC, and torn WAL/pack/corrupt-`.idx` faults—plus 8-worker + 2-reader real multi-thread OCC stress testing verifying strict serializable conservation.
