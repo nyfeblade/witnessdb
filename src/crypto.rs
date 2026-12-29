@@ -11,6 +11,13 @@
 //! - Calling `shred_subject("customer:42")` destroys the DEK in RAM and on disk in `O(1)`,
 //!   making every historical snapshot, branch, and backup of that customer's PII mathematically
 //!   unrecoverable while reads surface a clean `DecryptedPayload::Redacted` state.
+//!
+//! > **Security / Production Caveat:** `WDB_ENV1` (SHA-256 CTR + HMAC-SHA256 with local
+//! > `keystore.json`) is a zero-dependency proof-of-architecture for `O(1)` crypto-shredding
+//! > over immutable Merkle history. Regulated production deployments handling live PII should
+//! > swap this envelope backend for a standard audited AEAD (AES-256-GCM or ChaCha20-Poly1305)
+//! > backed by an external KMS / HSM (e.g., AWS KMS, GCP KMS, HashiCorp Vault) with key rotation
+//! > and constant-time primitives.
 
 use std::collections::BTreeMap;
 use std::fs;
