@@ -18,6 +18,7 @@ use std::time::Instant;
 use crate::engine::commit::load_source;
 use crate::engine::graph::{edges_for_node, EdgeKind};
 use crate::engine::resolver::{load_all_assertions, load_assertion};
+use crate::memory::seams::{cosine_similarity, Embedder};
 use crate::memory::tokens::{estimate_tokens, truncate_to_token_budget};
 use crate::memory::types::{
     EdgeRelation, MemoryError, MountInfo, OmittedReasons, OverriddenClaimRef, RecallBuckets,
@@ -49,6 +50,7 @@ struct ResolvedCandidate {
     decay: f64,
     bm25_score: f64,
     lexical_score: f64,
+    semantic_score: f64,
     overrides_parent: bool,
     overridden_claims: Vec<OverriddenClaimRef>,
     composite_score: f64,
@@ -73,6 +75,18 @@ pub fn recall_single_tree(
 pub fn recall_snapshots(
     snapshots: &[MountSnapshot<'_>],
     req: &RecallRequest,
+) -> Result<RecallResult, MemoryError> {
+    recall_snapshots_with_embedder(snapshots, req, None)
+}
+
+/// Run 5-bucket token-budgeted recall with an optional pluggable [`Embedder`] (Seam 1).
+///
+/// When `embedder` is `None` (default), zero vector work occurs and local recall remains
+/// pure zero-dependency BM25 + lexical + graph + scope ranking.
+pub fn recall_snapshots_with_embedder(
+    snapshots: &[MountSnapshot<'_>],
+    req: &RecallRequest,
+    embedder: Option<&dyn Embedder>,
 ) -> Result<RecallResult, MemoryError> {
     let started = Instant::now();
     let eval_now_ms = req.as_of_ms.unwrap_or_else(now_ms);
@@ -196,8 +210,14 @@ pub fn recall_snapshots(
         }
     }
 
-    // Bounded fallback scan ONLY when query is empty or zero BM25 matches occurred across ALL mounts.
-    if query_trimmed.is_empty() || total_bm25_hits == 0 {
+    // Bounded fallback scan when query is empty, zero BM25 matches occurred, OR an optional
+    // pluggable `Embedder` is attached (enabling pure semantic synonym matches!).
+    let query_embedding: Option<Vec<f32>> = match embedder {
+        Some(emb) if !query_trimmed.is_empty() => Some(emb.embed(query_trimmed)?),
+        _ => None,
+    };
+
+    if query_trimmed.is_empty() || total_bm25_hits == 0 || query_embedding.is_some() {
         for &m_idx in &order_desc {
             let snap = &snapshots[m_idx];
             let all = load_all_assertions(snap.tree).map_err(MemoryError::Storage)?;
@@ -208,6 +228,7 @@ pub fn recall_snapshots(
                 if seen_mount_aid.insert((m_idx, a.id.clone())) {
                     let lex = lexical_match_score(&a, &query_terms);
                     if query_trimmed.is_empty()
+                        || query_embedding.is_some()
                         || lex > 0.0
                         || a.effective_tier() == MemoryTier::Pinned
                         || a.needs_recheck.is_some()
@@ -338,7 +359,15 @@ pub fn recall_snapshots(
 
     let mut candidates: Vec<ResolvedCandidate> = Vec::new();
     for (_key, mut idxs) in by_key {
-        idxs.sort_by(|&a, &b| entries[b].priority_tuple.cmp(&entries[a].priority_tuple));
+        // Non-expired claims ALWAYS outrank expired ephemeral TTL claims so a dead session
+        // lease can never shadow a live durable claim in a parent scope (`project` / `global`).
+        idxs.sort_by(|&a, &b| {
+            let a_live = entries[a].state.freshness != FreshnessState::Expired;
+            let b_live = entries[b].state.freshness != FreshnessState::Expired;
+            b_live
+                .cmp(&a_live)
+                .then_with(|| entries[b].priority_tuple.cmp(&entries[a].priority_tuple))
+        });
         let winner_i = idxs[0];
         let winner_scope_pri = entries[winner_i].priority_tuple.0;
         let winner_mount = entries[winner_i].mount_idx;
@@ -346,8 +375,10 @@ pub fn recall_snapshots(
         let mut overridden: Vec<OverriddenClaimRef> = Vec::new();
         for &other_i in &idxs[1..] {
             let other = &entries[other_i];
-            let lower_scope =
-                other.priority_tuple.0 < winner_scope_pri || other.mount_idx != winner_mount;
+            let lower_scope = other.state.freshness != FreshnessState::Expired
+                && (other.priority_tuple.0 < winner_scope_pri
+                    || (other.priority_tuple.0 == winner_scope_pri
+                        && other.mount_idx != winner_mount));
             if lower_scope {
                 let info = &snapshots[other.mount_idx].info;
                 overridden.push(OverriddenClaimRef {
@@ -361,13 +392,15 @@ pub fn recall_snapshots(
             }
         }
 
-        // Check true contradictions among same-scope siblings via `classify_conflict`!
+        // Check true contradictions among same-scope non-expired siblings via `classify_conflict`!
         let mut true_contradiction_idxs: HashSet<usize> = HashSet::new();
         for a_pos in 0..idxs.len() {
             for b_pos in (a_pos + 1)..idxs.len() {
                 let ea = &entries[idxs[a_pos]];
                 let eb = &entries[idxs[b_pos]];
-                if ea.priority_tuple.0 == eb.priority_tuple.0
+                if ea.state.freshness != FreshnessState::Expired
+                    && eb.state.freshness != FreshnessState::Expired
+                    && ea.priority_tuple.0 == eb.priority_tuple.0
                     && ea.mount_idx == eb.mount_idx
                     && (!ea.assertion.value.equals_loose(&eb.assertion.value)
                         || ea.assertion.polarity != eb.assertion.polarity)
@@ -403,7 +436,22 @@ pub fn recall_snapshots(
             let overrides_parent = pos == 0 && !overridden.is_empty();
             let decay = e.assertion.decay_factor(eval_now_ms);
             let lex = lexical_match_score(&e.assertion, &query_terms);
-            let relevance = (e.bm25_score + lex).max(if query_terms.is_empty() { 1.0 } else { 0.0 });
+            let sem = if let (Some(emb), Some(ref qv)) = (embedder, &query_embedding) {
+                let text = format!(
+                    "{} {} {}",
+                    e.assertion.entity,
+                    e.assertion.attribute,
+                    display_claim(&e.assertion)
+                );
+                match emb.embed(&text) {
+                    Ok(cv) => cosine_similarity(qv, &cv).max(0.0),
+                    Err(_) => 0.0,
+                }
+            } else {
+                0.0
+            };
+            let relevance = (e.bm25_score + lex + sem * 2.0)
+                .max(if query_terms.is_empty() { 1.0 } else { 0.0 });
             let scope_boost = match e.effective_scope {
                 ScopeKind::Global => 0.0,
                 ScopeKind::Project => 0.12,
@@ -444,6 +492,7 @@ pub fn recall_snapshots(
                 decay,
                 bm25_score: e.bm25_score,
                 lexical_score: lex,
+                semantic_score: sem,
                 overrides_parent,
                 overridden_claims: if overrides_parent {
                     overridden.clone()
@@ -467,7 +516,10 @@ pub fn recall_snapshots(
     let mut stale_seed_keys: Vec<(usize, String)> = Vec::new();
 
     for c in candidates {
-        let matched_query = query_terms.is_empty() || c.bm25_score > 0.0 || c.lexical_score > 0.0;
+        let matched_query = query_terms.is_empty()
+            || c.bm25_score > 0.0
+            || c.lexical_score > 0.0
+            || c.semantic_score >= 0.35;
         let info = &snapshots[c.mount_idx].info;
 
         if c.state.is_stale_or_expired() {
@@ -1113,6 +1165,9 @@ fn explain_selection(c: &ResolvedCandidate, bucket: &str) -> String {
         parts.push(format!("bm25={:.2}", c.bm25_score));
     } else if c.lexical_score > 0.0 {
         parts.push(format!("lex={:.2}", c.lexical_score));
+    }
+    if c.semantic_score >= 0.35 {
+        parts.push(format!("vec={:.2}", c.semantic_score));
     }
     if c.overrides_parent {
         let scopes: Vec<&str> = c

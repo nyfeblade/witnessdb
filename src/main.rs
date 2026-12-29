@@ -18,7 +18,9 @@ use witnessdb::git_sync::{
     install_git_hooks, sync_from_git, uninstall_git_hooks, GitSyncOptions,
 };
 use witnessdb::mcp::{run_mcp_stdio_with_policy, McpPolicy};
-use witnessdb::memory::{RecallRequest, ScopeMountSpec, ScopeMountStack};
+use witnessdb::memory::{
+    generate_harness_setup, RecallRequest, ScopeMountSpec, ScopeMountStack, SetupOptions,
+};
 use witnessdb::model::{Role, ScopeKind, Value};
 use witnessdb::pgwire::PgWireServer;
 use witnessdb::query::execute_wql;
@@ -56,6 +58,9 @@ fn run() -> Result<(), String> {
     let mut git_branch_filter: Option<String> = None;
     let mut env_filter: Option<String> = None;
     let mut as_of_ms: Option<u64> = None;
+    let mut setup_format: String = "all".to_string();
+    let mut write_skill_path: Option<PathBuf> = None;
+    let mut session_ttl_ms: u64 = 3_600_000;
     let mut include_shadowed = false;
     let mut dry_run = false;
     let mut quiet = false;
@@ -151,6 +156,30 @@ fn run() -> Result<(), String> {
                     n.parse::<u64>()
                         .map_err(|_| format!("invalid --as-of-ms '{}'", n))?,
                 );
+            }
+            "--format" => {
+                i += 1;
+                let f = args
+                    .get(i)
+                    .ok_or("--format requires all | mcp | skill | t3")?;
+                setup_format = f.to_ascii_lowercase();
+            }
+            "--write-skill" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or("--write-skill requires an output file path")?;
+                write_skill_path = Some(PathBuf::from(p));
+            }
+            "--ttl-ms" => {
+                i += 1;
+                let n = args
+                    .get(i)
+                    .ok_or("--ttl-ms requires a positive integer (milliseconds)")?;
+                session_ttl_ms = n
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --ttl-ms '{}'", n))?
+                    .max(1);
             }
             "--include-shadowed" => include_shadowed = true,
             "--dry-run" => dry_run = true,
@@ -352,6 +381,127 @@ fn run() -> Result<(), String> {
                     rep.evidence_type.as_str(),
                     rep.copied_sources.len()
                 );
+            }
+            Ok(())
+        }
+        "session-commit" => {
+            let target = to_rev
+                .or_else(|| positional.get(1).cloned())
+                .ok_or("session-commit requires --to <target_scope_or_mount> [claim_id...]")?;
+            let claim_ids: Vec<String> = if positional.len() > 1 {
+                positional[1..]
+                    .iter()
+                    .filter(|p| p.as_str() != target.as_str())
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let role = match role_arg {
+                Some(ref r) => Role::parse(r)?,
+                None => Role::Reviewer,
+            };
+            let rep = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                let src = from_rev.as_deref().unwrap_or("session");
+                stack
+                    .commit_session_exit(src, &target, &claim_ids, role, "cli-session-exit")
+                    .map_err(|e| e.to_string())?
+            } else {
+                let scope = ScopeKind::parse(&target)?;
+                let mut db = open_or_mem(db_path)?;
+                db.commit_session_exit(
+                    from_rev.as_deref(),
+                    scope,
+                    &claim_ids,
+                    role,
+                    "cli-session-exit",
+                )
+                .map_err(|e| e.to_string())?
+            };
+            if json_mode {
+                println!("{}", rep.to_json().to_pretty_string());
+            } else {
+                println!(
+                    "SESSION COMMIT {} -> {} ({}) | promoted={} skipped={}",
+                    rep.session_mount,
+                    rep.target_mount,
+                    rep.target_scope.as_str(),
+                    rep.promoted.len(),
+                    rep.skipped.len()
+                );
+                for p in &rep.promoted {
+                    println!(
+                        "  + {} -> {} [tier={}, type={}]",
+                        p.source_claim_id,
+                        p.target_claim_id,
+                        p.upgraded_tier.as_str(),
+                        p.evidence_type.as_str()
+                    );
+                }
+                for s in &rep.skipped {
+                    println!("  - {} skipped ({})", s.claim_id, s.reason);
+                }
+            }
+            Ok(())
+        }
+        "setup" => {
+            let role = match role_arg {
+                Some(ref r) => Role::parse(r)?,
+                None => Role::Contributor,
+            };
+            let bin_str = match witness_bin {
+                Some(b) => b.to_string_lossy().to_string(),
+                None => env::current_exe()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| "witness".to_string()),
+            };
+            let db_str = db_path
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| ".witnessdb".to_string());
+            let opts = SetupOptions {
+                witness_bin: bin_str,
+                db_path: db_str,
+                role,
+                mounts: mount_specs,
+                default_token_budget: fit_tokens,
+                session_lease_ttl_ms: session_ttl_ms,
+            };
+            let bundle = generate_harness_setup(&opts);
+            if let Some(out_path) = write_skill_path {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                std::fs::write(&out_path, &bundle.skill_md).map_err(|e| e.to_string())?;
+                if !json_mode {
+                    eprintln!("Wrote portable SKILL.md to {:?}", out_path);
+                }
+            }
+            if json_mode {
+                println!("{}", bundle.to_json().to_pretty_string());
+            } else {
+                match setup_format.as_str() {
+                    "mcp" => println!("{}", bundle.mcp_config_json),
+                    "skill" => print!("{}", bundle.skill_md),
+                    "t3" => print!("{}", bundle.t3_worktree_preset),
+                    "all" => {
+                        println!("## 1. MCP Config JSON (least-privilege --role {})\n```json\n{}\n```\n", opts.role.as_str(), bundle.mcp_config_json);
+                        println!("## 2. Portable SKILL.md\n{}", bundle.skill_md);
+                        println!("## 3. Optional T3 Code Worktree Preset (zero core coupling)\n{}", bundle.t3_worktree_preset);
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown --format '{}': expected all | mcp | skill | t3",
+                            other
+                        ));
+                    }
+                }
             }
             Ok(())
         }
@@ -694,33 +844,34 @@ fn split_statements(s: &str) -> Vec<String> {
 fn print_usage() {
     println!("WitnessDB — Persistent memory for AI agents that knows when it's wrong.");
     println!();
-    println!("USAGE:");
-    println!("  witness demo                          Run end-to-end showcase of all 7 breakthroughs");
-    println!("  witness bench                         Run v1 epistemic benchmarks");
-    println!("  witness bench-v2                      Run v2 relational, WAL, DBSP, lens, auto-index, GC bench");
-    println!("  witness bench-ripple                  Benchmark forced-split ripple cost on boundary-free runs");
-    println!("  witness bench-vec                     Benchmark linear cosine top-k at 10k-50k embeddings");
-    println!("  witness bench-10m [N]                 Run real 10M-key on-disk scale benchmark");
-    println!("  witness init <dir>                    Initialize a persistent WitnessDB on disk");
-    println!("  witness [--db <dir>] [--json] exec <WQL>   Execute WQL statement(s)");
-    println!("  witness [--db <dir>] [--json] repl         Start interactive WQL REPL");
-    println!("  witness [--db <dir>] sql <SQL>             Execute SQL statement(s)");
-    println!("  witness [--db <dir>] sql-repl              Start interactive SQL REPL");
+    println!("CORE MEMORY-STATE ENGINE:");
+    println!("  witness init <dir>                          Initialize a persistent WitnessDB store on disk");
+    println!("  witness [--db <dir>] [--mount <scope>:<R|RW>:<label>:<dir>[:<branch>]]... [--fit <N>] [--hops <H>] [--git-branch <br>] [--env <e>] [--json] recall <query>");
+    println!("                                              5-bucket token-budgeted recall with explainable RecallReceipt");
+    println!("  witness [--db <dir>] [--mount ...] [--role reviewer] [--json] promote <claim_id> --to <scope_or_mount> [--from <mount>]");
+    println!("                                              Promote a verified claim upward to a broader writable scope");
+    println!("  witness [--db <dir>] [--mount ...] [--role reviewer] [--from <session>] --to <scope_or_mount> [--json] session-commit [claim_id...]");
+    println!("                                              Batch exit commit for an ephemeral TTL-leased session scope");
+    println!("  witness [--db <dir>] [--role contributor|reviewer|maintainer|owner] mcp");
+    println!("                                              Run local JSON-RPC 2.0 MCP server over stdio (default: contributor)");
+    println!("  witness [--db <dir>] [--role contributor|reviewer] [--mount ...] [--format all|mcp|skill|t3] [--write-skill <path>] [--json] setup");
+    println!("                                              Emit least-privilege MCP config, portable SKILL.md, & optional T3 Code worktree preset");
+    println!("  witness [--db <dir>] [--json] sync-git [--repo <git>] [--from <rev>] [--to <rev>] [--dry-run] [--quiet]");
+    println!("                                              Read-only Git listener: invalidates stale direct, structural, empirical & derived claims");
+    println!("  witness [--db <dir>] install-git-hook [--repo <git>]   Install opt-in non-blocking post-commit & post-merge hooks");
+    println!("  witness uninstall-git-hook [--repo <git>]              Remove opt-in WitnessDB Git hook blocks cleanly");
+    println!();
+    println!("SQL, WIRE PROTOCOL, PORTABILITY & BENCHMARKS:");
+    println!("  witness [--db <dir>] sql <SQL>              Execute SQL / RECALL / PROPOSE / RESOLVE RECHECK statements");
+    println!("  witness [--db <dir>] sql-repl               Start interactive SQL REPL");
     println!("  witness [--db <dir>] serve [--pg host:port] Run PostgreSQL v3 wire TCP server");
+    println!("  witness [--db <dir>] [--json] exec <WQL>    Execute WQL statement(s)");
+    println!("  witness [--db <dir>] [--json] repl          Start interactive WQL REPL");
     println!("  witness backup <db_dir> <backup_dir>        Incremental PITR mirror (skips sealed segments, excludes keystore)");
     println!("  witness restore <backup_dir> <target_dir>   Restore & cryptographically verify all branches");
     println!("  witness export-wdb <db_dir> <out.wdb>       Export single-file SHA-256-sealed portable .wdb archive");
     println!("  witness import-wdb <in.wdb> <target_dir>    Verify & unpack single-file .wdb archive");
-    println!("  witness [--db <dir>] [--json] sync-git [--repo <git>] [--from <rev>] [--to <rev>] [--dry-run] [--quiet]");
-    println!("                                              Read-only Git listener: auto-fires SUPERSEDE SOURCE on changed tracked files (alias: sync)");
-    println!("  witness [--db <dir>] install-git-hook [--repo <git>]   Install opt-in non-blocking post-commit & post-merge hooks");
-    println!("  witness uninstall-git-hook [--repo <git>]              Remove opt-in WitnessDB Git hook blocks cleanly");
-    println!("  witness [--db <dir>] [--mount <scope>:<R|RW>:<label>:<dir>[:<branch>]]... [--fit <N>] [--hops <H>] [--json] recall <query>");
-    println!("                                              Token-budgeted Memory-State recall with layered scope resolution");
-    println!("  witness [--db <dir>] [--mount ...] [--role reviewer] [--json] promote <claim_id> --to <scope_or_mount> [--from <mount>]");
-    println!("                                              Promote a verified claim upward to a broader writable scope");
-    println!("  witness [--db <dir>] [--role contributor|reviewer|maintainer|owner] mcp");
-    println!("                                              Run JSON-RPC 2.0 MCP server over stdio (default role: contributor; cross-process locked)");
+    println!("  witness demo | bench | bench-v2 | bench-ripple | bench-vec | bench-10m [N]");
 }
 
 fn print_wql_help() {

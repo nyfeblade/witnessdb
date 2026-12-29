@@ -1066,3 +1066,59 @@ impl PromoteReport {
         ])
     }
 }
+
+/// One claim left behind during an ephemeral `session` batch exit commit (expires via TTL lease).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionExitSkipped {
+    pub claim_id: String,
+    pub reason: String,
+}
+
+impl SessionExitSkipped {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("claim_id", Json::str(&self.claim_id)),
+            ("reason", Json::str(&self.reason)),
+        ])
+    }
+}
+
+/// Report from a batch exit commit of an ephemeral `session` scope (e.g., Swarm worker exit).
+///
+/// Verified, current claims promote cleanly upward to the target writable scope; unpromoted
+/// scratch notes stay inside the session scope and expire automatically via their TTL lease.
+#[derive(Clone, Debug)]
+pub struct SessionExitReport {
+    pub session_mount: String,
+    pub target_mount: String,
+    pub target_scope: ScopeKind,
+    pub lease_ttl_ms: Option<u64>,
+    pub promoted: Vec<PromoteReport>,
+    pub skipped: Vec<SessionExitSkipped>,
+}
+
+impl SessionExitReport {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            (
+                "lease_ttl_ms",
+                self.lease_ttl_ms
+                    .map(|v| Json::Int(v as i64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "promoted",
+                Json::Array(self.promoted.iter().map(|p| p.to_json()).collect()),
+            ),
+            ("promoted_count", Json::Int(self.promoted.len() as i64)),
+            ("session_mount", Json::str(&self.session_mount)),
+            (
+                "skipped",
+                Json::Array(self.skipped.iter().map(|s| s.to_json()).collect()),
+            ),
+            ("skipped_count", Json::Int(self.skipped.len() as i64)),
+            ("target_mount", Json::str(&self.target_mount)),
+            ("target_scope", self.target_scope.to_json()),
+        ])
+    }
+}

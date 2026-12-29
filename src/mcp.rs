@@ -655,6 +655,66 @@ fn dispatch_tool(
             };
             Ok(rep.to_json())
         }
+        "commit_session" => {
+            let target_scope = req_arg_str(args, "target_scope")?;
+            let requested_role = args
+                .get("role")
+                .and_then(|v| v.as_str())
+                .map(Role::parse)
+                .transpose()?;
+            let role = match (policy.pinned_role, requested_role) {
+                (Some(pinned), Some(req)) if req != pinned => {
+                    return Err(format!(
+                        "role violation: MCP server is pinned to '{}'; agent cannot self-declare '{}'",
+                        pinned.as_str(),
+                        req.as_str()
+                    ));
+                }
+                (Some(pinned), _) => pinned,
+                (None, Some(req)) => req,
+                (None, None) => Role::Reviewer,
+            };
+            let author = args
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mcp-session-exit");
+            let session_scope = args.get("session_scope").and_then(|v| v.as_str());
+            let claim_ids: Vec<String> = args
+                .get("claim_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mount_specs: Vec<String> = args
+                .get("mounts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let rep = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                let src = session_scope.unwrap_or("session");
+                stack
+                    .commit_session_exit(src, &target_scope, &claim_ids, role, author)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let scope = ScopeKind::parse(&target_scope)?;
+                db.commit_session_exit(session_scope, scope, &claim_ids, role, author)
+                    .map_err(|e| e.to_string())?
+            };
+            Ok(rep.to_json())
+        }
         other => Err(format!("unknown tool '{}'", other)),
     }
 }
@@ -819,6 +879,19 @@ fn tool_catalog() -> Json {
                 ("author", "string"),
             ],
             vec!["claim_id", "target_scope"],
+        ),
+        tool(
+            "commit_session",
+            "Batch exit commit for an ephemeral session scope (e.g. Swarm worker exit): promotes verified, current claims upward to a writable target scope (e.g. project) while leaving unpromoted scratch notes to expire naturally via their TTL lease.",
+            vec![
+                ("target_scope", "string"),
+                ("session_scope", "string"),
+                ("claim_ids", "array"),
+                ("mounts", "array"),
+                ("role", "string"),
+                ("author", "string"),
+            ],
+            vec!["target_scope"],
         ),
     ])
 }

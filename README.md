@@ -2,7 +2,7 @@
 
 **WitnessDB — Persistent memory for AI agents that knows when it's wrong.**
 
-When a policy doc, code file, watched directory, test run, or upstream assumption changes, WitnessDB doesn't silently serve stale facts—it tracks every claim across four orthogonal axes (`evidence`, `freshness`, `agreement`, `lifecycle`) and five explicit evidence types (`direct`, `derived`, `structural`, `empirical`, `declared`), excludes stale claims from trusted recall with explainable token-budget receipts, and ripples staleness through downstream conclusions automatically.
+WitnessDB is one cohesive, opinionated, zero-dependency Rust memory engine for AI agents. When a policy doc, source file, watched directory, test run, or upstream assumption changes, WitnessDB doesn't silently serve stale facts—it flags affected and derived claims, excludes stale truth from token-budgeted recall, and explains exactly why in a compact receipt.
 
 ### The "All → Enterprise" Causal Ripple & Token-Budgeted Recall
 
@@ -24,176 +24,115 @@ RECALL 'refund policy' FIT 1200 TOKENS;
 RESOLVE RECHECK A-0001 AS refuted REASON 'Policy narrowed from All to Enterprise; Customer X is on Free tier.';
 ```
 
-### Memory-State Engine (P0 / P1 / P2)
+---
 
-- **4-Axis Orthogonal Epistemic State:** `evidence` (`inferred | verified | declared`) × `freshness` (`current | stale | expired`) × `agreement` (`uncontested | disputed | resolved`) × `lifecycle` (`active | superseded | archived`) — so a claim can be simultaneously `verified`, `stale`, `disputed`, and `active`.
-- **5 Evidence Types with Distinct Invalidation Rules:** `direct` (clause hash), `derived` (parent cascade), `structural` (watched file/dir globs via read-only `witness sync-git`), `empirical` (test/run + watched code paths / TTL), and `declared` (human invariant immune to automated drift).
-- **Read-Only Git-Branch & Context Tagging:** Optional `git_branch` and `env` tags classify differences into `contradiction`, `branch_diff`, `historical_diff`, or `env_diff` so `feature/auth` vs. `main` never raises fake disputes.
-- **Explainable `RECALL ... FIT <N> TOKENS` Receipts:** Sub-millisecond deterministic 5-bucket packing (`pinned`, `verified`, `historical`, `disputes`, `session`) across composable scope mounts (`global -> project -> subproject -> agent -> session`, `R` / `RW`) with per-bucket token accounting, omitted counts, stale exclusions, and selection reasons.
-- **Roadmap:** **P0** local MCP + composable mounts + 4-axis claims/evidence types + `RECALL` receipts + read-only `witness sync-git` → **P1** upward promotion (`session -> project`), Memory Explorer UI, lifecycle hooks → **P2** **HTTPS-only** `DeltaBundle` sync (zero SSH anywhere).
+## One Cohesive Engine, Two Optional Plug-In Seams
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full systems specification.
+WitnessDB is designed as **one unified product**—not a pile of loosely wired toolboxes. Everything agents need day-to-day ships built in, zero-dependency, and working together out of the box:
+
+### Built-In Out of the Box
+1. **4-Axis Epistemic Claims + 5 Evidence Types:**
+   - Independent axes: `evidence` (`inferred | verified | declared`) × `freshness` (`current | stale | expired`) × `agreement` (`uncontested | disputed | resolved`) × `lifecycle` (`active | superseded | archived`) — so a claim can be simultaneously `verified`, `stale`, `disputed`, and `active`.
+   - Distinct invalidation rules by `evidence_type`:
+     - `direct` — anchored to a governing clause SHA-256 hash; flips `stale` + `needs_recheck` with minimal word diff on change.
+     - `derived` — linked via `derived_from` (`idx/dep/*`); cascades `stale` when any parent turns `stale` / `expired` / `superseded`.
+     - `structural` — tied to watched file/directory globs (`watch_globs`, e.g. `src/store/**`); flagged `stale` when matching files change in `witness sync-git`.
+     - `empirical` — tied to `run:<id>` / `eval:<id>` + watched code paths / optional TTL; invalidates on code change or TTL expiry.
+     - `declared` — human-established invariant; immune to automated Git/source/TTL drift, changes only on explicit human edit.
+2. **Read-Only Git Change Detection & Context Tagging:**
+   - `witness sync-git` (and opt-in non-blocking `post-commit` / `post-merge` hooks via `witness install-git-hook`) listens to Git strictly read-only—never wraps `git commit`, never duplicates code history inside WitnessDB, and keeps `.witnessdb/` gitignored.
+   - Optional `git_branch` and `env` metadata drive 4-way conflict classification (`contradiction`, `branch_diff`, `historical_diff`, `env_diff`) so `feature/auth` vs. `main` or `staging` vs. `prod` never raises fake disputes.
+3. **Composable Scope Mounts + Ephemeral Session Leases:**
+   - Priority stack `global -> project -> subproject -> agent -> session` with explicit `R` / `RW` permissions, non-mutating higher-scope overrides, and upward promotion (`promote`).
+   - **Ephemeral Swarm workers are NOT a separate subsystem:** they are simply `session` scopes with a TTL lease (`mount_session_lease` / `ttl_ms`) and a single batch exit commit (`commit_session` / `witness session-commit`). Verified findings promote upward in one batch; unpromoted scratch notes expire automatically when the lease lapses.
+4. **Explainable `RECALL ... FIT <N> TOKENS`:**
+   - Deterministic, sub-millisecond (`~409 µs` median across 300+ claims / 3 mounts) 5-bucket packing (`pinned`, `verified`, `historical`, `disputes`, `session`) strictly inside `token_budget`, returning a `RecallReceipt` with per-bucket tokens, omitted counts, itemized `stale_excluded` explanations, and `selection_reasons`.
+5. **Local MCP Server + Portable `SKILL.md` Setup:**
+   - Cross-process `flock(2)`-safe stdio MCP server (`witness mcp`) with server-side `--role` pinning (default least-privilege `contributor`; `--role reviewer` for trusted threads).
+   - Built-in `witness setup` emits copy-ready MCP config JSON, a portable `SKILL.md` for any harness, and an optional **T3 Code `runOnWorktreeCreate` preset snippet** (pure config output, zero core coupling).
+
+### The Only Two Plug-In Seams (`src/memory/seams.rs`)
+1. **Embeddings / Vector Slot (`Embedder` trait):** Optional pluggable embedder so WitnessDB never forces an ML model into the Rust binary. Defaults to `None` (pure BM25 + lexical + graph + scope recall); attach an `Embedder` when semantic synonym recall is desired.
+2. **Sync Transport (`SyncTransport` trait, P2):** Optional **HTTPS-only** delta sync over content-addressed `DeltaBundle` chunks (`tailscale serve`, S3-compatible HTTPS, or stateless HTTPS relay; **strictly zero SSH anywhere**). Local-only users leave it unattached and pay zero complexity cost.
+
+### Hard Gate Before P2 Sync: The 8-Step Demo
+
+Before adding P2 remote sync adapters, every change must pass the 8-step multi-agent acceptance gate (**Claude saves 40 claims → close Claude → Codex recalls in 1,200 tokens → code changes → read-only `sync-git` ripples staleness → 3rd agent recalls updated state + concrete explanations → recheck resolution + ephemeral session batch exit commit**):
+
+```bash
+# Automated Rust E2E acceptance test (real `witness mcp` processes + real Git repo)
+cargo test --release --test v5_acceptance_multi_agent -- --nocapture
+
+# Runnable terminal demo (auto-cleans temp repo & DB on exit)
+./scripts/demo_8_step_gate.sh
+```
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full storage, Prolly Tree, SQL/PgWire, DBSP, and forensic audit specification.
 
 ---
 
-## Three Strategic Pillars
+## Quickstart
 
-1. **"Git for Truth" (Agent Memory Layer):**
-   - **Hierarchical Slash Branches & 100% Atomic Full-Keyspace 3-Way Merges (`src/storage/repo.rs`, `src/relational/engine.rs`, `src/engine/merge.rs`):** Supports `/` branch names (`agent/hotl-run-1`, `team/eval-7`) with Git-style prefix-collision guards. `MERGE BRANCH` merges **both** relational rows/schemas/indexes/vectors/DBSP views (`rel/*`) **and** epistemic assertions/sources/causal edges/BM25 postings (`a/*`, `src/*`, `idx/*`, `tok/*`, `meta/seq`) atomically in a single Prolly Tree commit.
-   - **Lane 2 Governed Proposals, Cross-Process Locking & Multi-Agent Write Coalescing (`src/storage/lock.rs`, `src/unified.rs`, `src/relational/concurrent.rs`, `src/mcp.rs`):** Agents safely branch memory, propose facts in Lane 2 (`PROPOSE ... LANE 2`), and await Reviewer acceptance (`SHOW PROPOSALS`, `ACCEPT PROPOSAL`, `REJECT PROPOSAL`). Independent OS processes opening the same `.witness` / `.witnessdb` directory (concurrent stdio `witness mcp` sessions, `witness sync-git` Git hooks, and CLI commands) coordinate cleanly via POSIX `flock(2)` on `<db_dir>/LOCK` + incremental CAS tail/ref reload-on-access so zero facts are lost. `witness mcp` enforces server-side `--role` / `WITNESS_ROLE` pinning (defaulting to least-privilege `Contributor`, rejecting self-declared `"role": "Owner"`). Under heavy in-process agent fleets (10–16+ writers), `GroupCommitHandle` (`spawn_group_commit_writer`) coalesces concurrent writes into single atomic WAL batches with jittered `commit_with_retry`.
-2. **Live Self-Consistent World Model (`src/engine/world.rs`, `src/git_sync.rs`):**
-   - **Clause-Level Context Hashing & Causal Ripple (`SUPERSEDE SOURCE`, `RESOLVE RECHECK`):** Reverse source index (`idx/src/*`) locates every active assertion citing an updated source. Exact governing clause unchanged → `still_backed` (re-anchored for multi-commit chains). Quote substring intact but governing sentence/qualifier changed → `needs_recheck` with minimal `old_clause` vs `new_clause` diff + transitive `cascaded_stale` across `idx/dep/*` with hop depth. Quote removed → `directly_invalidated` / `premise_tainted`. External agents or humans resolve only the minimal diff via `RESOLVE RECHECK <id> AS still_backed|refuted|disputed REASON "..."`.
-   - **Read-Only Git Staleness Listener (`witness sync-git`):** Listens to Git without managing Git (never wraps `git commit`, never duplicates code history in WitnessDB, keeps `.witness/` gitignored). Diffs changed files via read-only `git diff-tree` / `git show`, matches tracked `repo:<path>@<commit>` sources in WitnessDB, and fires `SUPERSEDE SOURCE` automatically.
-   - **Live World Health (`WORLD HEALTH` / `world_health`):** Reports active beliefs, pending proposals, disputed conflicts, pending `needs_recheck` diffs, premise-tainted beliefs, stale recheck-due beliefs, and open knowledge gaps.
-3. **Auditable AI System of Record (`src/crypto.rs`, `src/engine/audit.rs`, `src/enterprise.rs`, `src/backup.rs`, `sdks/`):**
-   - **Cryptographic Forensic Audit Certificates (`AUDIT BELIEF ... AS OF COMMIT ... AT VALID ...`):** Answers *"what did the AI believe on Tuesday, and which exact quote backed it?"* with live byte-level CAS quote re-verification and a tamper-evident SHA-256 `certificate_hash` (`verify_seal()`).
-   - **GDPR Right-to-be-Forgotten Crypto-Shredding (`REGISTER SOURCE ... ENCRYPT SUBJECT`, `SHRED SUBJECT`):** Per-subject envelope encryption (`WDB_ENV1:...`) backed by un-Merkle'd `keystore.json` (excluded from backups by default; omitted from BM25 postings). Shredding destroys a subject's 256-bit DEK in `O(1)` across all historical snapshots while preserving 100% of historical Merkle Commit hashes. *(Note: `WDB_ENV1` is a proof-of-architecture; regulated production deployments handling live PII should replace the cipher/keystore backend with an audited AEAD such as AES-256-GCM or ChaCha20-Poly1305 plus an external KMS/HSM.)*
-   - **Enterprise IAM, Audit Log, Metrics, PITR Backups & Portable `.wdb`:** Default-deny `ClaimMapper` (`role`, `teams`, `private`, `secret` over Postgres startup options), structured `audit.jsonl`, lock-free `EngineMetrics` (`SHOW METRICS`), incremental S3-layout PITR mirrors (`witness backup` / `restore`), and single-file SHA-256-sealed `.wdb` archives (`witness export-wdb` / `import-wdb`).
-   - **Client SDKs:** Pure stdlib Python ([sdks/python/witnessdb.py](./sdks/python/witnessdb.py)) and Node/TypeScript ([sdks/typescript/witnessdb.ts](./sdks/typescript/witnessdb.ts)) clients over `witness serve --pg`.
+```bash
+# Build & install single static binary (pure Rust stdlib, zero external crates)
+cargo build --release
+cargo install --path . --force
 
----
+# Run the full regression suite (unit, Prolly/DBSP fuzz, SIGKILL crash, 40-seed DST, PgWire, MCP, Git sync, & 8-step gate)
+cargo test --release
 
-## Core Architecture & Engineering Traits
+# Generate copy-ready MCP config, portable SKILL.md, and optional T3 Code worktree preset
+witness --db ./.witnessdb setup --format all
+witness --db ./.witnessdb setup --format skill --write-skill ./SKILL.md
+witness --db ./.witnessdb setup --format t3
 
-- **Zero-Dependency Pure Rust Engine:** Compiles offline with `std` only—no external Rust crates, no native C bindings, single static binary covering storage, SQL, PgWire, MCP, vectors, BM25, and epistemic resolution.
+# Run local stdio MCP server (default least-privilege contributor; use --role reviewer for trusted threads)
+witness --db ./.witnessdb --role contributor mcp
 
-- **PostgreSQL v3.0 Wire Protocol TCP Server & Full SQL Engine (`src/pgwire.rs`, `src/sql/`):**
-  - Speaks real PostgreSQL Frontend/Backend Protocol v3.0 (`SSLRequest`, `StartupMessage`, Simple `'Q'` and Extended `'P'/'B'/'D'/'E'/'C'/'S'` with `$1..$N` parameter binding, SQLSTATE error codes `40001`/`23514`/`42601`/`25P02`, per-connection `SessionState`).
-  - Standard relational SQL (`CREATE TABLE/INDEX`, `INSERT`, `UPDATE`, `DELETE`, `SELECT`, Hash `JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, `EXPLAIN`, `BEGIN/COMMIT/ROLLBACK`) **plus additive WitnessDB extensions:**
-    - `CREATE/USE/MERGE/DIFF/SHOW BRANCH` — `O(1)` copy-on-write branches & per-column algebraic 3-way merges (`MERGE SUM`, `MERGE MATERIALIZE_DISPUTE`, `MERGE STRICT_ABORT`, `MERGE LATEST_WINS`)
-    - `SELECT ... AS OF COMMIT '<hash>' [AT VALID <ts>]` — zero-mutation cryptographic time-travel & bi-temporal queries
-    - `ALTER TABLE ... EVOLVE (RENAME|ADD|DROP|WIDEN|SPLIT ...)` + `SET schema_version.<table> = N` — `O(1)` zero-rewrite bidirectional schema lenses live across concurrent sessions
-    - `CREATE INCREMENTAL VIEW ...` & `CREATE INVARIANT ... CHECK SUM >= N` — persistent DBSP standing views (`O(1)` reads) and `O(|delta|)` commit-time invariants surviving restarts
-    - `WORLD OPEN` + `UNKNOWN`, `REFUTED`, `PROVISIONAL(x)`, `DISPUTED(a, b)` + `IS DISPUTED / IS UNKNOWN` — first-class epistemic cell states
-    - `ORDER BY emb <-> [1.0, 0.0, ...] LIMIT k` — transactional vector top-k search inside the same Merkle snapshot
-    - `CHECKPOINT` and `VACUUM GC` — explicit Prolly materialization and online mark-and-sweep segment compaction
-- **Hybrid WAL + Memtable → Amortized Prolly Tree + Sealed `.idx` Footers + Reachability GC (`src/storage/`):**
-  - Self-verifying binary WAL (`WWAL`, SHA-256 per frame, torn-tail truncation recovery) + per-branch sorted Memtable overlay for fast random OLTP writes (`~131k–167k random writes/s` on disk).
-  - Strictly history-independent rolling-hash **Prolly Tree** using keyed SipHash-2-4 boundaries (128-bit per-DB OS-entropy seed in `meta.json` — note: `hash_seed` is part of repository identity, so cross-repo root equality requires a shared `ProllyConfig` or `DeltaBundle` sync) plus zero-lookahead hard node caps (`max_leaf_entries = 512`, `max_leaf_bytes = 64 KiB`, `max_internal_entries = 256`), backed by 128 MiB crash-safe segment packfiles (`seg-*.pack`) with SHA-256-verified `.idx` sidecar footers (`27.4 ms` cold reopen on 10,000,000 keys), bounded 64 MiB read cache, zero-allocation raw-slice `get()`, `O(1)` branch forks, `O(changed)` Merkle diffs (`99.89%` subtree skip on 10M keys), peer delta sync, and LCA-preserving online mark-and-sweep segment GC (`93.3%` reclamation on 15× overwrite churn).
-- **Compact Binary Typed Relations & Zero-Cost Epistemic Cells (`src/relational/codec.rs`):**
-  - Zero JSON on the hot path (`i64`, `f64`, `bool`, `text`, `bytes`, `timestamp`, `vec<f32>`), per-table `Closed` vs `Open` world modes, native bi-temporal `[valid_from, valid_to)` and confidentiality lattice labels (`flags = 0x00` = 1-byte overhead when unused).
-- **O(1) Bidirectional Versioned Schema Lenses (`src/relational/schema.rs`):**
-  - `RenameColumn`, `AddColumn`, `DropColumn`, `WidenIntToFloat`, `SplitColumn`, `JoinColumns` (`v1 ↔ v2 ↔ v3 ↔ v4`). Instant `O(1)` schema evolution with zero rows rewritten; legacy and modern clients read & write the exact same live rows concurrently.
-- **Persistent DBSP / Z-Set Incremental Dataflow & Commit Invariants (`src/relational/ivm.rs`):**
-  - Standing `IncrementalEquiJoin` (`Δ(L ⋈ R) = ΔL ⋈ R + L ⋈ ΔR + ΔL ⋈ ΔR` with confidentiality lattice join), `IncrementalGroupByAgg` (COUNT/SUM/MIN/MAX/AVG + Provenance Semiring disputed intervals + ref-counted confidentiality), and `O(|delta|)` commit-time cross-row invariants persisted across disk reopens.
-- **Unified Transactional Indexes, Adaptive Auto-Indexing & Vectors (`src/relational/index.rs`):**
-  - Order-preserving binary secondary range indexes (`<`, `<=`, `>`, `>=`, `BETWEEN`), workload-driven **Adaptive Auto-Indexer**, and transactional `Vec<f32>` cosine similarity search inside the exact same Merkle snapshot.
-- **Unified v1/v3 Harness Seam, Canonical `SourceRef`s & Bounded Graph Walk (`src/unified.rs`, `src/engine/graph.rs`, `src/model/source_ref.rs`):**
-  - `WitnessHarness` exposes SQL, vectors, branching, transactional BM25 search, 5-stage Proof Witnesses, and causal/conflict/supersession edges (`idx/dep/*`, `idx/conf/*`, `idx/repl_by/*`) over **one shared `TieredStore` / Prolly Tree** (also exposed directly in SQL via `SEARCH BM25 '...'`, `WITNESS entity.attr`, and `GRAPH WALK '<id>' MAX_HOPS 2 MAX_NODES 20`).
-  - Locked canonical `SourceRef` ID convention (`repo:<path>@<commit>`, `adr:<id>`, `run:<id>`, `eval:<id>`) with immutable content-hash binding so every `ProofBundle` / Proof Witness resolves back to exact file commits, ADRs, runs, or evals.
-  - Deterministic bounded BFS `walk_graph(start_ids, GraphWalkOptions { max_hops, max_nodes, allowed_edges, clearance, .. })` for 1–2 hop context packing with clearance enforcement.
-- **Multi-Thread MVCC/OCC Transactions & Epistemic KB Kernel (`src/relational/concurrent.rs`, `src/engine/`, `src/query/`, `src/mcp.rs`):**
-  - Shared `ConcurrentRelationalDB` (`RwLock` + per-session `SessionState` + serializable OCC read/write-set validation), plus the v1 6-valued open-world epistemic kernel, WQL REPL, and 10-tool stdio MCP server (`witness mcp`).
+# Install opt-in read-only Git post-commit & post-merge hooks (never blocks or wraps git commit)
+witness --db ./.witnessdb install-git-hook --repo .
+witness --db ./.witnessdb sync-git --repo . --from HEAD~1 --to HEAD
 
----
+# Layered multi-mount recall strictly within 1,200 tokens
+witness \
+  --mount "global:R:global:$HOME/.local/share/witnessdb/global" \
+  --mount "project:RW:repo:./.witnessdb" \
+  --git-branch main \
+  --fit 1200 \
+  recall "refund policy store wal"
+
+# Batch exit commit for an ephemeral worker session scope
+witness \
+  --mount "project:RW:repo:./.witnessdb" \
+  --mount "session:RW:worker-1:$HOME/.local/share/witnessdb/sessions/worker-1" \
+  --role reviewer \
+  session-commit --from session:worker-1 --to project
+```
+
+## SQL, PgWire, Portability & Benchmarks
+
+Beneath the Memory-State Engine sits one unified content-addressed Prolly Tree + self-verifying WAL + SQL/PgWire v3.0 engine (zero external crates), so structured tables, DBSP incremental views, bidirectional schema lenses, GDPR crypto-shredding, forensic SHA-256 audit certificates (`AUDIT BELIEF ... AS OF COMMIT`), and `.wdb` single-file snapshots all share the exact same Merkle store:
+
+```bash
+# Launch PostgreSQL v3.0 wire protocol server (Python SDK: sdks/python/witnessdb.py, TS SDK: sdks/typescript/witnessdb.ts)
+witness --db ./.witnessdb serve --pg 127.0.0.1:5432
+
+# One-shot SQL / RECALL / WORLD HEALTH / RESOLVE RECHECK / AUDIT BELIEF
+witness --db ./.witnessdb sql "WORLD HEALTH;"
+
+# Incremental PITR backup mirror & single-file SHA-256-sealed .wdb portability
+witness backup ./.witnessdb ./backup-mirror
+witness restore ./backup-mirror ./restored.witnessdb
+witness export-wdb ./.witnessdb ./snapshot.wdb
+witness import-wdb ./snapshot.wdb ./imported.witnessdb
+
+# Benchmarks (10M-key Prolly tree, OLTP WAL/DBSP/GC, forced-split ripple, linear vector cosine)
+witness bench-v2
+witness bench-10m
+witness bench-ripple
+witness bench-vec
+```
 
 ## License
 
 Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
-
----
-
-## Quickstart & Benchmarks
-
-```bash
-# Build release binary (zero external crates, compiles offline)
-cargo build --release
-
-# Run all 58 unit, integration, pgwire TCP, unified harness, clause-recheck, real Git sync/hooks,
-# multi-process MCP flock/role-pinning, CanonBench, Prolly & DBSP fuzz, SIGKILL crash, 40-seed DST, and OCC tests
-cargo test --release
-
-# Read-only Git staleness sync: auto-fires SUPERSEDE SOURCE on changed tracked `repo:<path>@<commit>` files
-cargo run --release -- --db ./.witness sync-git --repo . --from HEAD~1 --to HEAD
-cargo run --release -- --db ./.witness install-git-hook --repo .   # opt-in non-blocking post-commit & post-merge hooks
-cargo run --release -- uninstall-git-hook --repo .                  # cleanly removes hook blocks
-
-# Launch the PostgreSQL v3.0 wire protocol TCP server (connect with psql, Python/TS SDK, or any Postgres driver)
-cargo run --release -- --db ./my.witnessdb serve --pg 127.0.0.1:5432
-
-# Incremental S3-layout PITR backup / verified restore, and single-file SHA-256-sealed .wdb portability
-cargo run --release -- --db ./my.witnessdb backup ./backup-mirror
-cargo run --release -- restore ./backup-mirror ./restored.witnessdb
-cargo run --release -- --db ./my.witnessdb export-wdb ./snapshot.wdb
-cargo run --release -- import-wdb ./snapshot.wdb ./imported.witnessdb
-
-# Run one-shot SQL or start the interactive SQL REPL
-cargo run --release -- --db ./my.witnessdb sql "SELECT version();"
-cargo run --release -- --db ./my.witnessdb sql-repl
-
-# Run the v2 general-purpose benchmark (WAL OLTP, DBSP IVM, Schema Lenses, Auto-Index, Vector, Segment GC)
-cargo run --release -- bench-v2
-
-# Run the real 10,000,000-key (10M) on-disk scale benchmark (stream build + fsync + 27.4ms .idx reopen + Merkle diff)
-cargo run --release -- bench-10m
-
-# Benchmark worst-case forced-split ripple write amplification on boundary-free runs (known vs. random seed)
-cargo run --release -- bench-ripple
-
-# Benchmark linear cosine top-10 vector search at 10k-50k embeddings (64, 384, and 1536 dims)
-cargo run --release -- bench-vec
-
-# Run the interactive epistemic feature demo, v1 benchmarks, WQL REPL, or stdio MCP server
-cargo run --release -- demo
-cargo run --release -- bench
-cargo run --release -- --db ./my.witnessdb repl
-cargo run --release -- --db ./my.witnessdb --role contributor mcp   # default least-privilege agent role (use --role reviewer/owner to promote)
-```
-
-## Opt-In Read-Only Git `post-commit` Hook
-
-WitnessDB listens to Git strictly read-only—never wrap `git commit`, never copy code history into WitnessDB, and keep `.witness/` in `.gitignore`. Drop this into `.git/hooks/post-commit` (or run `witness install-git-hook`):
-
-```sh
-#!/bin/sh
-# Silent unless a tracked repo:<path>@<commit> belief went stale; never blocks git commit
-witness --db .witness sync-git --repo . --from HEAD~1 --to HEAD --quiet || true
-```
-
-## Example Python SDK Session (`sdks/python/witnessdb.py`)
-
-```python
-from witnessdb import SourceRef, WitnessClient
-
-with WitnessClient(host="127.0.0.1", port=5432, user="alice", role="reviewer", teams=["eng"]) as db:
-    db.branch_fork("agent/hotl-run-1", from_branch="main")
-    db.branch_use("agent/hotl-run-1")
-    src = SourceRef.adr("refund-policy-v1")
-    db.register_source(src, body="Customers receive a 30-day full refund.")
-    prop = db.propose("policy", "refund_days", 30, source_ref=src, quote="30-day full refund", lane=2)
-    db.branch_use("main")
-    db.branch_merge("agent/hotl-run-1", into="main")
-    db.accept_proposal(prop.dicts()[0]["assertion_id"])
-
-    # Live causal ripple when source changes + Forensic Audit Certificate
-    db.supersede_source(src, SourceRef.adr("refund-policy-v2"), body="Customers receive a 14-day refund.")
-    print(db.world_health())
-    print(db.audit_belief("policy", "refund_days"))
-```
-
-## Example WQL Session
-
-```sql
--- Lane 0 operational commit (microseconds)
-ASSERT deal_beta.arr = 100000 LANE 0
-
--- Register raw source document into CAS + transactional BM25 index
-SOURCE "Docs" URL "https://docs.example.com" TYPE official_doc BODY "lamp.on_time = 09:00."
-
--- Lazy progressive crystallization (memoized by content hash)
-CRYSTALLIZE "lamp" BUDGET 5 STAGE
-
--- Counterfactual "what-if" query without mutating canonical state
-GET lamp.on_time WITH PROPOSAL A-0002
-
--- Uncertainty-preserving aggregation
-AGG SUM(arr)
-
--- O(1) agent sandbox branch, diff, and conflict-tolerant 3-way merge
-BRANCH FORK experiment FROM main
-BRANCH CHECKOUT experiment
-ASSERT svc.limit = 1000 LANE 0
-BRANCH CHECKOUT main
-DIFF main experiment
-MERGE experiment INTO main
-```

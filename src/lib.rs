@@ -36,11 +36,13 @@ pub use git_sync::{
     GitSyncReport, GitSyncedSource, HookInstallReport,
 };
 pub use memory::{
-    estimate_tokens, glob_match, matches_any_glob, BucketStats, EdgeRelation, MemoryClaimInput,
-    MemoryError, MemoryMeta, MountInfo, OmittedReasons, OverriddenClaimRef, PromoteReport,
-    RecallBuckets, RecallReceipt, RecallRequest, RecallResult, RecalledClaim, RecalledEdge,
-    RecalledWarning, ScopeMount, ScopeMountSpec, ScopeMountStack, SelectionReason,
-    StaleExcludedEntry,
+    cosine_similarity, estimate_tokens, generate_harness_setup, glob_match, matches_any_glob,
+    BucketStats, EdgeRelation, Embedder, InMemoryHttpsSyncRelay, MemoryClaimInput, MemoryError,
+    MemoryMeta, MountInfo, OmittedReasons, OverriddenClaimRef, PromoteReport, RecallBuckets,
+    RecallReceipt, RecallRequest, RecallResult, RecalledClaim, RecalledEdge, RecalledWarning,
+    ScopeMount, ScopeMountSpec, ScopeMountStack, SelectionReason, SessionExitReport,
+    SessionExitSkipped, SetupBundle, SetupOptions, StaleExcludedEntry, SyncEndpoint,
+    SyncEndpointKind, SyncReceipt, SyncTransport,
 };
 pub use model::{
     classify_conflict, AgreementState, ClauseAnchor, ConflictClass, EpistemicState, EvidenceLevel,

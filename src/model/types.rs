@@ -990,6 +990,16 @@ impl EpistemicState {
             && matches!(self.evidence, EvidenceLevel::Verified | EvidenceLevel::Declared)
     }
 
+    pub fn summary(&self) -> String {
+        format!(
+            "{}/{}/{}/{}",
+            self.evidence.as_str(),
+            self.freshness.as_str(),
+            self.agreement.as_str(),
+            self.lifecycle.as_str()
+        )
+    }
+
     pub fn to_json(&self) -> Json {
         Json::obj(vec![
             ("agreement", self.agreement.to_json()),

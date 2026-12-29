@@ -15,10 +15,12 @@ use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use witnessdb::engine::WitnessDB;
+use std::sync::Arc;
 use witnessdb::json::Json;
 use witnessdb::mcp::{handle_rpc_with_policy, McpPolicy};
 use witnessdb::memory::{
-    estimate_tokens, EdgeRelation, MemoryClaimInput, MemoryError, RecallRequest, ScopeMountStack,
+    estimate_tokens, EdgeRelation, Embedder, InMemoryHttpsSyncRelay, MemoryClaimInput, MemoryError,
+    RecallRequest, ScopeMountStack, SyncEndpoint, SyncEndpointKind,
 };
 use witnessdb::model::{
     classify_conflict, AgreementState, Confidentiality, ConflictClass, EvidenceLevel, EvidenceType,
@@ -888,4 +890,441 @@ fn test_5_sql_mcp_and_cli_surfaces_with_receipts() {
         .starts_with("RECEIPT "));
 
     let _ = std::fs::remove_dir_all(&cli_dir);
+}
+
+// ============================================================================
+// Test 6: The ONLY Two Plug-In Seams:
+//   1. Optional `Embedder` vector slot (semantic synonym recall inside FIT N TOKENS,
+//      still strictly excluding stale claims; default `None` has zero ML cost)
+//   2. Optional P2 `SyncTransport` (strictly HTTPS / Tailscale, zero SSH; real DeltaBundle sync)
+// ============================================================================
+#[test]
+fn test_6_two_optional_plugin_seams_embedder_and_https_only_sync_transport() {
+    struct SynonymEmbedder;
+    impl Embedder for SynonymEmbedder {
+        fn model_id(&self) -> &str {
+            "test-synonym-embedder-v1"
+        }
+        fn dims(&self) -> usize {
+            3
+        }
+        fn embed(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
+            let low = text.to_ascii_lowercase();
+            // Dimension 0 = refund/money-back concept, Dim 1 = auth/login concept, Dim 2 = backup
+            let d0 = if low.contains("refund") || low.contains("money back") || low.contains("reimburse") {
+                1.0
+            } else {
+                0.0
+            };
+            let d1 = if low.contains("auth") || low.contains("cookie") || low.contains("login") {
+                1.0
+            } else {
+                0.0
+            };
+            let d2 = if low.contains("backup") || low.contains("snapshot") {
+                1.0
+            } else {
+                0.0
+            };
+            Ok(vec![d0, d1, d2])
+        }
+    }
+
+    // --- Seam 1: Optional Embedder ---
+    let mut stack = ScopeMountStack::new();
+    stack
+        .mount_in_memory("project:app", "app", ScopeKind::Project, MountAccess::ReadWrite)
+        .unwrap();
+    let s1 = SourceRef::parse("adr:refund-policy").unwrap();
+    stack
+        .register_source(
+            "project:app",
+            &s1,
+            "refund.md",
+            b"All customers are eligible for a refund within 30 days.",
+            Role::Reviewer,
+            "rev",
+        )
+        .unwrap();
+    let c_refund = stack
+        .commit_claim(
+            "project:app",
+            MemoryClaimInput::grounded(
+                "policy:refund",
+                "window",
+                Value::Str("30d".into()),
+                "Customers receive a refund within 30 days.",
+                s1.as_canonical_id(),
+                "refund within 30 days",
+            ),
+            Role::Reviewer,
+            "rev",
+        )
+        .unwrap();
+
+    // Without optional embedder (`None` default): pure BM25/lexical has zero overlap with `"money back"`
+    let no_emb = stack.recall(&RecallRequest::new("money back", 200)).unwrap();
+    assert!(
+        no_emb.claims.is_empty(),
+        "without embedder, zero-overlap synonym should not match"
+    );
+
+    // Attach optional Seam 1 `Embedder`: `"money back"` now recalls `c_refund` with `vec=` reason!
+    stack.set_embedder(Some(Arc::new(SynonymEmbedder)));
+    let with_emb = stack.recall(&RecallRequest::new("money back", 200)).unwrap();
+    assert!(with_emb.tokens_used <= 200);
+    assert!(
+        with_emb.claims.iter().any(|c| c.id == c_refund.id && c.selection_reason.contains("vec=")),
+        "expected semantic match with vec= reason, got {:?}",
+        with_emb.claims
+    );
+
+    // Even WITH an embedder plugged in, stale claims are STILL strictly excluded from trusted truth!
+    let s2 = SourceRef::parse("adr:refund-policy-v2").unwrap();
+    stack
+        .supersede_source(
+            "project:app",
+            &s1.as_canonical_id(),
+            &s2,
+            "refund-v2.md",
+            b"Enterprise customers are eligible for a refund within 30 days.",
+            Role::Reviewer,
+            "rev",
+        )
+        .unwrap();
+    let after_stale = stack.recall(&RecallRequest::new("money back", 200)).unwrap();
+    assert!(
+        !after_stale.claims.iter().any(|c| c.id == c_refund.id),
+        "stale claim must NEVER leak into trusted claims even when semantic embedder matches!"
+    );
+    assert!(after_stale
+        .receipt
+        .stale_excluded
+        .iter()
+        .any(|s| s.claim_id == c_refund.id));
+
+    // --- Seam 2: Optional P2 SyncTransport (HTTPS / Tailscale ONLY — strictly zero SSH!) ---
+    for forbidden in [
+        "ssh://git@mybox.ts.net/witness",
+        "git@example.com:witness.db",
+        "scp://dev@host/witness",
+        "sftp://dev@host/witness",
+        "http://plain.example.com/deltas",
+    ] {
+        assert!(
+            SyncEndpoint::parse(SyncEndpointKind::StatelessHttpsRelay, forbidden).is_err(),
+            "forbidden non-HTTPS/SSH endpoint must fail: {}",
+            forbidden
+        );
+    }
+
+    let ts_ep = SyncEndpoint::parse(
+        SyncEndpointKind::TailscaleServe,
+        "https://macbook-pro.tail9a2f.ts.net/witness",
+    )
+    .unwrap();
+    let relay = Arc::new(InMemoryHttpsSyncRelay::new(ts_ep));
+
+    // Machine A pushes content-addressed DeltaBundle over HTTPS Tailscale seam
+    let mut machine_a = ScopeMountStack::new().with_sync_transport(relay.clone());
+    machine_a
+        .mount_in_memory("project:shared", "shared", ScopeKind::Project, MountAccess::ReadWrite)
+        .unwrap();
+    let src_sync = SourceRef::parse("adr:sync-rule").unwrap();
+    machine_a
+        .register_source(
+            "project:shared",
+            &src_sync,
+            "sync.md",
+            b"Delta sync runs strictly over HTTPS or Tailscale Serve with zero SSH.",
+            Role::Reviewer,
+            "alice",
+        )
+        .unwrap();
+    machine_a
+        .commit_claim(
+            "project:shared",
+            MemoryClaimInput::grounded(
+                "sync:transport",
+                "protocol",
+                Value::Str("https_only".into()),
+                "Delta sync runs strictly over HTTPS or Tailscale Serve with zero SSH.",
+                src_sync.as_canonical_id(),
+                "strictly over HTTPS or Tailscale Serve",
+            ),
+            Role::Reviewer,
+            "alice",
+        )
+        .unwrap();
+
+    let push_rcpt = machine_a.sync_push_mount("project:shared").unwrap();
+    assert!(push_rcpt.objects_transferred > 0);
+    assert_eq!(push_rcpt.endpoint.kind, SyncEndpointKind::TailscaleServe);
+    let remote_store_id = push_rcpt.store_id.clone();
+
+    // Machine B bootstraps and pulls the DeltaBundle over the same HTTPS transport
+    let mut machine_b = ScopeMountStack::new().with_sync_transport(relay);
+    machine_b
+        .mount_in_memory("project:shared", "shared", ScopeKind::Project, MountAccess::ReadWrite)
+        .unwrap();
+    let pull_rcpt = machine_b
+        .sync_pull_mount_from("project:shared", &remote_store_id)
+        .unwrap()
+        .expect("Machine B must pull missing delta chunks");
+    assert!(pull_rcpt.objects_transferred > 0);
+    assert_eq!(pull_rcpt.head_commit, push_rcpt.head_commit);
+
+    // Second pull is a clean no-op (`Ok(None)`) because heads already match!
+    assert!(machine_b.sync_pull_mount("project:shared").unwrap().is_none());
+
+    let recalled_b = machine_b
+        .recall(&RecallRequest::new("HTTPS Tailscale sync", 200))
+        .unwrap();
+    assert!(
+        recalled_b
+            .claims
+            .iter()
+            .any(|c| c.entity == "sync:transport" && c.value == Value::Str("https_only".into())),
+        "Machine B must immediately recall synced verified claim: {:?}",
+        recalled_b.claims
+    );
+}
+
+// ============================================================================
+// Test 7: Ephemeral Swarm Workers = `session` Scope TTL Lease + Batch Exit Commit
+//         + `witness setup` (MCP JSON, portable SKILL.md, optional T3 Code preset)
+// ============================================================================
+#[test]
+fn test_7_ephemeral_session_ttl_lease_batch_exit_commit_and_cli_setup() {
+    let mut stack = ScopeMountStack::new();
+    stack
+        .mount_in_memory("project:core", "core", ScopeKind::Project, MountAccess::ReadWrite)
+        .unwrap();
+    // Ephemeral Swarm worker is simply a `session` mount with a 60s TTL lease (NOT a subsystem!)
+    stack.mount_session_lease("swarm-worker-1", 60_000).unwrap();
+
+    let sref = SourceRef::parse("adr:worker-findings").unwrap();
+    stack
+        .register_source(
+            "session:swarm-worker-1",
+            &sref,
+            "findings.md",
+            b"WAL group commit coalesces 16 concurrent writers. Prolly leaf max entries is 512.",
+            Role::Reviewer,
+            "worker-1",
+        )
+        .unwrap();
+
+    // 2 verified findings (auto-stamped with lease `ttl_ms = 60_000`!)
+    let f1 = stack
+        .commit_claim(
+            "session:swarm-worker-1",
+            MemoryClaimInput::grounded(
+                "store:wal",
+                "group_commit",
+                Value::Str("coalesced_16".into()),
+                "WAL group commit coalesces 16 concurrent writers.",
+                sref.as_canonical_id(),
+                "coalesces 16 concurrent writers",
+            ),
+            Role::Reviewer,
+            "worker-1",
+        )
+        .unwrap();
+    let f2 = stack
+        .commit_claim(
+            "session:swarm-worker-1",
+            MemoryClaimInput::grounded(
+                "store:prolly",
+                "max_leaf_entries",
+                Value::Int(512),
+                "Prolly leaf max entries is 512.",
+                sref.as_canonical_id(),
+                "Prolly leaf max entries is 512",
+            ),
+            Role::Reviewer,
+            "worker-1",
+        )
+        .unwrap();
+    // 1 inferred scratch hypothesis (should be skipped on batch exit commit and left to expire!)
+    let scratch = stack
+        .commit_claim(
+            "session:swarm-worker-1",
+            MemoryClaimInput::session_scratch(
+                "worker:scratch",
+                "idea",
+                Value::Str("maybe_cache".into()),
+                "Unverified hypothesis about extra cache sizing.",
+                None,
+                None,
+            ),
+            Role::Owner,
+            "worker-1",
+        )
+        .unwrap();
+    assert_eq!(f1.ttl_ms, Some(60_000));
+    assert_eq!(f2.ttl_ms, Some(60_000));
+
+    // If abandoned past the 60s TTL lease, ALL unpromoted worker claims expire automatically!
+    let future_ms = f1.clocks.tx_time_ms + 120_000;
+    let abandoned = stack
+        .recall(&RecallRequest::new("WAL Prolly cache", 400).with_as_of_ms(future_ms))
+        .unwrap();
+    assert!(
+        abandoned.claims.is_empty() && abandoned.session_claims.is_empty(),
+        "abandoned leased session claims must expire automatically after TTL"
+    );
+    assert!(abandoned.receipt.stale_excluded.len() >= 2);
+
+    // Clean Swarm worker exit: single batch exit commit promotes verified claims upward to `project`!
+    let exit_rep = stack
+        .commit_session_exit(
+            "session:swarm-worker-1",
+            "project:core",
+            &[],
+            Role::Reviewer,
+            "worker-1",
+        )
+        .unwrap();
+    assert_eq!(exit_rep.promoted.len(), 2, "expected 2 verified claims promoted");
+    assert_eq!(exit_rep.skipped.len(), 1, "expected 1 inferred scratch skipped");
+    assert_eq!(exit_rep.skipped[0].claim_id, scratch.id);
+    assert_eq!(exit_rep.lease_ttl_ms, Some(60_000));
+
+    // Promoted claims in `project:core` now have durable tier & cleared TTL, so they survive past lease expiry!
+    let after_lease = stack
+        .recall(&RecallRequest::new("WAL Prolly", 400).with_as_of_ms(future_ms))
+        .unwrap();
+    assert!(
+        after_lease
+            .claims
+            .iter()
+            .any(|c| c.entity == "store:wal" && c.owning_scope == ScopeKind::Project),
+        "promoted WAL claim must survive past session lease expiry in project scope"
+    );
+    assert!(
+        after_lease
+            .claims
+            .iter()
+            .any(|c| c.entity == "store:prolly" && c.owning_scope == ScopeKind::Project),
+        "promoted Prolly claim must survive past session lease expiry in project scope"
+    );
+
+    // Verify MCP `commit_session` tool in single-DB mode + CLI `witness setup`!
+    let mut mcp_db = witnessdb::WitnessDB::in_memory().unwrap();
+    let p_rev = McpPolicy::pinned(Role::Reviewer);
+    handle_rpc_with_policy(
+        &mut mcp_db,
+        &Json::obj(vec![
+            ("id", Json::Int(1)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("body", Json::str("Worker MCP exit verified fact.")),
+                            ("name", Json::str("mcp.md")),
+                            ("source_ref", Json::str("adr:mcp-exit")),
+                        ]),
+                    ),
+                    ("name", Json::str("ingest_source")),
+                ]),
+            ),
+        ]),
+        &p_rev,
+    );
+    handle_rpc_with_policy(
+        &mut mcp_db,
+        &Json::obj(vec![
+            ("id", Json::Int(2)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("attribute", Json::str("finding")),
+                            ("claim", Json::str("Worker MCP exit verified fact.")),
+                            ("entity", Json::str("worker:mcp")),
+                            ("evidence_type", Json::str("direct")),
+                            ("lane", Json::str("lane1_autonomous")),
+                            ("quote", Json::str("Worker MCP exit verified fact")),
+                            ("scope", Json::str("session")),
+                            ("source_ids", Json::Array(vec![Json::str("adr:mcp-exit")])),
+                            ("tier", Json::str("session_scratch")),
+                            ("ttl_ms", Json::Int(60_000)),
+                            ("value", Json::str("verified")),
+                        ]),
+                    ),
+                    ("name", Json::str("assert_fact")),
+                ]),
+            ),
+        ]),
+        &p_rev,
+    );
+    let exit_rpc = handle_rpc_with_policy(
+        &mut mcp_db,
+        &Json::obj(vec![
+            ("id", Json::Int(3)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![("target_scope", Json::str("project"))]),
+                    ),
+                    ("name", Json::str("commit_session")),
+                ]),
+            ),
+        ]),
+        &p_rev,
+    );
+    let exit_rpc = exit_rpc.expect("commit_session RPC response");
+    let exit_text = exit_rpc
+        .get("result")
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let exit_json = Json::parse(exit_text).unwrap();
+    assert_eq!(exit_json.get("promoted_count").unwrap().as_i64(), Some(1));
+
+    // CLI `witness setup --json` emits valid MCP JSON, portable SKILL.md, and T3 preset (zero SSH!)
+    let bin = env!("CARGO_BIN_EXE_witness");
+    let setup_out = Command::new(bin)
+        .args(["--db", "./.witnessdb", "--role", "contributor", "--json", "setup"])
+        .output()
+        .expect("witness setup");
+    assert!(setup_out.status.success());
+    let setup_json = Json::parse(std::str::from_utf8(&setup_out.stdout).unwrap()).unwrap();
+    assert!(setup_json
+        .get("mcp_config_json")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("contributor"));
+    assert!(setup_json
+        .get("skill_md")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("commit_session"));
+    assert!(setup_json
+        .get("t3_worktree_preset")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("runOnWorktreeCreate"));
 }

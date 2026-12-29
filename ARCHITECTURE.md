@@ -1,12 +1,36 @@
 # WitnessDB Architecture
 
-**WitnessDB** is a clean-slate, zero-dependency Rust database engine designed for a world where autonomous agents, ephemeral generated software, and humans share operational and epistemic state.
+**WitnessDB — Persistent memory for AI agents that knows when it's wrong.**
 
-Rather than bolting vector sidecars, audit logs, and Markdown governance specs onto a 1970s mutable-table engine, WitnessDB compiles **truth semantics, cryptographic history, causal dependency tracking, information-flow security, and progressive structuring** into a single cohesive kernel.
+WitnessDB is **one cohesive, opinionated, zero-dependency Rust engine** with **only two optional plug-in seams**—never a bag of disconnected toolboxes.
 
 ---
 
-## 1. Three Irreducible Primitives
+## 0. Cohesive Product Boundary & The Only Two Plug-In Seams
+
+### Built In Out of the Box (`src/memory/`, `src/engine/`, `src/git_sync.rs`, `src/mcp.rs`, `src/sql/`)
+- **4-Axis Epistemic Claims (`src/model/types.rs`, `src/model/record.rs`):** Orthogonal `evidence` (`inferred | verified | declared`), `freshness` (`current | stale | expired`), `agreement` (`uncontested | disputed | resolved`), and `lifecycle` (`active | superseded | archived`).
+- **5 Explicit `EvidenceType` Invalidation Rules (`src/engine/world.rs`, `src/git_sync.rs`, `src/memory/glob.rs`):**
+  - `direct`: SHA-256 governing clause hash (`ClauseAnchor`); flips `stale` + `needs_recheck` with minimal word diff on source change.
+  - `derived`: reverse lineage (`idx/dep/*`); cascades `stale` when any parent degrades.
+  - `structural`: pure-Rust `*`/`**`/`?` file/directory globs (`idx/watch_glob/*`); flagged `stale` on matching read-only `witness sync-git` diffs.
+  - `empirical`: `run:`/`eval:` reference + watched code globs + optional TTL expiry.
+  - `declared`: human invariant immune to automated Git/source/TTL drift.
+- **Read-Only Git Listener & 4-Way Conflict Classification:** `witness sync-git` reads `git diff-tree` / `git show` without ever wrapping `git commit` or duplicating repo history. Optional `git_branch` and `env` metadata drive `classify_conflict` (`contradiction` vs. `branch_diff`, `historical_diff`, `env_diff`).
+- **Composable Scope Mounts & Ephemeral Session Leases (`src/memory/mounts.rs`, `src/memory/promote.rs`):** Priority stack `global -> project -> subproject -> agent -> session` with explicit `R`/`RW` enforcement. Ephemeral Swarm workers are NOT a separate subsystem—they are simply `ScopeKind::Session` mounts with a `lease_ttl_ms` TTL lease (`mount_session_lease`) and a single batch exit commit (`commit_session_exit` / MCP `commit_session` / CLI `witness session-commit`).
+- **Explainable `RECALL ... FIT <N> TOKENS` (`src/memory/recall.rs`):** Sub-millisecond 5-bucket packing (`pinned`, `verified`, `historical`, `disputes`, `session`) strictly within `token_budget`, emitting a `RecallReceipt` with per-bucket token accounting, omitted counts, concrete `stale_excluded` reasons, and `selection_reasons`.
+- **Local MCP Server & Portable Setup (`src/mcp.rs`, `src/memory/harness_setup.rs`):** Cross-process `flock(2)`-serialized stdio MCP with server-side `--role` pinning + `witness setup` emitting copy-ready MCP JSON, portable `SKILL.md`, and an optional T3 Code `runOnWorktreeCreate` snippet (zero core coupling).
+
+### The Only Two Plug-In Seams (`src/memory/seams.rs`)
+1. **Embeddings / Vector Slot (`Embedder` trait):** Optional pluggable embedder (`Option<Arc<dyn Embedder>>`, default `None`) so no ML model or native runtime is ever forced into the Rust binary. When attached, `recall_snapshots_with_embedder` blends cosine similarity into candidate ranking while preserving strict `FIT <N> TOKENS` and 4-axis stale exclusion.
+2. **Sync Transport (`SyncTransport` trait, P2):** Optional **HTTPS-only** content-addressed `DeltaBundle` sync (`SyncEndpointKind::TailscaleServe`, `S3CompatibleHttps`, `StatelessHttpsRelay`). `SyncEndpoint::parse` strictly forbids SSH (`ssh://`, `git@`, `scp://`, `sftp://`) and plain `http://`. Local-only users leave it unattached and pay zero complexity cost.
+
+### Hard Gate Before P2 Sync
+The 8-step multi-agent workflow (`tests/v5_acceptance_multi_agent.rs` and `scripts/demo_8_step_gate.sh` — Claude saves 40 claims → close → Codex recalls in 1,200 tokens → code changes → ripple flags → 3rd agent gets updated state + explanation) is the required gate before implementing P2 HTTPS transport adapters.
+
+---
+
+## 1. Unified Storage & Epistemic Kernel Primitives
 
 Everything in WitnessDB reduces to three orthogonal building blocks:
 

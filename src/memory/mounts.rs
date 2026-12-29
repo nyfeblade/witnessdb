@@ -7,19 +7,23 @@
 //! upward `promote`.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use crate::engine::resolver::load_all_assertions;
 use crate::engine::{RecheckResolutionReport, WorldRippleReport};
 use crate::hash::ContentHash;
 use crate::memory::promote::promote_between_harnesses;
-use crate::memory::recall::{recall_snapshots, MountSnapshot};
+use crate::memory::recall::{recall_snapshots_with_embedder, MountSnapshot};
+use crate::memory::seams::{Embedder, SyncReceipt, SyncTransport};
 use crate::memory::types::{
     store_id_from_seed, MemoryClaimInput, MemoryError, MountInfo, PromoteReport, RecallRequest,
-    RecallResult,
+    RecallResult, SessionExitReport, SessionExitSkipped,
 };
 use crate::model::{
-    Assertion, Confidentiality, MountAccess, RecheckVerdict, Role, ScopeKind, SourceArtifact,
-    SourceRef,
+    Assertion, Confidentiality, LifecycleState, MountAccess, RecheckVerdict, Role, ScopeKind,
+    SourceArtifact, SourceRef,
 };
+use crate::storage::repo::now_ms;
 use crate::unified::WitnessHarness;
 
 /// One mounted WitnessDB store inside a `ScopeMountStack`.
@@ -29,6 +33,10 @@ pub struct ScopeMount {
     pub scope: ScopeKind,
     pub access: MountAccess,
     pub db_display: String,
+    /// Optional TTL lease (milliseconds) for ephemeral `session` scopes (e.g., Swarm workers).
+    /// Any claim committed into this mount inherits `ttl_ms = lease_ttl_ms` unless overridden,
+    /// so unpromoted scratch expires automatically without a separate worker daemon.
+    pub lease_ttl_ms: Option<u64>,
     pub harness: WitnessHarness,
 }
 
@@ -116,14 +124,54 @@ impl ScopeMountSpec {
 }
 
 /// Composable stack of layered, forkable local WitnessDB mounts.
+///
+/// Ships as one cohesive local engine with ONLY two optional plug-in seams:
+/// - `embedder` (Seam 1): optional vector embedder (`None` by default; zero ML models bundled)
+/// - `sync_transport` (Seam 2, P2): optional HTTPS-only delta sync (`None` by default; zero SSH)
 #[derive(Default)]
 pub struct ScopeMountStack {
     mounts: Vec<ScopeMount>,
+    embedder: Option<Arc<dyn Embedder>>,
+    sync_transport: Option<Arc<dyn SyncTransport>>,
 }
 
 impl ScopeMountStack {
     pub fn new() -> Self {
-        Self { mounts: Vec::new() }
+        Self {
+            mounts: Vec::new(),
+            embedder: None,
+            sync_transport: None,
+        }
+    }
+
+    /// Attach Seam 1: optional pluggable `Embedder` for semantic recall boosting.
+    pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.embedder = Some(embedder);
+        self
+    }
+
+    pub fn set_embedder(&mut self, embedder: Option<Arc<dyn Embedder>>) -> &mut Self {
+        self.embedder = embedder;
+        self
+    }
+
+    pub fn embedder(&self) -> Option<&dyn Embedder> {
+        self.embedder.as_deref()
+    }
+
+    /// Attach Seam 2 (P2): optional HTTPS-only `SyncTransport` (strictly zero SSH).
+    pub fn with_sync_transport(mut self, transport: Arc<dyn SyncTransport>) -> Self {
+        self.sync_transport = Some(transport);
+        self
+    }
+
+    pub fn set_sync_transport(&mut self, transport: Option<Arc<dyn SyncTransport>>) -> &mut Self {
+        self.sync_transport = transport;
+        self
+    }
+
+    pub fn sync_transport(&self) -> Option<&dyn SyncTransport> {
+        self.sync_transport.as_deref()
     }
 
     pub fn mount_harness(
@@ -143,10 +191,75 @@ impl ScopeMountStack {
             scope,
             access,
             db_display: db_display.into(),
+            lease_ttl_ms: None,
             harness,
         });
         self.mounts.sort_by_key(|m| m.scope.priority());
         self
+    }
+
+    /// Mount an ephemeral `session` scope with an automatic TTL lease (e.g., for Swarm workers).
+    ///
+    /// Ephemeral workers are NOT a separate subsystem: they are simply `ScopeKind::Session`
+    /// (`RW`) mounts whose uncommitted/unpromoted claims inherit `lease_ttl_ms` and expire
+    /// automatically, while verified findings promote upward in one batch via
+    /// [`Self::commit_session_exit`].
+    pub fn mount_session_lease(
+        &mut self,
+        session_label: impl Into<String>,
+        ttl_ms: u64,
+    ) -> Result<&mut Self, MemoryError> {
+        if ttl_ms == 0 {
+            return Err(MemoryError::InvalidInput(
+                "session lease ttl_ms must be > 0".to_string(),
+            ));
+        }
+        let lbl = session_label.into();
+        let id = format!("session:{}", lbl);
+        let h = WitnessHarness::in_memory().map_err(MemoryError::Storage)?;
+        let disp = format!("memory://{}", id);
+        self.mounts.retain(|m| m.id != id);
+        self.mounts.push(ScopeMount {
+            id,
+            label: lbl,
+            scope: ScopeKind::Session,
+            access: MountAccess::ReadWrite,
+            db_display: disp,
+            lease_ttl_ms: Some(ttl_ms),
+            harness: h,
+        });
+        self.mounts.sort_by_key(|m| m.scope.priority());
+        Ok(self)
+    }
+
+    /// Disk-backed variant of [`Self::mount_session_lease`] (e.g., per-worktree ephemeral DB).
+    pub fn mount_session_lease_disk(
+        &mut self,
+        session_label: impl Into<String>,
+        path: impl AsRef<Path>,
+        ttl_ms: u64,
+    ) -> Result<&mut Self, MemoryError> {
+        if ttl_ms == 0 {
+            return Err(MemoryError::InvalidInput(
+                "session lease ttl_ms must be > 0".to_string(),
+            ));
+        }
+        let lbl = session_label.into();
+        let id = format!("session:{}", lbl);
+        let p = path.as_ref();
+        let h = WitnessHarness::open_disk(p).map_err(MemoryError::Storage)?;
+        self.mounts.retain(|m| m.id != id);
+        self.mounts.push(ScopeMount {
+            id,
+            label: lbl,
+            scope: ScopeKind::Session,
+            access: MountAccess::ReadWrite,
+            db_display: p.to_string_lossy().to_string(),
+            lease_ttl_ms: Some(ttl_ms),
+            harness: h,
+        });
+        self.mounts.sort_by_key(|m| m.scope.priority());
+        Ok(self)
     }
 
     pub fn mount_in_memory(
@@ -302,7 +415,8 @@ impl ScopeMountStack {
         )?)
     }
 
-    /// Commit a first-class claim into a writable (`RW`) mount, stamping its owning scope automatically.
+    /// Commit a first-class claim into a writable (`RW`) mount, stamping its owning scope
+    /// (and automatic TTL lease if this is a leased `session` mount).
     pub fn commit_claim(
         &self,
         mount_selector: &str,
@@ -315,6 +429,14 @@ impl ScopeMountStack {
         let m = &self.mounts[idx];
         if input.scope.is_none() {
             input.scope = Some(m.id.clone());
+        }
+        if let Some(lease_ttl) = m.lease_ttl_ms {
+            if input.ttl_ms.is_none() {
+                input.ttl_ms = Some(lease_ttl);
+            }
+            if input.half_life_ms.is_none() {
+                input.half_life_ms = Some((lease_ttl / 2).max(1));
+            }
         }
         Ok(m.harness.commit_memory_claim(input, role, author)?)
     }
@@ -389,7 +511,187 @@ impl ScopeMountStack {
                 cas,
             })
             .collect();
-        recall_snapshots(&snaps, req)
+        recall_snapshots_with_embedder(&snaps, req, self.embedder.as_deref())
+    }
+
+    /// Push a mounted store's content-addressed delta over the optional P2 HTTPS `SyncTransport`.
+    pub fn sync_push_mount(&self, mount_selector: &str) -> Result<SyncReceipt, MemoryError> {
+        let Some(ref transport) = self.sync_transport else {
+            return Err(MemoryError::InvalidInput(
+                "no HTTPS sync transport configured (running in local-only mode)".to_string(),
+            ));
+        };
+        let idx = self.find_mount_index(mount_selector)?;
+        let m = &self.mounts[idx];
+        let store_id = m.store_id()?;
+        let branch = m.harness.current_branch().to_string();
+        let remote_head = transport.remote_head(&store_id, &branch)?;
+        let bundle = {
+            let mut guard = m.harness.db().write().map_err(MemoryError::Storage)?;
+            let _ = guard
+                .store_mut()
+                .branch_tree_checkpointed(&branch)
+                .map_err(MemoryError::Storage)?;
+            guard
+                .store()
+                .repo()
+                .export_delta(&branch, remote_head)
+                .map_err(MemoryError::Storage)?
+        };
+        transport.push_delta(&store_id, &bundle)
+    }
+
+    /// Pull missing content-addressed deltas into a writable (`RW`) mount over the P2 HTTPS
+    /// `SyncTransport` (strictly zero SSH). Returns `Ok(None)` when already up to date.
+    pub fn sync_pull_mount(
+        &self,
+        mount_selector: &str,
+    ) -> Result<Option<SyncReceipt>, MemoryError> {
+        let idx = self.find_mount_index(mount_selector)?;
+        let local_store_id = self.mounts[idx].store_id()?;
+        self.sync_pull_mount_from(mount_selector, &local_store_id)
+    }
+
+    /// Bootstrap or pull content-addressed deltas from an explicit `remote_store_id` over the
+    /// P2 HTTPS `SyncTransport` (propagates `prolly_config` on initial clone).
+    pub fn sync_pull_mount_from(
+        &self,
+        mount_selector: &str,
+        remote_store_id: &str,
+    ) -> Result<Option<SyncReceipt>, MemoryError> {
+        let Some(ref transport) = self.sync_transport else {
+            return Err(MemoryError::InvalidInput(
+                "no HTTPS sync transport configured (running in local-only mode)".to_string(),
+            ));
+        };
+        let idx = self.find_mount_index(mount_selector)?;
+        self.require_writable(idx, "sync pull delta")?;
+        let m = &self.mounts[idx];
+        let branch = m.harness.current_branch().to_string();
+        let local_head = {
+            let guard = m.harness.db().read().map_err(MemoryError::Storage)?;
+            guard.store().repo().branch_head(&branch).ok()
+        };
+        let Some(bundle) = transport.pull_delta(remote_store_id, &branch, local_head)? else {
+            return Ok(None);
+        };
+        let bytes_transferred: usize = bundle.objects.iter().map(|(_, v)| v.len()).sum();
+        let objects_transferred = {
+            let mut guard = m.harness.db().write().map_err(MemoryError::Storage)?;
+            let imported = guard
+                .store_mut()
+                .repo_mut()
+                .import_delta(&bundle)
+                .map_err(MemoryError::Storage)?;
+            // Refresh cached memtable view to reflect the imported branch head.
+            let _ = guard
+                .store_mut()
+                .branch_tree_checkpointed(&branch)
+                .map_err(MemoryError::Storage)?;
+            imported
+        };
+        Ok(Some(SyncReceipt {
+            store_id: remote_store_id.to_string(),
+            branch: bundle.branch,
+            endpoint: transport.endpoint().clone(),
+            head_commit: bundle.head_commit.to_hex(),
+            objects_transferred,
+            bytes_transferred,
+        }))
+    }
+
+    /// Batch exit commit for an ephemeral `session` scope (e.g., when a Swarm worker finishes).
+    ///
+    /// Promotes either the specified `claim_ids` or — when `claim_ids` is empty — every active,
+    /// current, uncontested, verified/declared claim from `session_mount` upward into
+    /// `target_mount_or_scope` in one batch. Stale, expired, disputed, or inferred scratch claims
+    /// are recorded in `skipped` and left to expire naturally via the session's TTL lease.
+    pub fn commit_session_exit(
+        &self,
+        session_mount: &str,
+        target_mount_or_scope: &str,
+        claim_ids: &[String],
+        role: Role,
+        author: &str,
+    ) -> Result<SessionExitReport, MemoryError> {
+        let src_idx = self.find_mount_index(session_mount)?;
+        let dst_idx = self.find_mount_index(target_mount_or_scope)?;
+        self.require_writable(dst_idx, "commit session exit into target mount")?;
+
+        let src = &self.mounts[src_idx];
+        let dst = &self.mounts[dst_idx];
+        if src.scope != ScopeKind::Session {
+            return Err(MemoryError::InvalidInput(format!(
+                "mount '{}' has scope '{}', expected 'session' for batch exit commit",
+                src.id,
+                src.scope.as_str()
+            )));
+        }
+        if dst.scope.priority() >= src.scope.priority() {
+            return Err(MemoryError::InvalidPromotionDirection {
+                from_scope: src.scope,
+                to_scope: dst.scope,
+            });
+        }
+
+        let ts = now_ms();
+        let target_ids: Vec<String> = if !claim_ids.is_empty() {
+            claim_ids.to_vec()
+        } else {
+            let mut guard = src.harness.db().write().map_err(MemoryError::Storage)?;
+            let tree = guard
+                .store_mut()
+                .branch_tree_checkpointed(src.harness.current_branch())
+                .map_err(MemoryError::Storage)?;
+            let mut all = load_all_assertions(&tree).map_err(MemoryError::Storage)?;
+            all.sort_by(|a, b| a.id.cmp(&b.id));
+            all.into_iter()
+                .filter(|a| a.effective_epistemic_state(ts).lifecycle == LifecycleState::Active)
+                .map(|a| a.id)
+                .collect()
+        };
+
+        let src_store_id = src.store_id()?;
+        let mut promoted = Vec::new();
+        let mut skipped = Vec::new();
+        for cid in target_ids {
+            match promote_between_harnesses(
+                &src.harness,
+                &src.id,
+                src.scope,
+                &src_store_id,
+                &cid,
+                &dst.harness,
+                &dst.id,
+                dst.scope,
+                role,
+                author,
+            ) {
+                Ok(rep) => promoted.push(rep),
+                Err(MemoryError::NotPromotable { state, .. }) => {
+                    skipped.push(SessionExitSkipped {
+                        claim_id: cid,
+                        reason: format!("not promotable ({})", state.summary()),
+                    });
+                }
+                Err(MemoryError::NotFound(msg)) => {
+                    skipped.push(SessionExitSkipped {
+                        claim_id: cid,
+                        reason: msg,
+                    });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        Ok(SessionExitReport {
+            session_mount: src.id.clone(),
+            target_mount: dst.id.clone(),
+            target_scope: dst.scope,
+            lease_ttl_ms: src.lease_ttl_ms,
+            promoted,
+            skipped,
+        })
     }
 
     /// Explicitly promote a verified claim upward to a broader writable scope

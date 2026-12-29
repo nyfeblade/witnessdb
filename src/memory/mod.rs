@@ -19,20 +19,32 @@
 //!    `global -> project -> subproject -> agent -> session` with explicit `R` / `RW` flags.
 
 pub mod glob;
+pub mod harness_setup;
 pub mod mounts;
 pub mod promote;
 pub mod recall;
+pub mod seams;
 pub mod tokens;
 pub mod types;
 
 pub use glob::{glob_match, matches_any_glob, normalize_rel_path};
+pub use harness_setup::{
+    generate_harness_setup, render_mcp_config_json, render_portable_skill_md,
+    render_t3_worktree_preset, SetupBundle, SetupOptions,
+};
 pub use mounts::{ScopeMount, ScopeMountSpec, ScopeMountStack};
 pub use promote::{promote_between_harnesses, promote_in_single_harness};
-pub use recall::{recall_single_tree, recall_snapshots, MountSnapshot};
+pub use recall::{
+    recall_single_tree, recall_snapshots, recall_snapshots_with_embedder, MountSnapshot,
+};
+pub use seams::{
+    cosine_similarity, Embedder, InMemoryHttpsSyncRelay, SyncEndpoint, SyncEndpointKind,
+    SyncReceipt, SyncTransport,
+};
 pub use tokens::{estimate_tokens, truncate_to_token_budget};
 pub use types::{
     store_id_from_seed, BucketStats, EdgeRelation, MemoryClaimInput, MemoryError, MemoryMeta,
     MountInfo, OmittedReasons, OverriddenClaimRef, PromoteReport, RecallBuckets, RecallReceipt,
     RecallRequest, RecallResult, RecalledClaim, RecalledEdge, RecalledWarning, SelectionReason,
-    StaleExcludedEntry,
+    SessionExitReport, SessionExitSkipped, StaleExcludedEntry,
 };

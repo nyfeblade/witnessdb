@@ -260,6 +260,79 @@ impl WitnessDB {
         })
     }
 
+    /// Batch exit commit for ephemeral `session` claims inside a single WitnessDB store.
+    ///
+    /// Promotes verified, current, active claims tagged with `session_scope` (default `"session"`)
+    /// upward to `target_scope` (e.g. `ScopeKind::Project`), leaving unpromoted scratch notes to
+    /// expire naturally via their TTL lease.
+    pub fn commit_session_exit(
+        &mut self,
+        session_scope: Option<&str>,
+        target_scope: ScopeKind,
+        claim_ids: &[String],
+        role: Role,
+        author: &str,
+    ) -> Result<crate::memory::SessionExitReport, crate::memory::MemoryError> {
+        use crate::memory::{MemoryError, SessionExitReport, SessionExitSkipped};
+        if target_scope.priority() >= ScopeKind::Session.priority() {
+            return Err(MemoryError::InvalidPromotionDirection {
+                from_scope: ScopeKind::Session,
+                to_scope: target_scope,
+            });
+        }
+        let match_scope = session_scope.unwrap_or("session");
+        let ts = now_ms();
+        let target_ids: Vec<String> = if !claim_ids.is_empty() {
+            claim_ids.to_vec()
+        } else {
+            let tree = self.current_tree().map_err(MemoryError::Storage)?;
+            let mut all = load_all_assertions(&tree).map_err(MemoryError::Storage)?;
+            all.sort_by(|a, b| a.id.cmp(&b.id));
+            all.into_iter()
+                .filter(|a| {
+                    let s = a.memory_scope.as_deref().unwrap_or("");
+                    let matches_session = if match_scope == "session" {
+                        s == "session" || s.starts_with("session:")
+                    } else {
+                        s == match_scope
+                    };
+                    matches_session
+                        && a.effective_epistemic_state(ts).lifecycle == LifecycleState::Active
+                })
+                .map(|a| a.id)
+                .collect()
+        };
+
+        let mut promoted = Vec::new();
+        let mut skipped = Vec::new();
+        for cid in target_ids {
+            match self.promote_claim(&cid, target_scope, role, author) {
+                Ok(rep) => promoted.push(rep),
+                Err(MemoryError::NotPromotable { state, .. }) => {
+                    skipped.push(SessionExitSkipped {
+                        claim_id: cid,
+                        reason: format!("not promotable ({})", state.summary()),
+                    });
+                }
+                Err(MemoryError::NotFound(msg)) => {
+                    skipped.push(SessionExitSkipped {
+                        claim_id: cid,
+                        reason: msg,
+                    });
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(SessionExitReport {
+            session_mount: match_scope.to_string(),
+            target_mount: target_scope.as_str().to_string(),
+            target_scope,
+            lease_ttl_ms: None,
+            promoted,
+            skipped,
+        })
+    }
+
     pub fn tree_for_branch(&self, branch: &str) -> Result<ProllyTree, String> {
         self.repo.tree_for_branch(branch)
     }
