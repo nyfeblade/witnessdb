@@ -374,3 +374,186 @@ fn mcp_server_side_role_pinning_blocks_self_declared_owner_and_wql_escalation() 
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_ingested_repo_source_tracked_by_sync_git_and_returns_needs_recheck_on_ask_and_get() {
+    let dir = temp_dir("mcp_sync_recheck");
+    let repo = dir.join("repo");
+    // Deliberately use `.witnessdb` inside the repo to also verify `sync-git` auto-discovers it without `--db`!
+    let db_dir = repo.join(".witnessdb");
+    fs::create_dir_all(&repo).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "MCP Tester"]);
+    run_git(&["config", "user.email", "mcp@witnessdb.local"]);
+
+    let v1 = "All customers are eligible for a refund within 30 days.\n";
+    fs::write(repo.join("policy.md"), v1).unwrap();
+    run_git(&["add", "policy.md"]);
+    run_git(&["commit", "-m", "v1 policy"]);
+    let c1 = run_git(&["rev-parse", "--short=12", "HEAD"]);
+    let src_ref = format!("repo:policy.md@{}", c1);
+
+    // 1. Agent ingests repo:policy.md@<c1> directly over MCP and asserts grounded fact!
+    let mut agent = McpClient::spawn(&db_dir, Some("reviewer"));
+    let (ing_err, ing_txt) = agent.call_tool(
+        "ingest_source",
+        Json::obj(vec![
+            ("body", Json::str(v1)),
+            ("name", Json::str("policy.md")),
+            ("source_ref", Json::str(&src_ref)),
+        ]),
+    );
+    assert!(!ing_err, "MCP ingest_source with source_ref failed: {}", ing_txt);
+    let ing_j = Json::parse(&ing_txt).unwrap();
+    assert_eq!(
+        ing_j.get("id").unwrap().as_str().unwrap(),
+        src_ref,
+        "MCP ingest_source must preserve canonical repo:<path>@<commit> ID instead of S-0001"
+    );
+
+    let (af_err, af_txt) = agent.call_tool(
+        "assert_fact",
+        Json::obj(vec![
+            ("attribute", Json::str("refund_scope")),
+            ("entity", Json::str("policy")),
+            ("lane", Json::str("lane1_autonomous")),
+            ("quote", Json::str("eligible for a refund within 30 days")),
+            ("source_ids", Json::Array(vec![Json::str(&src_ref)])),
+            ("value", Json::str("all_30d")),
+        ]),
+    );
+    assert!(!af_err, "MCP assert_fact failed: {}", af_txt);
+
+    // Initially clean -> MCP `ask` & `get` return YES!
+    let (ask0_err, ask0_txt) = agent.call_tool(
+        "ask",
+        Json::obj(vec![
+            ("attribute", Json::str("refund_scope")),
+            ("entity", Json::str("policy")),
+            ("expected", Json::str("all_30d")),
+        ]),
+    );
+    assert!(!ask0_err, "{}", ask0_txt);
+    assert_eq!(
+        Json::parse(&ask0_txt).unwrap().get("verdict").unwrap().as_str().unwrap(),
+        "YES"
+    );
+
+    // 2. Edit "All customers" -> "Enterprise customers" and commit; run `witness sync-git` WITHOUT `--db`!
+    fs::write(
+        repo.join("policy.md"),
+        "Enterprise customers are eligible for a refund within 30 days.\n",
+    )
+    .unwrap();
+    run_git(&["add", "policy.md"]);
+    run_git(&["commit", "-m", "narrow to enterprise"]);
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_witness"));
+    let sync1 = Command::new(&bin)
+        .args(["sync-git", "--repo", repo.to_str().unwrap(), "--from", "HEAD~1", "--to", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(
+        sync1.status.success(),
+        "sync-git failed: {}",
+        String::from_utf8_lossy(&sync1.stderr)
+    );
+    let sync1_out = String::from_utf8_lossy(&sync1.stdout);
+    assert!(
+        sync1_out.contains("1 needs_recheck"),
+        "sync-git must track MCP-ingested repo: source: {}",
+        sync1_out
+    );
+
+    // 3. Same live MCP session asks & gets `policy.refund_scope`:
+    //    MUST return `NEEDS_RECHECK` (NOT plain `YES`) with `needs_recheck` warning + minimal diff!
+    let (ask1_err, ask1_txt) = agent.call_tool(
+        "ask",
+        Json::obj(vec![
+            ("attribute", Json::str("refund_scope")),
+            ("entity", Json::str("policy")),
+            ("expected", Json::str("all_30d")),
+        ]),
+    );
+    assert!(!ask1_err, "{}", ask1_txt);
+    let ask1_j = Json::parse(&ask1_txt).unwrap();
+    assert_eq!(
+        ask1_j.get("verdict").unwrap().as_str().unwrap(),
+        "NEEDS_RECHECK",
+        "ask must NOT return plain YES when source sentence changed: {}",
+        ask1_txt
+    );
+    assert!(
+        ask1_txt.contains("\"kind\": \"needs_recheck\"") && ask1_txt.contains("\\\"All\\\" -> \\\"Enterprise\\\""),
+        "ask must include needs_recheck warning + minimal diff: {}",
+        ask1_txt
+    );
+
+    let (get1_err, get1_txt) = agent.call_tool(
+        "get",
+        Json::obj(vec![
+            ("attribute", Json::str("refund_scope")),
+            ("entity", Json::str("policy")),
+        ]),
+    );
+    assert!(!get1_err, "{}", get1_txt);
+    let get1_j = Json::parse(&get1_txt).unwrap();
+    assert_eq!(
+        get1_j.get("verdict").unwrap().as_str().unwrap(),
+        "NEEDS_RECHECK",
+        "get must NOT return plain YES when source sentence changed: {}",
+        get1_txt
+    );
+
+    // 4. Now delete the quote completely ("No refunds are available.") and sync!
+    fs::write(repo.join("policy.md"), "No refunds are available.\n").unwrap();
+    run_git(&["add", "policy.md"]);
+    run_git(&["commit", "-m", "remove refunds"]);
+    let sync2 = Command::new(&bin)
+        .args(["sync-git", "--repo", repo.to_str().unwrap(), "--from", "HEAD~1", "--to", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(sync2.status.success());
+
+    let (ask2_err, ask2_txt) = agent.call_tool(
+        "ask",
+        Json::obj(vec![
+            ("attribute", Json::str("refund_scope")),
+            ("entity", Json::str("policy")),
+            ("expected", Json::str("all_30d")),
+        ]),
+    );
+    assert!(!ask2_err, "{}", ask2_txt);
+    let ask2_j = Json::parse(&ask2_txt).unwrap();
+    assert_eq!(
+        ask2_j.get("verdict").unwrap().as_str().unwrap(),
+        "NEEDS_RECHECK",
+        "ask must NOT return plain YES when backing quote is completely gone: {}",
+        ask2_txt
+    );
+    assert!(
+        ask2_txt.contains("\"kind\": \"stale_premise\""),
+        "ask must surface stale_premise warning when quote is gone: {}",
+        ask2_txt
+    );
+
+    agent.close();
+    let _ = fs::remove_dir_all(&dir);
+}

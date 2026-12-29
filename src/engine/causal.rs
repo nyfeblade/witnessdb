@@ -204,6 +204,7 @@ fn parse_verdict(s: &str) -> Option<Verdict> {
         "NO" => Some(Verdict::No),
         "DISPUTED" => Some(Verdict::Disputed),
         "HEDGED" => Some(Verdict::Hedged),
+        "NEEDS_RECHECK" => Some(Verdict::NeedsRecheck),
         "NOT_STATED" => Some(Verdict::NotStated),
         "HYPOTHETICAL" => Some(Verdict::Hypothetical),
         _ => None,

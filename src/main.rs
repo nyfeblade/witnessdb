@@ -220,7 +220,14 @@ fn run() -> Result<(), String> {
             let repo = repo_dir
                 .or_else(|| positional.get(1).map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("."));
-            let db_dir = db_path.unwrap_or_else(|| repo.join(".witness"));
+            let db_dir = db_path.unwrap_or_else(|| {
+                let legacy = repo.join(".witnessdb");
+                if legacy.exists() {
+                    legacy
+                } else {
+                    repo.join(".witness")
+                }
+            });
             if quiet && !db_dir.exists() {
                 return Ok(());
             }

@@ -716,6 +716,11 @@ fn exec_one(
                 .chain(res.disputed_sides.iter())
                 .filter_map(|c| c.quote.clone())
                 .collect();
+            let warns: Vec<String> = res
+                .warnings
+                .iter()
+                .map(|w| w.to_json().to_compact_string())
+                .collect();
             Ok(SqlResultSet {
                 columns: vec![
                     "verdict".into(),
@@ -723,6 +728,7 @@ fn exec_one(
                     "cited_ids".into(),
                     "sources".into(),
                     "quotes".into(),
+                    "warnings".into(),
                 ],
                 rows: vec![vec![
                     Some(res.verdict.as_str().to_string()),
@@ -730,6 +736,7 @@ fn exec_one(
                     Some(cited_ids.join(", ")),
                     Some(src_refs.join(", ")),
                     Some(quotes.join(" | ")),
+                    Some(warns.join(" | ")),
                 ]],
                 command_tag: "WITNESS 1".into(),
             })

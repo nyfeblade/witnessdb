@@ -10,8 +10,8 @@ use std::io::{self, BufRead, Write};
 use crate::engine::{AggOp, ProposalInput, QueryContext, WitnessDB};
 use crate::json::Json;
 use crate::model::{
-    CommitLane, Confidentiality, EvidenceGrounding, Label, Polarity, Provenance, Role, SourceType,
-    TriState, ValidWindow, Value,
+    CommitLane, Confidentiality, EvidenceGrounding, Label, Polarity, Provenance, Role, SourceRef,
+    SourceType, TriState, ValidWindow, Value,
 };
 use crate::query::execute_wql_with_role;
 
@@ -324,34 +324,80 @@ fn dispatch_tool(
             Ok(a.to_json())
         }
         "ingest_source" => {
-            let name = req_arg_str(args, "name")?;
-            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let explicit_ref = args
+                .get("source_ref")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| explicit_ref.clone())
+                .ok_or_else(|| "missing required argument 'name' (or 'source_ref')".to_string())?;
+            let url_opt = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
             let body = args.get("body").and_then(|v| v.as_str());
-            let source_type = SourceType::parse(
-                args.get("source_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("official_doc"),
-            )?;
+            let source_type_arg = args.get("source_type").and_then(|v| v.as_str());
             let conf = match args.get("label").and_then(|v| v.as_str()) {
                 Some(l) => Confidentiality::single(Label::parse(l)?),
                 None => Confidentiality::public(),
             };
             let ingest_role = policy.pinned_role.unwrap_or(Role::Reviewer);
-            let src = db
-                .register_source(
+            let source_date = args
+                .get("source_date")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            // Support canonical SourceRefs (`repo:<path>@<commit>`, `adr:<id>`, `run:<id>`, `eval:<id>`)
+            // either via explicit `source_ref` argument OR automatically when `name` or `url` is
+            // already formatted as a canonical SourceRef so `witness sync-git` tracks MCP sources!
+            let canonical_ref = if let Some(ref sr) = explicit_ref {
+                Some(SourceRef::parse(sr)?)
+            } else if let Ok(sr) = SourceRef::parse(&name) {
+                Some(sr)
+            } else if let Some(u) = url_opt {
+                SourceRef::parse(u).ok()
+            } else {
+                None
+            };
+
+            let src = if let Some(sref) = canonical_ref {
+                let parsed_type = match source_type_arg {
+                    Some(st) => Some(SourceType::parse(st)?),
+                    None => None,
+                };
+                db.register_source_ref(
+                    &sref,
                     &name,
-                    url,
-                    source_type,
+                    url_opt,
+                    parsed_type,
                     None,
-                    args.get("source_date")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
+                    source_date,
                     body.map(|s| s.as_bytes()),
                     conf,
                     ingest_role,
                     "mcp-reviewer",
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+            } else {
+                let source_type = SourceType::parse(source_type_arg.unwrap_or("official_doc"))?;
+                db.register_source(
+                    &name,
+                    url_opt.unwrap_or(""),
+                    source_type,
+                    None,
+                    source_date,
+                    body.map(|s| s.as_bytes()),
+                    conf,
+                    ingest_role,
+                    "mcp-reviewer",
+                )
+                .map_err(|e| e.to_string())?
+            };
             Ok(src.to_json())
         }
         "crystallize" => {
@@ -455,7 +501,7 @@ fn tool_catalog() -> Json {
         ),
         tool(
             "ask",
-            "Open-world epistemic boolean query returning YES/NO/DISPUTED/HEDGED/NOT_STATED/HYPOTHETICAL plus proof witness.",
+            "Open-world epistemic boolean query returning YES/NO/DISPUTED/HEDGED/NEEDS_RECHECK/NOT_STATED/HYPOTHETICAL plus proof witness and staleness warnings.",
             vec![
                 ("entity", "string"),
                 ("attribute", "string"),
@@ -492,14 +538,17 @@ fn tool_catalog() -> Json {
                 ("lane", "string"),
                 ("role", "string"),
                 ("quote", "string"),
+                ("source_ids", "array"),
+                ("derived_from", "array"),
                 ("label", "string"),
             ],
             vec!["entity", "attribute", "value"],
         ),
         tool(
             "ingest_source",
-            "Store a content-addressed raw document in CAS and index it into transactional BM25.",
+            "Store a content-addressed raw document in CAS and index it into transactional BM25. Pass source_ref (e.g. 'repo:path/to/file@<commit>', 'adr:<id>', 'run:<id>', 'eval:<id>') so witness sync-git tracks file changes automatically.",
             vec![
+                ("source_ref", "string"),
                 ("name", "string"),
                 ("url", "string"),
                 ("body", "string"),

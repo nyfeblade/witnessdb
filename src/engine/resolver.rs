@@ -63,6 +63,7 @@ pub struct CitedAssertion {
     pub source_date: Option<String>,
     pub verified_date: Option<String>,
     pub premise_tainted: Option<String>,
+    pub needs_recheck: Option<crate::model::RecheckPending>,
     pub hypothetical: bool,
 }
 
@@ -84,12 +85,13 @@ impl CitedAssertion {
             source_date: a.clocks.source_date.clone(),
             verified_date: a.clocks.verified_date.clone(),
             premise_tainted: a.premise_tainted.clone(),
+            needs_recheck: a.needs_recheck.clone(),
             hypothetical,
         }
     }
 
     pub fn to_json(&self) -> Json {
-        Json::obj(vec![
+        let mut fields = vec![
             ("claim", Json::str(&self.claim)),
             ("hypothetical", Json::Bool(self.hypothetical)),
             ("id", Json::str(&self.id)),
@@ -126,7 +128,11 @@ impl CitedAssertion {
                     .map(Json::str)
                     .unwrap_or(Json::Null),
             ),
-        ])
+        ];
+        if let Some(ref nr) = self.needs_recheck {
+            fields.push(("needs_recheck", nr.to_json()));
+        }
+        Json::obj(fields)
     }
 }
 
@@ -788,9 +794,20 @@ pub fn resolve(
             .filter(|(a, _)| a.polarity == Polarity::Positive && a.value.equals_loose(target))
             .collect();
         if !pos_matches.is_empty() {
+            let all_recheck_or_tainted = pos_matches
+                .iter()
+                .all(|(a, _)| a.needs_recheck.is_some() || a.premise_tainted.is_some());
+            let verdict = if any_hypothetical {
+                Verdict::Hypothetical
+            } else if all_recheck_or_tainted {
+                Verdict::NeedsRecheck
+            } else {
+                Verdict::Yes
+            };
             trace.push(format!(
-                "stage4: positive match ({} rows) -> YES",
-                pos_matches.len()
+                "stage4: positive match ({} rows) -> {}",
+                pos_matches.len(),
+                verdict.as_str()
             ));
             let cited: Vec<CitedAssertion> = pos_matches
                 .iter()
@@ -799,11 +816,7 @@ pub fn resolve(
             return Ok(ResolutionResult {
                 entity: entity.to_string(),
                 attribute: attribute.to_string(),
-                verdict: if any_hypothetical {
-                    Verdict::Hypothetical
-                } else {
-                    Verdict::Yes
-                },
+                verdict,
                 is_hypothetical: any_hypothetical,
                 values: vec![target.clone()],
                 cited,
@@ -972,16 +985,27 @@ pub fn resolve(
 
     // GET query (expected == None): return all surviving positive values (or explicit negative info).
     let mut values = Vec::new();
+    let mut positive_surviving = Vec::new();
     for (a, _) in &surviving {
-        if a.polarity == Polarity::Positive && !values.iter().any(|v: &Value| v.equals_loose(&a.value))
-        {
-            values.push(a.value.clone());
+        if a.polarity == Polarity::Positive {
+            positive_surviving.push(a);
+            if !values.iter().any(|v: &Value| v.equals_loose(&a.value)) {
+                values.push(a.value.clone());
+            }
         }
     }
+    let all_pos_recheck_or_tainted = !positive_surviving.is_empty()
+        && positive_surviving
+            .iter()
+            .all(|a| a.needs_recheck.is_some() || a.premise_tainted.is_some());
     let verdict = if any_hypothetical {
         Verdict::Hypothetical
     } else if !values.is_empty() {
-        Verdict::Yes
+        if all_pos_recheck_or_tainted {
+            Verdict::NeedsRecheck
+        } else {
+            Verdict::Yes
+        }
     } else {
         // Only explicit negative rows exist for GET
         Verdict::No
@@ -1078,6 +1102,22 @@ fn consider_active(
         warnings.push(Warning::StalePremise {
             row_id: a.id.clone(),
             root_cause: cause.clone(),
+        });
+    }
+
+    // Governing clause changed on superseded source (quote still present, qualifier flipped)!
+    if let Some(ref nr) = a.needs_recheck {
+        warnings.push(Warning::NeedsRecheck {
+            row_id: a.id.clone(),
+            old_clause: nr.old_clause.clone(),
+            new_clause: nr.new_clause.clone(),
+            minimal_diff: nr.minimal_diff.clone(),
+            reason: nr.reason.clone(),
+        });
+        suggested_gaps.push(PendingGap {
+            kind: GapKind::Stale,
+            summary: format!("Row {} needs recheck ({})", a.id, nr.minimal_diff),
+            rows_found: vec![a.id.clone()],
         });
     }
 

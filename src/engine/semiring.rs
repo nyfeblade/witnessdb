@@ -209,6 +209,18 @@ pub fn aggregate_semiring(
                     }
                 }
             }
+            Verdict::NeedsRecheck => {
+                for c in &res.cited {
+                    if !proof_rows.contains(&c.id) {
+                        proof_rows.push(c.id.clone());
+                    }
+                    if op == AggOp::Count {
+                        hedged_nums.push(1.0);
+                    } else if let Some(x) = c.value.as_f64() {
+                        hedged_nums.push(x);
+                    }
+                }
+            }
             _ => {}
         }
     }

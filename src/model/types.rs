@@ -665,6 +665,7 @@ pub enum Verdict {
     No,
     Disputed,
     Hedged,
+    NeedsRecheck,
     NotStated,
     Hypothetical,
 }
@@ -676,6 +677,7 @@ impl Verdict {
             Verdict::No => "NO",
             Verdict::Disputed => "DISPUTED",
             Verdict::Hedged => "HEDGED",
+            Verdict::NeedsRecheck => "NEEDS_RECHECK",
             Verdict::NotStated => "NOT_STATED",
             Verdict::Hypothetical => "HYPOTHETICAL",
         }
@@ -737,6 +739,13 @@ pub enum Warning {
     NoQuoteOnRow { row_id: String },
     UnreviewedHedge { row_id: String },
     StalePremise { row_id: String, root_cause: String },
+    NeedsRecheck {
+        row_id: String,
+        old_clause: String,
+        new_clause: String,
+        minimal_diff: String,
+        reason: String,
+    },
     ReplacementCycle { rows: Vec<String> },
     DuplicateUnlinked { rows: Vec<String> },
     PartialBacking { row_id: String, unbacked: String },
@@ -771,6 +780,20 @@ impl Warning {
             Warning::StalePremise { row_id, root_cause } => Json::obj(vec![
                 ("kind", Json::str("stale_premise")),
                 ("root_cause", Json::str(root_cause)),
+                ("row_id", Json::str(row_id)),
+            ]),
+            Warning::NeedsRecheck {
+                row_id,
+                old_clause,
+                new_clause,
+                minimal_diff,
+                reason,
+            } => Json::obj(vec![
+                ("kind", Json::str("needs_recheck")),
+                ("minimal_diff", Json::str(minimal_diff)),
+                ("new_clause", Json::str(new_clause)),
+                ("old_clause", Json::str(old_clause)),
+                ("reason", Json::str(reason)),
                 ("row_id", Json::str(row_id)),
             ]),
             Warning::ReplacementCycle { rows } => Json::obj(vec![
