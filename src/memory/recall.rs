@@ -20,6 +20,9 @@ use crate::engine::graph::{edges_for_node, EdgeKind};
 use crate::engine::resolver::{load_all_assertions, load_assertion};
 use crate::memory::seams::{cosine_similarity, Embedder};
 use crate::memory::tokens::{estimate_tokens, truncate_to_token_budget};
+use crate::memory::topics::{
+    existing_topics_in_tree, normalize_topic_slug, resolve_topic_against_existing, UNSORTED_TOPIC,
+};
 use crate::memory::types::{
     EdgeRelation, MemoryError, MountInfo, OmittedReasons, OverriddenClaimRef, RecallBuckets,
     RecallReceipt, RecallRequest, RecallResult, RecalledClaim, RecalledEdge, RecalledWarning,
@@ -102,11 +105,33 @@ pub fn recall_snapshots_with_embedder(
     });
 
     let query_trimmed = req.query.trim();
-    let query_terms: Vec<String> = query_trimmed
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':' && c != '.')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let qa = QueryAnalysis::parse(query_trimmed);
+    let query_terms: Vec<String> = qa.raw_terms.clone();
+
+    // Resolve optional free-form topic filters per mount (case/kebab/stem tolerant, e.g. `Auth` / `auth-rules` -> `auth`).
+    let mut resolved_topics_per_mount: Vec<BTreeSet<String>> =
+        vec![BTreeSet::new(); snapshots.len()];
+    let has_topic_filter = !req.filter_topics.is_empty();
+    let mut filter_includes_unsorted = false;
+    if has_topic_filter {
+        for &m_idx in &order_desc {
+            let existing = existing_topics_in_tree(snapshots[m_idx].tree)
+                .map_err(MemoryError::Storage)?;
+            let mut set = BTreeSet::new();
+            for raw_t in &req.filter_topics {
+                let norm = normalize_topic_slug(raw_t);
+                if norm.is_empty() || norm == UNSORTED_TOPIC {
+                    set.insert(UNSORTED_TOPIC.to_string());
+                    filter_includes_unsorted = true;
+                } else {
+                    let (resolved, _) = resolve_topic_against_existing(raw_t, &existing);
+                    set.insert(resolved);
+                    set.insert(norm);
+                }
+            }
+            resolved_topics_per_mount[m_idx] = set;
+        }
+    }
 
     // Step 1: Fast indexed candidate harvest per mount (zero full scans on non-matching mounts!).
     let mut harvested: Vec<(usize, Assertion, f64)> = Vec::new();
@@ -119,7 +144,11 @@ pub fn recall_snapshots_with_embedder(
         let mut bm25_map: HashMap<String, f64> = HashMap::new();
 
         if !query_trimmed.is_empty() {
-            let hits = fast_bm25_postings(snap.tree, &query_terms)?;
+            let hits = fast_bm25_postings_weighted(
+                snap.tree,
+                &qa.content_terms,
+                &qa.expanded_terms,
+            )?;
             for (doc_id, score) in hits {
                 if let Some(aid) = doc_id.strip_prefix("a:") {
                     bm25_map.insert(aid.to_string(), score.max(0.1));
@@ -152,11 +181,25 @@ pub fn recall_snapshots_with_embedder(
             total_bm25_hits += bm25_map.len();
         }
 
-        // Collect pinned/declared rules (`idx/pin/*`), recheck flags (`idx/recheck/*`), AND
-        // downstream derived children of flagged claims so cascaded stale claims always appear
-        // accurately in `receipt.stale_excluded`!
+        // Collect pinned/declared rules (`idx/pin/*`), recheck flags (`idx/recheck/*`), topic-index
+        // seeds (`idx/topic/*` when filtering by topic), AND downstream derived children of flagged
+        // claims so cascaded stale claims always appear accurately in `receipt.stale_excluded`!
         let mut seed_ids: BTreeSet<String> = bm25_map.keys().cloned().collect();
         let mut recheck_ids: Vec<String> = Vec::new();
+        if has_topic_filter {
+            for topic in &resolved_topics_per_mount[m_idx] {
+                let prefix = format!("idx/topic/{}\0", topic);
+                for (k, _) in snap
+                    .tree
+                    .scan_prefix(prefix.as_bytes())
+                    .map_err(MemoryError::Storage)?
+                {
+                    if let Some(aid_b) = k.strip_prefix(prefix.as_bytes()) {
+                        seed_ids.insert(String::from_utf8_lossy(aid_b).to_string());
+                    }
+                }
+            }
+        }
         for (k, _) in snap
             .tree
             .scan_prefix(b"idx/pin/")
@@ -217,7 +260,12 @@ pub fn recall_snapshots_with_embedder(
         _ => None,
     };
 
-    if query_trimmed.is_empty() || total_bm25_hits == 0 || query_embedding.is_some() {
+    if query_trimmed.is_empty()
+        || total_bm25_hits == 0
+        || query_embedding.is_some()
+        || filter_includes_unsorted
+        || qa.is_status_intent
+    {
         for &m_idx in &order_desc {
             let snap = &snapshots[m_idx];
             let all = load_all_assertions(snap.tree).map_err(MemoryError::Storage)?;
@@ -226,9 +274,10 @@ pub fn recall_snapshots_with_embedder(
                     continue;
                 }
                 if seen_mount_aid.insert((m_idx, a.id.clone())) {
-                    let lex = lexical_match_score(&a, &query_terms);
+                    let lex = lexical_match_score_analyzed(&a, &qa);
                     if query_trimmed.is_empty()
                         || query_embedding.is_some()
+                        || filter_includes_unsorted
                         || lex > 0.0
                         || a.effective_tier() == MemoryTier::Pinned
                         || a.needs_recheck.is_some()
@@ -290,6 +339,9 @@ pub fn recall_snapshots_with_embedder(
     for (m_idx, a, bm25) in harvested {
         let eff_scope = resolve_effective_scope(&a, snapshots[m_idx].info.scope, snapshots.len());
         if !req.filter_scopes.is_empty() && !req.filter_scopes.contains(&eff_scope) {
+            continue;
+        }
+        if has_topic_filter && !resolved_topics_per_mount[m_idx].contains(a.effective_topic()) {
             continue;
         }
         let state = a.effective_epistemic_state(eval_now_ms);
@@ -435,7 +487,7 @@ pub fn recall_snapshots_with_embedder(
 
             let overrides_parent = pos == 0 && !overridden.is_empty();
             let decay = e.assertion.decay_factor(eval_now_ms);
-            let lex = lexical_match_score(&e.assertion, &query_terms);
+            let lex = lexical_match_score_analyzed(&e.assertion, &qa);
             let sem = if let (Some(emb), Some(ref qv)) = (embedder, &query_embedding) {
                 let text = format!(
                     "{} {} {}",
@@ -447,6 +499,8 @@ pub fn recall_snapshots_with_embedder(
                     Ok(cv) => cosine_similarity(qv, &cv).max(0.0),
                     Err(_) => 0.0,
                 }
+            } else if !query_trimmed.is_empty() {
+                local_concept_similarity(&e.assertion, &qa)
             } else {
                 0.0
             };
@@ -521,6 +575,29 @@ pub fn recall_snapshots_with_embedder(
             || c.lexical_score > 0.0
             || c.semantic_score >= 0.35;
         let info = &snapshots[c.mount_idx].info;
+
+        // Honest source-file existence check for `repo:<path>@<commit>` sources on disk!
+        if matched_query && !c.state.is_stale_or_expired() {
+            if let Some(missing_path) = missing_repo_source_file(&c.assertion, &info.db_path) {
+                warning_pool.push((
+                    c.composite_score + 1.4,
+                    RecalledWarning {
+                        claim_id: c.assertion.id.clone(),
+                        owning_mount: info.id.clone(),
+                        owning_scope: c.effective_scope,
+                        kind: "source_file_missing".to_string(),
+                        minimal_diff: None,
+                        message: format!(
+                            "{} cites '{}' whose file '{}' is missing on disk (quote matched saved snapshot only)",
+                            c.assertion.id,
+                            c.assertion.source_ids.first().map(|s| s.as_str()).unwrap_or(""),
+                            missing_path
+                        ),
+                        tokens: 0,
+                    },
+                ));
+            }
+        }
 
         if c.state.is_stale_or_expired() {
             // Stale / expired claims are excluded from trusted truth and explicitly explained!
@@ -597,7 +674,16 @@ pub fn recall_snapshots_with_embedder(
             .then_with(|| b.assertion.clocks.tx_time_ms.cmp(&a.assertion.clocks.tx_time_ms))
             .then_with(|| a.assertion.id.cmp(&b.assertion.id))
     };
-    pinned_pool.sort_by(cmp_cand);
+    // Pinned rules ALWAYS pack in explicit user `priority` / `pin_order` (lower number = first),
+    // then oldest-first (`tx_time_ms ASC`, `id ASC`) so foundational safety rules are NEVER cut
+    // behind newer ones!
+    pinned_pool.sort_by(|a, b| {
+        let pa = claim_pin_priority(&a.assertion);
+        let pb = claim_pin_priority(&b.assertion);
+        pa.cmp(&pb)
+            .then_with(|| a.assertion.clocks.tx_time_ms.cmp(&b.assertion.clocks.tx_time_ms))
+            .then_with(|| a.assertion.id.cmp(&b.assertion.id))
+    });
     verified_pool.sort_by(cmp_cand);
     dispute_pool.sort_by(cmp_cand);
     session_pool.sort_by(cmp_cand);
@@ -634,16 +720,102 @@ pub fn recall_snapshots_with_embedder(
     };
 
     let has_verified = !verified_pool.is_empty();
-    let has_disputes_or_warns = !dispute_pool.is_empty() || !warning_pool.is_empty();
     let has_session = !session_pool.is_empty();
+    let pinned_total = pinned_pool.len();
 
+    // Pinned / declared safety invariants ALWAYS go in first:
+    // 85% of budget on session-start / empty queries (so 19+ pinned rules fit cleanly in 1200 tok
+    // before ordinary facts take space!), 55% on targeted queries.
     let pinned_cap = if has_verified || has_session {
-        ((budget * 35) / 100).max(24).min(budget)
+        let pct = if query_trimmed.is_empty() { 85 } else { 55 };
+        ((budget * pct) / 100).max(24).min(budget)
     } else {
         budget
     };
+
+    let mut packed_pinned: Vec<RecalledClaim> = Vec::new();
+    let mut packed_verified: Vec<RecalledClaim> = Vec::new();
+    let mut packed_disputed: Vec<RecalledClaim> = Vec::new();
+    let mut packed_session: Vec<RecalledClaim> = Vec::new();
+    let mut packed_warnings: Vec<RecalledWarning> = Vec::new();
+    let mut packed_edges: Vec<RecalledEdge> = Vec::new();
+    let mut edge_seeds: Vec<(usize, String)> = Vec::new();
+    let mut pinned_omitted_ids: Vec<String> = Vec::new();
+
+    // Bucket 1: `pinned`
+    for c in pinned_pool {
+        let info = &snapshots[c.mount_idx].info;
+        let why = explain_selection(&c, "pinned");
+        let raw_line = format_claim_line(&c, info, "PINNED");
+        if let Some(delta) = push_or_truncate(&raw_line, &mut current_text, &mut current_tokens, pinned_cap, &mut truncated, &try_push) {
+            buckets.pinned.count += 1;
+            buckets.pinned.tokens += delta;
+            edge_seeds.push((c.mount_idx, c.assertion.id.clone()));
+            selection_reasons.push(SelectionReason {
+                claim_id: c.assertion.id.clone(),
+                bucket: "pinned".to_string(),
+                why: why.clone(),
+            });
+            packed_pinned.push(to_recalled_claim(c, info, "pinned", why, delta));
+        } else {
+            pinned_omitted_ids.push(c.assertion.id.clone());
+            dropped_count += 1;
+            omitted_reasons.over_budget += 1;
+            truncated = true;
+        }
+    }
+
+    // NEVER silently drop pinned rules! If ANY pinned rule could not fit in `pinned_cap`,
+    // emit a top-priority `pinned_rules_truncated` warning before packing verified claims.
+    let pinned_omitted = pinned_omitted_ids.len();
+    if pinned_omitted > 0 {
+        let preview_ids: Vec<&str> = pinned_omitted_ids
+            .iter()
+            .take(5)
+            .map(|s| s.as_str())
+            .collect();
+        let more_suffix = if pinned_omitted > preview_ids.len() {
+            format!(", +{} more", pinned_omitted - preview_ids.len())
+        } else {
+            String::new()
+        };
+        let suggested_budget = budget + pinned_omitted * 40;
+        let first_scope = snapshots
+            .first()
+            .map(|s| s.info.scope)
+            .unwrap_or(ScopeKind::Project);
+        let first_mount = snapshots
+            .first()
+            .map(|s| s.info.id.clone())
+            .unwrap_or_else(|| "local".to_string());
+        warning_pool.insert(
+            0,
+            (
+                10_000.0,
+                RecalledWarning {
+                    claim_id: pinned_omitted_ids[0].clone(),
+                    owning_mount: first_mount,
+                    owning_scope: first_scope,
+                    kind: "pinned_rules_truncated".to_string(),
+                    minimal_diff: None,
+                    message: format!(
+                        "{} of {} pinned rules omitted due to token_budget={} (re-run with --fit {} to include all pinned rules; omitted: {}{})",
+                        pinned_omitted,
+                        pinned_total,
+                        budget,
+                        suggested_budget,
+                        preview_ids.join(", "),
+                        more_suffix
+                    ),
+                    tokens: 0,
+                },
+            ),
+        );
+    }
+
+    let has_disputes_or_warns = !dispute_pool.is_empty() || !warning_pool.is_empty();
     let disputes_reserve = if has_disputes_or_warns && budget >= 64 {
-        ((budget * 18) / 100).max(18)
+        ((budget * 18) / 100).max(24)
     } else {
         0
     };
@@ -661,38 +833,8 @@ pub fn recall_snapshots_with_embedder(
         .saturating_sub(disputes_reserve)
         .saturating_sub(session_reserve)
         .saturating_sub(hist_reserve)
-        .max(budget / 2);
-
-    let mut packed_pinned: Vec<RecalledClaim> = Vec::new();
-    let mut packed_verified: Vec<RecalledClaim> = Vec::new();
-    let mut packed_disputed: Vec<RecalledClaim> = Vec::new();
-    let mut packed_session: Vec<RecalledClaim> = Vec::new();
-    let mut packed_warnings: Vec<RecalledWarning> = Vec::new();
-    let mut packed_edges: Vec<RecalledEdge> = Vec::new();
-    let mut edge_seeds: Vec<(usize, String)> = Vec::new();
-
-    // Helper closure logic replicated cleanly per bucket so caps & accounting are exact.
-    // Bucket 1: `pinned`
-    for c in pinned_pool {
-        let info = &snapshots[c.mount_idx].info;
-        let why = explain_selection(&c, "pinned");
-        let raw_line = format_claim_line(&c, info, "PINNED");
-        if let Some(delta) = push_or_truncate(&raw_line, &mut current_text, &mut current_tokens, pinned_cap, &mut truncated, &try_push) {
-            buckets.pinned.count += 1;
-            buckets.pinned.tokens += delta;
-            edge_seeds.push((c.mount_idx, c.assertion.id.clone()));
-            selection_reasons.push(SelectionReason {
-                claim_id: c.assertion.id.clone(),
-                bucket: "pinned".to_string(),
-                why: why.clone(),
-            });
-            packed_pinned.push(to_recalled_claim(c, info, "pinned", why, delta));
-        } else {
-            dropped_count += 1;
-            omitted_reasons.over_budget += 1;
-            truncated = true;
-        }
-    }
+        .max(current_tokens);
+    let verified_cap = verified_cap.min(budget);
 
     // Bucket 2: `verified` (current active durable verified/inferred claims)
     for c in verified_pool {
@@ -824,8 +966,13 @@ pub fn recall_snapshots_with_embedder(
             .collect();
         format!(" [{}]", ids.join(","))
     };
+    let pinned_trunc_note = if pinned_omitted > 0 {
+        format!(" | PINNED_TRUNCATED={}/{}", pinned_omitted, pinned_total)
+    } else {
+        String::new()
+    };
     let summary_line = format!(
-        "RECEIPT {}/{} tok | pinned={} verified={} historical={} disputes={} session={} | omitted={} | stale_excluded={}{}",
+        "RECEIPT {}/{} tok | pinned={} verified={} historical={} disputes={} session={} | omitted={} | stale_excluded={}{}{}",
         current_tokens,
         budget,
         buckets.pinned.tokens,
@@ -835,7 +982,8 @@ pub fn recall_snapshots_with_embedder(
         buckets.session.tokens,
         claims_omitted,
         stale_excluded_count,
-        stale_ids_preview
+        stale_ids_preview,
+        pinned_trunc_note
     );
 
     let receipt = RecallReceipt {
@@ -849,6 +997,9 @@ pub fn recall_snapshots_with_embedder(
         omitted_reasons,
         stale_excluded_count,
         stale_excluded,
+        pinned_total,
+        pinned_omitted,
+        pinned_omitted_ids,
         selection_reasons,
         summary_line,
     };
@@ -1007,28 +1158,257 @@ fn harvest_edges(
     Ok(out)
 }
 
-/// Zero-full-scan BM25 postings scorer: probes ONLY `tok/<term>\0` and matched `doclen/<doc>`.
-fn fast_bm25_postings(
+/// Lightweight zero-dependency query analysis: stopword filtering, simple English
+/// morphological stemming, and engineering-memory intent/synonym expansion so conversational
+/// queries like `"What am I working on right now"` reliably recall active tasks/handoffs
+/// while genuinely absent domain terms still return empty.
+struct QueryAnalysis {
+    raw_terms: Vec<String>,
+    content_terms: Vec<String>,
+    stems: Vec<String>,
+    expanded_terms: Vec<String>,
+    is_status_intent: bool,
+}
+
+impl QueryAnalysis {
+    fn parse(query: &str) -> Self {
+        const STOPWORDS: &[&str] = &[
+            "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can",
+            "could", "did", "do", "does", "doing", "for", "from", "get", "got", "had", "has",
+            "have", "how", "i", "im", "in", "into", "is", "it", "its", "just", "me", "my", "of",
+            "on", "or", "our", "please", "right", "should", "show", "tell", "that", "the",
+            "their", "them", "there", "these", "they", "this", "to", "us", "was", "we", "were",
+            "what", "whats", "when", "where", "which", "who", "why", "will", "with", "would",
+            "you", "your",
+        ];
+        const SYNONYM_GROUPS: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "working", "work", "current", "currently", "now", "today", "status", "wip",
+                    "resume", "focus", "active", "progress", "left",
+                ],
+                &[
+                    "task", "current", "active", "handoff", "next", "branch", "plan", "status",
+                    "wip", "todo", "goal", "focus", "release", "open",
+                ],
+            ),
+            (
+                &[
+                    "rule", "rules", "constraint", "constraints", "forbidden", "never", "must",
+                    "dont", "invariant", "invariants", "guideline", "guidelines",
+                ],
+                &["rule", "invariant", "policy", "never", "must", "touch", "constraint"],
+            ),
+            (
+                &["conflict", "conflicts", "conflicted", "merge", "merging", "merged", "rebase"],
+                &["conflict", "merge", "branch", "rebase", "dispute", "file"],
+            ),
+            (
+                &[
+                    "question", "questions", "open", "blocker", "blockers", "pending", "todo",
+                    "unresolved", "remaining",
+                ],
+                &["question", "open", "blocker", "pending", "todo", "next", "unresolved"],
+            ),
+            (
+                &["folder", "directory", "dir", "path", "repo", "workspace", "location"],
+                &["folder", "dir", "path", "repo", "branch", "workspace"],
+            ),
+            (
+                &["release", "deploy", "deployment", "ship", "rollout", "version"],
+                &["release", "deploy", "ship", "version", "plan"],
+            ),
+            (
+                &["bug", "broken", "error", "errors", "fail", "failing", "fix", "issue", "quirk"],
+                &["bug", "error", "fix", "fail", "issue", "quirk", "broken"],
+            ),
+            (
+                &[
+                    "phone", "call", "calls", "voice", "audio", "twilio", "sip", "dial",
+                    "telephony", "recording", "record", "recorded", "transcript", "transcribe",
+                ],
+                &[
+                    "phone", "call", "calls", "voice", "audio", "twilio", "sip", "record",
+                    "recording", "recorded", "capture", "transcript", "log", "retain",
+                ],
+            ),
+            (
+                &[
+                    "auth", "login", "signin", "session", "cookie", "token", "jwt", "oauth",
+                    "password", "credential", "permission", "role", "rbac",
+                ],
+                &[
+                    "auth", "login", "session", "cookie", "token", "jwt", "oauth", "password",
+                    "permission", "role",
+                ],
+            ),
+            (
+                &[
+                    "database", "db", "sql", "postgres", "sqlite", "store", "storage", "table",
+                    "schema", "migration", "index", "wal", "prolly",
+                ],
+                &[
+                    "database", "db", "sql", "postgres", "store", "storage", "table", "schema",
+                    "migration", "index", "wal",
+                ],
+            ),
+            (
+                &[
+                    "price", "pricing", "billing", "payment", "refund", "invoice", "subscription",
+                    "customer", "tier",
+                ],
+                &[
+                    "price", "pricing", "billing", "payment", "refund", "invoice", "subscription",
+                    "customer", "tier",
+                ],
+            ),
+            (
+                &[
+                    "delete", "remove", "erase", "purge", "shred", "gdpr", "pii", "privacy",
+                    "secret", "redact", "encrypt",
+                ],
+                &[
+                    "delete", "erase", "shred", "gdpr", "pii", "privacy", "secret", "redact",
+                    "encrypt", "retention",
+                ],
+            ),
+            (
+                &[
+                    "lock", "locking", "locks", "mutex", "flock", "concurrent", "concurrency",
+                    "parallel", "race", "contention",
+                ],
+                &["lock", "locking", "flock", "mutex", "concurrent", "parallel", "race"],
+            ),
+        ];
+
+        let raw_terms: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':' && c != '.')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+
+        let mut content_terms: Vec<String> = Vec::new();
+        for t in &raw_terms {
+            if !STOPWORDS.contains(&t.as_str()) {
+                if !content_terms.contains(t) {
+                    content_terms.push(t.clone());
+                }
+            }
+        }
+        if content_terms.is_empty() && !raw_terms.is_empty() {
+            content_terms = raw_terms.clone();
+        }
+
+        let mut stems: Vec<String> = Vec::new();
+        for t in &content_terms {
+            let st = light_stem(t);
+            if st != *t && st.len() >= 3 && !stems.contains(&st) {
+                stems.push(st);
+            }
+        }
+
+        let low_full = query.to_ascii_lowercase();
+        let mut is_status_intent = low_full.contains("working on")
+            || low_full.contains("right now")
+            || low_full.contains("left off")
+            || low_full.contains("current task")
+            || low_full.contains("current status")
+            || low_full.contains("what next")
+            || low_full.contains("whats next");
+
+        let mut expanded_set: BTreeSet<String> = BTreeSet::new();
+        for st in &stems {
+            expanded_set.insert(st.clone());
+        }
+        for (triggers, expansions) in SYNONYM_GROUPS {
+            let triggered = content_terms.iter().any(|t| triggers.contains(&t.as_str()))
+                || (is_status_intent && triggers.contains(&"working"));
+            if triggered {
+                if triggers.contains(&"working")
+                    && content_terms.iter().all(|t| {
+                        triggers.contains(&t.as_str())
+                            || matches!(t.as_str(), "task" | "tasks" | "am" | "on")
+                    })
+                {
+                    is_status_intent = true;
+                }
+                for exp in *expansions {
+                    if !content_terms.iter().any(|c| c == exp) {
+                        expanded_set.insert((*exp).to_string());
+                    }
+                }
+            }
+        }
+
+        Self {
+            raw_terms,
+            content_terms,
+            stems,
+            expanded_terms: expanded_set.into_iter().collect(),
+            is_status_intent,
+        }
+    }
+}
+
+fn light_stem(word: &str) -> String {
+    if word.len() > 5 && word.ends_with("ing") {
+        return word[..word.len() - 3].to_string();
+    }
+    if word.len() > 4 && word.ends_with("ied") {
+        return format!("{}y", &word[..word.len() - 3]);
+    }
+    if word.len() > 4 && word.ends_with("ed") {
+        return word[..word.len() - 2].to_string();
+    }
+    if word.len() > 4 && word.ends_with("ies") {
+        return format!("{}y", &word[..word.len() - 3]);
+    }
+    if word.len() > 4 && word.ends_with("es") && (word.ends_with("ches") || word.ends_with("shes") || word.ends_with("xes")) {
+        return word[..word.len() - 2].to_string();
+    }
+    if word.len() > 3
+        && word.ends_with('s')
+        && !word.ends_with("ss")
+        && !word.ends_with("us")
+        && !word.ends_with("is")
+    {
+        return word[..word.len() - 1].to_string();
+    }
+    word.to_string()
+}
+
+/// Zero-full-scan BM25 postings scorer: probes ONLY `tok/<term>\0` and matched `doclen/<doc>`,
+/// giving exact content terms weight `1.0` and stem/intent synonym expansions weight `0.45`.
+fn fast_bm25_postings_weighted(
     tree: &ProllyTree,
-    query_terms: &[String],
+    content_terms: &[String],
+    expanded_terms: &[String],
 ) -> Result<Vec<(String, f64)>, MemoryError> {
-    let mut toks: BTreeSet<String> = BTreeSet::new();
-    for raw in query_terms {
+    let mut tok_weights: BTreeMap<String, f64> = BTreeMap::new();
+    for raw in content_terms {
         for sub in raw.split(|c: char| !c.is_alphanumeric()) {
             let s = sub.to_ascii_lowercase();
             if s.len() >= 2 {
-                toks.insert(s);
+                tok_weights.insert(s, 1.0);
             }
         }
     }
-    if toks.is_empty() {
+    for raw in expanded_terms {
+        for sub in raw.split(|c: char| !c.is_alphanumeric()) {
+            let s = sub.to_ascii_lowercase();
+            if s.len() >= 2 {
+                tok_weights.entry(s).or_insert(0.45);
+            }
+        }
+    }
+    if tok_weights.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut term_postings: Vec<(f64, Vec<(String, u32)>)> = Vec::new();
+    let mut term_postings: Vec<(f64, f64, Vec<(String, u32)>)> = Vec::new();
     let mut matched_docs: BTreeSet<String> = BTreeSet::new();
 
-    for tok in &toks {
+    for (tok, weight) in &tok_weights {
         let prefix = format!("tok/{}\0", tok);
         let rows = tree
             .scan_prefix(prefix.as_bytes())
@@ -1047,7 +1427,7 @@ fn fast_bm25_postings(
             list.push((doc_id, tf));
         }
         let df = list.len() as f64;
-        term_postings.push((df, list));
+        term_postings.push((df, *weight, list));
     }
 
     if term_postings.is_empty() {
@@ -1073,12 +1453,13 @@ fn fast_bm25_postings(
     let k1 = 1.5_f64;
     let b = 0.75_f64;
     let mut scores: HashMap<String, f64> = HashMap::new();
-    for (df, list) in term_postings {
+    for (df, weight, list) in term_postings {
         let idf = ((n_docs_est - df + 0.5).max(0.5) / (df + 0.5) + 1.0).ln();
         for (doc_id, tf_u32) in list {
             let tf = tf_u32 as f64;
             let dl = *doc_lens.get(&doc_id).unwrap_or(&avg_dl);
-            let score = idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
+            let score =
+                weight * idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avg_dl)));
             *scores.entry(doc_id).or_insert(0.0) += score;
         }
     }
@@ -1100,15 +1481,21 @@ fn resolve_effective_scope(a: &Assertion, mount_scope: ScopeKind, mount_count: u
     mount_scope
 }
 
-fn lexical_match_score(a: &Assertion, terms: &[String]) -> f64 {
-    if terms.is_empty() {
+fn lexical_match_score_analyzed(a: &Assertion, qa: &QueryAnalysis) -> f64 {
+    if qa.content_terms.is_empty() && qa.expanded_terms.is_empty() {
         return 0.0;
     }
+    let topic_hint = a
+        .topic
+        .as_deref()
+        .filter(|t| !t.is_empty() && *t != UNSORTED_TOPIC)
+        .unwrap_or("");
     let hay = format!(
-        "{} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {}",
         a.id,
         a.entity,
         a.attribute,
+        topic_hint,
         a.claim,
         a.grounding.quote_text().unwrap_or(""),
         a.source_ids.join(" "),
@@ -1116,23 +1503,190 @@ fn lexical_match_score(a: &Assertion, terms: &[String]) -> f64 {
     )
     .to_ascii_lowercase();
 
-    let mut matched = 0usize;
-    let mut exact_key_bonus = 0.0;
     let ent_low = a.entity.to_ascii_lowercase();
     let attr_low = a.attribute.to_ascii_lowercase();
-    for t in terms {
+
+    let mut exact_matched = 0usize;
+    let mut exact_key_bonus = 0.0;
+    for t in &qa.content_terms {
         if hay.contains(t.as_str()) {
-            matched += 1;
-            if ent_low.contains(t.as_str()) || attr_low.contains(t.as_str()) {
+            exact_matched += 1;
+            if ent_low.contains(t.as_str())
+                || attr_low.contains(t.as_str())
+                || (!topic_hint.is_empty() && topic_hint.contains(t.as_str()))
+            {
                 exact_key_bonus += 0.6;
             }
         }
     }
-    if matched == 0 {
-        0.0
-    } else {
-        (matched as f64 / terms.len() as f64) * 2.0 + exact_key_bonus
+
+    let mut stem_bonus: f64 = 0.0;
+    for st in &qa.stems {
+        if hay.contains(st.as_str()) {
+            stem_bonus += 0.55;
+        }
     }
+
+    let mut exp_hits = 0usize;
+    let mut exp_key_bonus: f64 = 0.0;
+    for exp in &qa.expanded_terms {
+        if hay.contains(exp.as_str()) {
+            exp_hits += 1;
+            if ent_low.contains(exp.as_str())
+                || attr_low.contains(exp.as_str())
+                || (!topic_hint.is_empty() && topic_hint.contains(exp.as_str()))
+            {
+                exp_key_bonus += 0.35;
+            }
+        }
+    }
+
+    let mut total: f64 = 0.0;
+    if exact_matched > 0 {
+        total += (exact_matched as f64 / qa.content_terms.len().max(1) as f64) * 2.0 + exact_key_bonus;
+    }
+    total += stem_bonus.min(1.2);
+    if exp_hits > 0 {
+        total += ((exp_hits as f64 / qa.expanded_terms.len().max(1) as f64) * 1.1 + exp_key_bonus)
+            .min(1.4);
+    }
+    if qa.is_status_intent
+        && (ent_low.contains("handoff")
+            || ent_low.contains("task")
+            || ent_low.contains("current")
+            || attr_low.contains("task")
+            || attr_low.contains("handoff")
+            || attr_low.contains("branch")
+            || attr_low.contains("plan")
+            || attr_low.contains("status"))
+    {
+        total += 0.85;
+    }
+    total
+}
+
+/// Built-in zero-dependency local semantic scorer (hashed stem + concept + char-4-gram cosine)
+/// used automatically when no external `Embedder` (Seam 1) is attached. Catches morphological
+/// variants and plain-language phrasings (e.g. `"do we record phone calls"` -> `"Twilio voice
+/// audio recording is disabled"`) while staying `< 0.35` on genuinely unrelated/absent queries!
+fn local_concept_similarity(a: &Assertion, qa: &QueryAnalysis) -> f64 {
+    if qa.content_terms.is_empty() && qa.expanded_terms.is_empty() {
+        return 0.0;
+    }
+    let claim_text = format!(
+        "{} {} {} {}",
+        a.entity,
+        a.attribute,
+        a.claim,
+        a.grounding.quote_text().unwrap_or("")
+    );
+    let q_vec = build_local_concept_vec(&qa.content_terms, &qa.stems, &qa.expanded_terms);
+    let c_qa = QueryAnalysis::parse(&claim_text);
+    let c_vec = build_local_concept_vec(&c_qa.content_terms, &c_qa.stems, &c_qa.expanded_terms);
+    cosine_similarity(&q_vec, &c_vec).max(0.0)
+}
+
+fn build_local_concept_vec(
+    content_terms: &[String],
+    stems: &[String],
+    expanded: &[String],
+) -> Vec<f32> {
+    const DIMS: usize = 256;
+    let mut v = vec![0.0_f32; DIMS];
+    let add_feat = |vec: &mut [f32], feat: &str, weight: f32| {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in feat.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let idx = (h as usize) % DIMS;
+        let sign = if (h >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
+        vec[idx] += sign * weight;
+    };
+    for t in content_terms {
+        add_feat(&mut v, &format!("w:{}", t), 1.5);
+        let st = light_stem(t);
+        add_feat(&mut v, &format!("s:{}", st), 1.2);
+        let bytes = t.as_bytes();
+        if bytes.len() >= 4 {
+            for w in bytes.windows(4) {
+                if let Ok(g) = std::str::from_utf8(w) {
+                    add_feat(&mut v, &format!("4:{}", g), 0.35);
+                }
+            }
+        }
+    }
+    for st in stems {
+        add_feat(&mut v, &format!("s:{}", st), 0.9);
+    }
+    for e in expanded {
+        add_feat(&mut v, &format!("c:{}", e), 0.65);
+    }
+    v
+}
+
+fn claim_pin_priority(a: &Assertion) -> i64 {
+    for key in ["priority", "pin_order", "order"] {
+        if let Some(v) = a.properties.get(key) {
+            match v {
+                crate::model::Value::Int(n) => return *n,
+                crate::model::Value::Float(f) => return *f as i64,
+                crate::model::Value::Str(s) => {
+                    if let Ok(n) = s.trim().parse::<i64>() {
+                        return n;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    i64::MAX
+}
+
+/// If a claim cites a `repo:<rel_path>@<commit>` source on a disk-backed store and we can
+/// identify a parent repo root, return `Some(rel_path)` when that file no longer exists on disk.
+fn missing_repo_source_file(a: &Assertion, db_path: &str) -> Option<String> {
+    if db_path.starts_with("memory://") {
+        return None;
+    }
+    let db_p = std::path::Path::new(db_path);
+    let repo_root = db_p.parent().filter(|p| p.join(".git").exists())?;
+    for sid in &a.source_ids {
+        if let Some(rest) = sid.strip_prefix("repo:") {
+            let rel = rest.rsplit_once('@').map(|(p, _)| p).unwrap_or(rest);
+            if !rel.is_empty() && !repo_root.join(rel).exists() {
+                return Some(rel.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn compute_grounding_status(a: &Assertion, state: EpistemicState, db_path: &str) -> String {
+    if state.evidence == EvidenceLevel::Declared {
+        return "human_declared".to_string();
+    }
+    if state.evidence == EvidenceLevel::Inferred {
+        return if !a.derived_from.is_empty() {
+            "derived_from_claims".to_string()
+        } else {
+            "inferred_unquoted".to_string()
+        };
+    }
+    let ev_type = a.effective_evidence_type();
+    if ev_type == EvidenceType::Structural {
+        return "structural_watch".to_string();
+    }
+    if missing_repo_source_file(a, db_path).is_some() {
+        return "quote_matches_saved_snapshot_file_missing".to_string();
+    }
+    if a.grounding.quote_text().is_some() {
+        if a.source_ids.iter().any(|s| s.starts_with("repo:")) {
+            return "quote_matches_repo_file".to_string();
+        }
+        return "quote_matches_saved_text".to_string();
+    }
+    "quote_matches_saved_text".to_string()
 }
 
 fn display_claim(a: &Assertion) -> String {
@@ -1307,10 +1861,29 @@ fn format_claim_line(c: &ResolvedCandidate, info: &MountInfo, tag: &str) -> Stri
         .first()
         .map(|s| format!(" (src:{})", s))
         .unwrap_or_default();
+    if tag == "PINNED" {
+        return format!(
+            "[PINNED][{}]{}{}{} {}: {}{}",
+            c.effective_scope.as_str(),
+            ov,
+            br,
+            trust_tag,
+            c.assertion.id,
+            display_claim(&c.assertion),
+            src
+        );
+    }
+    let ev_label = if c.state.evidence == EvidenceLevel::Verified
+        && matches!(c.evidence_type, EvidenceType::Direct | EvidenceType::Empirical)
+    {
+        "quote_matches"
+    } else {
+        c.state.evidence.as_str()
+    };
     format!(
         "[{}][{}/{}/{}][{}:{}]{}{}{} {}: {}{}",
         tag,
-        c.state.evidence.as_str(),
+        ev_label,
         c.evidence_type.as_str(),
         c.state.freshness.as_str(),
         c.effective_scope.as_str(),
@@ -1356,10 +1929,12 @@ fn to_recalled_claim(
         agreement: c.state.agreement,
         lifecycle: c.state.lifecycle,
         evidence_type: c.evidence_type,
+        grounding_status: compute_grounding_status(&c.assertion, c.state, &info.db_path),
         source_trust: c.assertion.effective_source_trust(),
         watch_globs: c.assertion.watch_globs.clone(),
         git_branch: c.assertion.git_branch.clone(),
         env: c.assertion.env.clone(),
+        topic: c.assertion.effective_topic().to_string(),
         bucket: bucket.to_string(),
         selection_reason,
         tier: c.tier,

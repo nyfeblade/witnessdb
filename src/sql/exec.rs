@@ -855,6 +855,9 @@ fn exec_one(
             watch_globs,
             git_branch,
             env,
+            topic,
+            priority,
+            replaces,
         } => {
             let mut h = crate::unified::WitnessHarness::from_db(db.clone());
             h.session_mut().branch = session.branch.clone();
@@ -914,6 +917,30 @@ fn exec_one(
                 .map(crate::model::EvidenceType::parse)
                 .transpose()
                 .map_err(SqlError::syntax)?;
+            let is_declared = parsed_ev_type == Some(crate::model::EvidenceType::Declared)
+                || parsed_evidence == Some(crate::model::EvidenceLevel::Declared);
+            let topic_slug = topic
+                .as_deref()
+                .map(crate::memory::normalize_topic_slug)
+                .filter(|s| !s.is_empty());
+            let is_unsorted = topic_slug.is_none()
+                || topic_slug.as_deref() == Some(crate::memory::UNSORTED_TOPIC);
+            let mut props = BTreeMap::new();
+            if let Some(pri) = priority {
+                props.insert("priority".to_string(), crate::model::Value::Int(pri));
+            }
+            let (eff_ttl, eff_half_life) = if is_unsorted && !is_declared && ttl_ms.is_none() {
+                props.insert(
+                    crate::memory::UNSORTED_DEFAULT_TTL_PROP.to_string(),
+                    crate::model::Value::Bool(true),
+                );
+                (
+                    Some(crate::memory::DEFAULT_UNSORTED_TTL_MS),
+                    half_life_ms.or(Some(crate::memory::DEFAULT_UNSORTED_HALF_LIFE_MS)),
+                )
+            } else {
+                (ttl_ms, half_life_ms)
+            };
             let mem_meta = crate::memory::MemoryMeta {
                 evidence: parsed_evidence,
                 freshness: None,
@@ -926,8 +953,12 @@ fn exec_one(
                 env,
                 scope,
                 tier: parsed_tier,
-                ttl_ms,
-                half_life_ms,
+                ttl_ms: eff_ttl,
+                half_life_ms: eff_half_life,
+                topic: Some(
+                    topic
+                        .unwrap_or_else(|| crate::memory::UNSORTED_TOPIC.to_string()),
+                ),
             };
             let claim_text = claim
                 .unwrap_or_else(|| format!("{}.{} = {}", entity, attribute, format_scalar_plain(&value)));
@@ -946,7 +977,7 @@ fn exec_one(
                 source_timestamp: None,
                 feature_version: None,
                 valid_window: crate::model::ValidWindow::default(),
-                properties: BTreeMap::new(),
+                properties: props,
                 key_spec: None,
                 derived_from,
                 confidentiality: conf,
@@ -961,12 +992,31 @@ fn exec_one(
                 h.assert_fact_with_memory(input, mem_meta, session.role, &session.principal)
                     .map_err(|e| SqlError::runtime(e.to_string()))?
             };
+            if a.status == crate::model::Status::InEffect && !replaces.is_empty() {
+                for old_id in &replaces {
+                    if old_id != &a.id {
+                        let _ = h.record_replacement(
+                            old_id,
+                            &a.id,
+                            crate::model::Role::Owner,
+                            &session.principal,
+                        );
+                    }
+                }
+            }
+            let topic_str = a.effective_topic().to_string();
             Ok(SqlResultSet {
-                columns: vec!["assertion_id".into(), "status".into(), "lane".into()],
+                columns: vec![
+                    "assertion_id".into(),
+                    "status".into(),
+                    "lane".into(),
+                    "topic".into(),
+                ],
                 rows: vec![vec![
                     Some(a.id),
                     Some(a.status.as_str().into()),
                     Some(a.lane.as_str().into()),
+                    Some(topic_str),
                 ]],
                 command_tag: "PROPOSE".into(),
             })
@@ -974,6 +1024,7 @@ fn exec_one(
         SqlStmt::Recall {
             query,
             scopes,
+            topics,
             mounts,
             git_branch,
             env,
@@ -989,6 +1040,7 @@ fn exec_one(
             let mut req = crate::memory::RecallRequest::new(query, token_budget)
                 .with_hop_depth(hop_depth)
                 .with_scopes(filter_scopes)
+                .with_topics(topics)
                 .with_clearance(session.clearance.clone());
             req.include_shadowed = include_shadowed;
             req.as_of_ms = as_of_ms;
@@ -1047,6 +1099,181 @@ fn exec_one(
                     Some(receipt_json),
                 ]],
                 command_tag: "RECALL 1".into(),
+            })
+        }
+        SqlStmt::UpdateClaim {
+            claim_id,
+            claim,
+            value,
+            topic,
+            quote,
+            source_ref,
+            priority,
+        } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            h.session_mut().principal = session.principal.clone();
+            h.session_mut().role = session.role;
+            let resolved_id = {
+                let mut guard = db.write().map_err(SqlError::runtime)?;
+                let tree = guard
+                    .store_mut()
+                    .branch_tree_checkpointed(&session.branch)
+                    .map_err(SqlError::runtime)?;
+                crate::memory::resolve_claim_id_in_tree(&tree, &claim_id)
+                    .map_err(SqlError::runtime)?
+                    .ok_or_else(|| SqlError::runtime(format!("claim '{}' not found", claim_id)))?
+            };
+            let old = h
+                .get_assertion(&resolved_id)
+                .map_err(SqlError::runtime)?
+                .ok_or_else(|| SqlError::runtime(format!("claim '{}' not found", resolved_id)))?;
+            let red = crate::memory::redact_secrets(&claim);
+            let clean_claim = red.sanitized;
+            let new_val = value
+                .as_ref()
+                .map(scalar_to_model_value)
+                .unwrap_or_else(|| crate::model::Value::Str(clean_claim.clone()));
+            let new_quote = quote.or_else(|| old.grounding.quote_text().map(|s| s.to_string()));
+            let new_sources = source_ref
+                .map(|s| vec![s])
+                .unwrap_or_else(|| old.source_ids.clone());
+            let has_q_src = new_quote.is_some() && !new_sources.is_empty();
+            let (commit_lane, grounding, eff_role) = if has_q_src {
+                (
+                    crate::model::CommitLane::Lane1Autonomous,
+                    crate::model::EvidenceGrounding::FullQuote {
+                        quote: new_quote.unwrap(),
+                        source_line: format!("Source: {:?}", new_sources),
+                    },
+                    session.role,
+                )
+            } else {
+                (
+                    crate::model::CommitLane::Lane0Axiomatic,
+                    crate::model::EvidenceGrounding::Axiomatic {
+                        event_ref: format!("sql_update:{}", old.id),
+                    },
+                    crate::model::Role::Owner,
+                )
+            };
+            let mut props = old.properties.clone();
+            props.insert(
+                "updated_from_claim".to_string(),
+                crate::model::Value::Str(old.id.clone()),
+            );
+            if let Some(pri) = priority {
+                props.insert("priority".to_string(), crate::model::Value::Int(pri));
+            }
+            let old_ev = old
+                .effective_epistemic_state(crate::storage::repo::now_ms())
+                .evidence;
+            let mem_meta = crate::memory::MemoryMeta {
+                evidence: Some(if has_q_src {
+                    crate::model::EvidenceLevel::Verified
+                } else {
+                    old_ev
+                }),
+                freshness: None,
+                agreement: None,
+                lifecycle: None,
+                evidence_type: Some(old.effective_evidence_type()),
+                source_trust: Some(old.effective_source_trust()),
+                watch_globs: old.watch_globs.clone(),
+                git_branch: old.git_branch.clone(),
+                env: old.env.clone(),
+                scope: old.memory_scope.clone(),
+                tier: Some(old.effective_tier()),
+                ttl_ms: old.ttl_ms,
+                half_life_ms: old.half_life_ms,
+                topic: Some(topic.unwrap_or_else(|| old.effective_topic().to_string())),
+            };
+            let input = crate::engine::ProposalInput {
+                entity: old.entity.clone(),
+                attribute: old.attribute.clone(),
+                value: new_val,
+                polarity: crate::model::Polarity::Positive,
+                claim: clean_claim,
+                particulars: old.particulars.clone(),
+                kind: old.kind.clone(),
+                provenance: if has_q_src {
+                    crate::model::Provenance::Recorded
+                } else {
+                    crate::model::Provenance::Reported
+                },
+                grounding,
+                source_ids: new_sources,
+                source_date: old.clocks.source_date.clone(),
+                source_timestamp: old.source_timestamp.clone(),
+                feature_version: old.feature_version.clone(),
+                valid_window: crate::model::ValidWindow::default(),
+                properties: props,
+                key_spec: old.key_spec.clone(),
+                derived_from: old.derived_from.clone(),
+                confidentiality: old.confidentiality.clone(),
+                lane: commit_lane,
+                hedged: crate::model::TriState::AttestedFalse {
+                    by: session.principal.clone(),
+                    at: "sql_update".into(),
+                },
+                approval_id: None,
+            };
+            let updated = h
+                .assert_fact_with_memory(input, mem_meta, eff_role, &session.principal)
+                .map_err(|e| SqlError::runtime(e.to_string()))?;
+            let _ = h.record_replacement(
+                &old.id,
+                &updated.id,
+                crate::model::Role::Owner,
+                &session.principal,
+            );
+            let topic_str = updated.effective_topic().to_string();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "claim_id".into(),
+                    "replaced_claim_id".into(),
+                    "topic".into(),
+                    "status".into(),
+                ],
+                rows: vec![vec![
+                    Some(updated.id),
+                    Some(old.id),
+                    Some(topic_str),
+                    Some(updated.status.as_str().into()),
+                ]],
+                command_tag: "UPDATE CLAIM".into(),
+            })
+        }
+        SqlStmt::RecategorizeClaim { claim_id, topic } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            h.session_mut().principal = session.principal.clone();
+            h.session_mut().role = session.role;
+            let rep = h
+                .recategorize_claim(&claim_id, &topic, session.role, &session.principal)
+                .map_err(SqlError::runtime)?;
+            Ok(SqlResultSet {
+                columns: vec![
+                    "claim_id".into(),
+                    "old_topic".into(),
+                    "new_topic".into(),
+                    "matched_existing_topic".into(),
+                    "ttl_cleared".into(),
+                    "ttl_ms".into(),
+                    "freshness".into(),
+                ],
+                rows: vec![vec![
+                    Some(rep.claim_id),
+                    Some(rep.old_topic),
+                    Some(rep.new_topic),
+                    Some(rep.matched_existing_topic.to_string()),
+                    Some(rep.ttl_cleared.to_string()),
+                    rep.ttl_ms.map(|v| v.to_string()),
+                    Some(rep.freshness.as_str().into()),
+                ]],
+                command_tag: "RECATEGORIZE".into(),
             })
         }
         SqlStmt::PromoteClaim {
@@ -1449,6 +1676,46 @@ fn exec_one(
                 ],
                 rows,
                 command_tag: "SHOW SESSIONS".into(),
+            })
+        }
+        SqlStmt::ShowTopics { as_of_ms } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            let topics = h.list_topics(as_of_ms).map_err(SqlError::runtime)?;
+            let n = topics.len();
+            let rows = topics
+                .into_iter()
+                .map(|t| {
+                    vec![
+                        Some(t.topic),
+                        Some(t.active_count.to_string()),
+                        Some(t.stale_count.to_string()),
+                        Some(t.expired_count.to_string()),
+                        Some(t.disputed_count.to_string()),
+                        Some(t.verified_count.to_string()),
+                        Some(t.declared_count.to_string()),
+                        Some(t.inferred_count.to_string()),
+                        Some(t.is_unsorted.to_string()),
+                        Some(t.latest_tx_ms.to_string()),
+                    ]
+                })
+                .collect();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "topic".into(),
+                    "active_count".into(),
+                    "stale_count".into(),
+                    "expired_count".into(),
+                    "disputed_count".into(),
+                    "verified_count".into(),
+                    "declared_count".into(),
+                    "inferred_count".into(),
+                    "is_unsorted".into(),
+                    "latest_tx_ms".into(),
+                ],
+                rows,
+                command_tag: format!("SHOW TOPICS {}", n),
             })
         }
     }

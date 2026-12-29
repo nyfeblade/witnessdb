@@ -520,6 +520,16 @@ pub fn put_assertion_with_indexes(
             Some(Vec::new()),
         );
     }
+    if let Some(ref topic) = a.topic {
+        if !topic.is_empty() {
+            let k = format!("idx/topic/{}\0{}", topic, a.id).into_bytes();
+            if is_live {
+                edits.insert(k, Some(Vec::new()));
+            } else {
+                edits.insert(k, None);
+            }
+        }
+    }
 }
 
 fn merge_seq_counters(

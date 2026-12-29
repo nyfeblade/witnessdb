@@ -699,6 +699,7 @@ pub fn build_assertion(
         last_verified_ms: None,
         ttl_ms: None,
         half_life_ms: None,
+        topic: None,
         confidentiality: input.confidentiality,
         author,
         lane: input.lane,

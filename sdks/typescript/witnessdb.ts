@@ -67,9 +67,11 @@ export interface RecalledClaim {
   agreement: AgreementState;
   lifecycle: LifecycleState;
   evidence_type: EvidenceType;
+  grounding_status: string;
   watch_globs: string[];
   git_branch: string | null;
   env: string | null;
+  topic: string;
   bucket: "pinned" | "verified" | "disputes" | "session";
   selection_reason: string;
   tier: MemoryTier;
@@ -116,7 +118,14 @@ export interface RecalledWarning {
   claim_id: string;
   owning_mount: string;
   owning_scope: ScopeKind;
-  kind: "needs_recheck" | "premise_tainted" | "disputed" | "ttl_expired";
+  kind:
+    | "needs_recheck"
+    | "premise_tainted"
+    | "disputed"
+    | "ttl_expired"
+    | "pinned_rules_truncated"
+    | "external_untrusted"
+    | "source_file_missing";
   minimal_diff: string | null;
   message: string;
   tokens: number;
@@ -155,6 +164,9 @@ export interface RecallReceipt {
     freshness: FreshnessState;
     reason: string;
   }>;
+  pinned_total: number;
+  pinned_omitted: number;
+  pinned_omitted_ids: string[];
   selection_reasons: Array<{
     claim_id: string;
     bucket: string;
@@ -167,12 +179,38 @@ export interface RecallOptions {
   tokenBudget?: number;
   hopDepth?: number;
   scopes?: ScopeKind[];
+  /** Optional free-form topic slug filter (single slug or array, e.g. `"auth"` or `["auth", "locking"]`). */
+  topic?: string;
+  topics?: string[];
   /** Optional multi-DB layered mount specs (`<scope>:<R|RW>:<label>:<dbPath>[:<branch>]`). */
   mounts?: string[];
   gitBranch?: string;
   env?: string;
   asOfMs?: number;
   includeShadowed?: boolean;
+}
+
+export interface TopicSummary {
+  topic: string;
+  active_count: number;
+  stale_count: number;
+  expired_count: number;
+  disputed_count: number;
+  verified_count: number;
+  declared_count: number;
+  inferred_count: number;
+  is_unsorted: boolean;
+  latest_tx_ms: number;
+}
+
+export interface RecategorizeResult {
+  claim_id: string;
+  old_topic: string;
+  new_topic: string;
+  matched_existing_topic: boolean;
+  ttl_cleared: boolean;
+  ttl_ms: number | null;
+  freshness: FreshnessState;
 }
 
 export interface RecallResult {
@@ -435,6 +473,9 @@ export class WitnessClient {
       watchGlobs?: string[];
       gitBranch?: string;
       env?: string;
+      topic?: string;
+      priority?: number;
+      replaces?: string[];
     }
   ): Promise<QueryResult> {
     let q = `PROPOSE ${sqlQuote(entity)} ${sqlQuote(attribute)} = ${sqlLit(value)}`;
@@ -442,8 +483,11 @@ export class WitnessClient {
     if (opts?.sourceRef) q += ` SOURCE ${sqlQuote(opts.sourceRef)}`;
     if (opts?.quote) q += ` QUOTE ${sqlQuote(opts.quote)}`;
     for (const dep of opts?.derivedFrom ?? []) q += ` DERIVED_FROM ${sqlQuote(dep)}`;
+    for (const oldId of opts?.replaces ?? []) q += ` REPLACES ${sqlQuote(oldId)}`;
     q += ` LANE ${opts?.lane ?? 2}`;
     if (opts?.scope) q += ` SCOPE ${sqlQuote(opts.scope)}`;
+    if (opts?.topic) q += ` TOPIC ${sqlQuote(opts.topic)}`;
+    if (opts?.priority !== undefined) q += ` PRIORITY ${Math.floor(opts.priority)}`;
     if (opts?.tier) q += ` TIER ${sqlQuote(opts.tier)}`;
     if (opts?.ttlMs !== undefined) q += ` TTL ${Math.max(0, Math.floor(opts.ttlMs))}`;
     if (opts?.halfLifeMs !== undefined) {
@@ -463,6 +507,11 @@ export class WitnessClient {
    */
   async recall(query: string, opts?: RecallOptions): Promise<RecallResult> {
     let q = `RECALL ${sqlQuote(query)}`;
+    const topicList = [
+      ...(opts?.topic ? [opts.topic] : []),
+      ...(opts?.topics ?? []),
+    ];
+    if (topicList.length) q += ` TOPICS ${sqlQuote(topicList.join(","))}`;
     if (opts?.scopes?.length) q += ` SCOPES ${sqlQuote(opts.scopes.join(","))}`;
     if (opts?.mounts?.length) q += ` MOUNTS ${sqlQuote(opts.mounts.join(","))}`;
     if (opts?.gitBranch) q += ` BRANCH ${sqlQuote(opts.gitBranch)}`;
@@ -544,6 +593,71 @@ export class WitnessClient {
 
   async showMetrics(): Promise<RowDict> {
     return resultDicts((await this.query("SHOW METRICS"))[0])[0];
+  }
+
+  /**
+   * Fetch active free-form topic summaries (including the temporary `unsorted` bucket)
+   * with active, verified, declared, stale, expired, and disputed counts for UI sidebars.
+   */
+  async showTopics(asOfMs?: number): Promise<TopicSummary[]> {
+    const q =
+      asOfMs !== undefined
+        ? `SHOW TOPICS AS_OF_MS ${Math.max(0, Math.floor(asOfMs))}`
+        : "SHOW TOPICS";
+    return resultDicts((await this.query(q))[0]).map((r) => ({
+      topic: r.topic ?? "unsorted",
+      active_count: Number(r.active_count ?? 0),
+      stale_count: Number(r.stale_count ?? 0),
+      expired_count: Number(r.expired_count ?? 0),
+      disputed_count: Number(r.disputed_count ?? 0),
+      verified_count: Number(r.verified_count ?? 0),
+      declared_count: Number(r.declared_count ?? 0),
+      inferred_count: Number(r.inferred_count ?? 0),
+      is_unsorted: r.is_unsorted === "true",
+      latest_tx_ms: Number(r.latest_tx_ms ?? 0),
+    }));
+  }
+
+  /**
+   * File an `unsorted` or existing claim into a normalized free-form topic slug in one step.
+   */
+  async recategorize(claimId: string, topic: string): Promise<RecategorizeResult> {
+    const row = resultDicts(
+      (await this.query(`RECATEGORIZE CLAIM ${sqlQuote(claimId)} TO ${sqlQuote(topic)}`))[0]
+    )[0];
+    return {
+      claim_id: row.claim_id ?? claimId,
+      old_topic: row.old_topic ?? "unsorted",
+      new_topic: row.new_topic ?? topic,
+      matched_existing_topic: row.matched_existing_topic === "true",
+      ttl_cleared: row.ttl_cleared === "true",
+      ttl_ms: row.ttl_ms !== null && row.ttl_ms !== undefined ? Number(row.ttl_ms) : null,
+      freshness: (row.freshness as FreshnessState) ?? "current",
+    };
+  }
+
+  /**
+   * Atomically correct/edit a single claim by ID, superseding the old revision cleanly while
+   * preserving full Merkle history (safe across concurrent sessions).
+   */
+  async updateClaim(
+    claimId: string,
+    opts: {
+      claim: string;
+      value?: string | number | boolean | null;
+      topic?: string;
+      quote?: string;
+      sourceRef?: string;
+      priority?: number;
+    }
+  ): Promise<RowDict> {
+    let q = `UPDATE CLAIM ${sqlQuote(claimId)} SET CLAIM ${sqlQuote(opts.claim)}`;
+    if (opts.value !== undefined) q += ` VALUE ${sqlLit(opts.value)}`;
+    if (opts.topic) q += ` TOPIC ${sqlQuote(opts.topic)}`;
+    if (opts.quote) q += ` QUOTE ${sqlQuote(opts.quote)}`;
+    if (opts.sourceRef) q += ` SOURCE ${sqlQuote(opts.sourceRef)}`;
+    if (opts.priority !== undefined) q += ` PRIORITY ${Math.floor(opts.priority)}`;
+    return resultDicts((await this.query(q))[0])[0];
   }
 
   /**

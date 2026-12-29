@@ -164,6 +164,13 @@ impl Parser {
                     Ok(SqlStmt::ShowMetrics)
                 } else if self.eat_kw("SESSIONS") {
                     Ok(SqlStmt::ShowSessions)
+                } else if self.eat_kw("TOPICS") {
+                    let as_of_ms = if self.eat_kw("AS_OF_MS") {
+                        Some(self.parse_i64()?.max(0) as u64)
+                    } else {
+                        None
+                    };
+                    Ok(SqlStmt::ShowTopics { as_of_ms })
                 } else {
                     // Postgres driver introspection: `SHOW server_version` etc.
                     let var = self.expect_ident()?;
@@ -310,6 +317,9 @@ impl Parser {
                 let mut watch_globs = Vec::new();
                 let mut git_branch = None;
                 let mut env = None;
+                let mut topic = None;
+                let mut priority = None;
+                let mut replaces = Vec::new();
                 loop {
                     if self.eat_kw("CLAIM") {
                         claim = Some(self.expect_string()?);
@@ -319,10 +329,16 @@ impl Parser {
                         quote = Some(self.expect_string()?);
                     } else if self.eat_kw("DERIVED_FROM") {
                         derived_from.push(self.expect_string()?);
+                    } else if self.eat_kw("REPLACES") || self.eat_kw("SUPERSEDES") {
+                        replaces.push(self.parse_branch_name()?);
                     } else if self.eat_kw("LANE") {
                         lane = self.parse_i64()?.clamp(0, 2) as u8;
                     } else if self.eat_kw("SCOPE") {
                         scope = Some(self.expect_string()?);
+                    } else if self.eat_kw("TOPIC") {
+                        topic = Some(self.expect_string()?);
+                    } else if self.eat_kw("PRIORITY") || self.eat_kw("ORDER") {
+                        priority = Some(self.parse_i64()?);
                     } else if self.eat_kw("TIER") {
                         tier = Some(self.expect_string()?);
                     } else if self.eat_kw("TTL") || self.eat_kw("TTL_MS") {
@@ -364,12 +380,16 @@ impl Parser {
                     watch_globs,
                     git_branch,
                     env,
+                    topic,
+                    priority,
+                    replaces,
                 })
             }
             "RECALL" => {
                 self.next();
                 let query = self.expect_string()?;
                 let mut scopes = Vec::new();
+                let mut topics = Vec::new();
                 let mut mounts = Vec::new();
                 let mut git_branch = None;
                 let mut env = None;
@@ -382,6 +402,11 @@ impl Parser {
                         let raw = self.expect_string()?;
                         for s in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
                             scopes.push(s.to_string());
+                        }
+                    } else if self.eat_kw("TOPICS") || self.eat_kw("TOPIC") {
+                        let raw = self.expect_string()?;
+                        for t in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                            topics.push(t.to_string());
                         }
                     } else if self.eat_kw("MOUNTS") || self.eat_kw("MOUNT") {
                         let raw = self.expect_string()?;
@@ -409,6 +434,7 @@ impl Parser {
                 Ok(SqlStmt::Recall {
                     query,
                     scopes,
+                    topics,
                     mounts,
                     git_branch,
                     env,
@@ -417,6 +443,14 @@ impl Parser {
                     as_of_ms,
                     include_shadowed,
                 })
+            }
+            "RECATEGORIZE" => {
+                self.next();
+                let _ = self.eat_kw("CLAIM");
+                let claim_id = self.parse_branch_name()?;
+                let _ = self.eat_kw("TO");
+                let topic = self.parse_branch_name()?;
+                Ok(SqlStmt::RecategorizeClaim { claim_id, topic })
             }
             "PROMOTE" => {
                 self.next();
@@ -811,6 +845,55 @@ impl Parser {
 
     fn parse_update(&mut self) -> Result<SqlStmt, String> {
         self.expect_kw("UPDATE")?;
+        if self.is_kw("CLAIM")
+            && !matches!(self.peek2(), SqlTok::Ident(s) if s.eq_ignore_ascii_case("SET"))
+        {
+            self.next();
+            let claim_id = self.parse_branch_name()?;
+            let _ = self.eat_kw("SET");
+            let mut claim: Option<String> = None;
+            let mut value: Option<Scalar> = None;
+            let mut topic: Option<String> = None;
+            let mut quote: Option<String> = None;
+            let mut source_ref: Option<String> = None;
+            let mut priority: Option<i64> = None;
+            loop {
+                if self.eat_kw("CLAIM") {
+                    let _ = matches!(self.peek(), SqlTok::Eq).then(|| self.next());
+                    claim = Some(self.expect_string()?);
+                } else if self.eat_kw("VALUE") {
+                    let _ = matches!(self.peek(), SqlTok::Eq).then(|| self.next());
+                    value = Some(self.parse_scalar_literal()?);
+                } else if self.eat_kw("TOPIC") {
+                    let _ = matches!(self.peek(), SqlTok::Eq).then(|| self.next());
+                    topic = Some(self.expect_string()?);
+                } else if self.eat_kw("QUOTE") {
+                    let _ = matches!(self.peek(), SqlTok::Eq).then(|| self.next());
+                    quote = Some(self.expect_string()?);
+                } else if self.eat_kw("SOURCE") {
+                    let _ = matches!(self.peek(), SqlTok::Eq).then(|| self.next());
+                    source_ref = Some(self.expect_string()?);
+                } else if self.eat_kw("PRIORITY") || self.eat_kw("ORDER") {
+                    let _ = matches!(self.peek(), SqlTok::Eq).then(|| self.next());
+                    priority = Some(self.parse_i64()?);
+                } else if *self.peek() == SqlTok::Comma {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+            let claim_text =
+                claim.ok_or_else(|| "UPDATE CLAIM requires CLAIM '<new text>'".to_string())?;
+            return Ok(SqlStmt::UpdateClaim {
+                claim_id,
+                claim: claim_text,
+                value,
+                topic,
+                quote,
+                source_ref,
+                priority,
+            });
+        }
         let table = self.expect_ident()?;
         self.expect_kw("SET")?;
         let mut assignments = Vec::new();

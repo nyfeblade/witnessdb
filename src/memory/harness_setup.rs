@@ -93,7 +93,9 @@ WitnessDB (`{db}`) is authoritative over local harness auto-memory (Claude auto-
     )
 }
 
-/// Render hook-ready harness lifecycle config (`SessionStart`, `PreCompact`/`Stop`, and read-only Git `post-commit`).
+/// Render official Claude Code `.claude/settings.json` lifecycle hooks config
+/// (`SessionStart`, `PreCompact`, `Stop` using `{ "matcher": "", "hooks": [{ "type": "command", "command": "..." }] }`).
+/// Drop directly into `.claude/settings.json` or `~/.claude/settings.json` with zero schema edits!
 pub fn render_lifecycle_hooks_json(opts: &SetupOptions) -> String {
     let recall_cmd = format!(
         "{bin} --db {db} recall-packet --for-session --fit {budget}",
@@ -106,43 +108,26 @@ pub fn render_lifecycle_hooks_json(opts: &SetupOptions) -> String {
         bin = opts.witness_bin,
         db = opts.db_path
     );
-    let git_hook_cmd = format!(
-        "{bin} --db {db} sync-git --repo . --from HEAD~1 --to HEAD --quiet || true",
-        bin = opts.witness_bin,
-        db = opts.db_path
-    );
-    Json::obj(vec![
-        (
-            "git_post_commit_readonly",
-            Json::str(&git_hook_cmd),
-        ),
-        (
-            "hooks",
-            Json::obj(vec![
-                (
-                    "PreCompact",
-                    Json::Array(vec![Json::obj(vec![
-                        ("command", Json::str(&ingest_cmd)),
-                        ("description", Json::str("Stage session summary/transcript into session scope strictly as evidence: inferred (never overwrites verified/declared)")),
-                    ])]),
-                ),
-                (
-                    "SessionStart",
-                    Json::Array(vec![Json::obj(vec![
-                        ("command", Json::str(&recall_cmd)),
-                        ("description", Json::str("Inject bounded FIT N TOKENS recall packet (pinned invariants, stale/disputed warnings, recent handoff) and log session compliance")),
-                    ])]),
-                ),
-                (
-                    "Stop",
-                    Json::Array(vec![Json::obj(vec![
-                        ("command", Json::str(&ingest_cmd)),
-                        ("description", Json::str("Stage session-end handoff strictly as inferred and mark handoff_written=true")),
-                    ])]),
-                ),
-            ]),
-        ),
-    ])
+    let hook_entry = |cmd: &str| {
+        Json::Array(vec![Json::obj(vec![
+            (
+                "hooks",
+                Json::Array(vec![Json::obj(vec![
+                    ("command", Json::str(cmd)),
+                    ("type", Json::str("command")),
+                ])]),
+            ),
+            ("matcher", Json::str("")),
+        ])])
+    };
+    Json::obj(vec![(
+        "hooks",
+        Json::obj(vec![
+            ("PreCompact", hook_entry(&ingest_cmd)),
+            ("SessionStart", hook_entry(&recall_cmd)),
+            ("Stop", hook_entry(&ingest_cmd)),
+        ]),
+    )])
     .to_pretty_string()
 }
 
@@ -363,6 +348,24 @@ mod tests {
         assert!(bundle.bootstrap_stub_md.contains("witness_recall"));
         assert!(bundle.bootstrap_stub_md.contains("witness_remember"));
         let hooks = Json::parse(&bundle.lifecycle_hooks_json).expect("valid hooks JSON");
+        assert!(
+            hooks.get("git_post_commit_readonly").is_none(),
+            "Claude Code settings.json hooks must not contain unknown top-level keys"
+        );
+        for event in ["SessionStart", "PreCompact", "Stop"] {
+            let arr = hooks
+                .get("hooks")
+                .unwrap()
+                .get(event)
+                .unwrap()
+                .as_array()
+                .unwrap();
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0].get("matcher").and_then(|v| v.as_str()), Some(""));
+            let inner = arr[0].get("hooks").unwrap().as_array().unwrap();
+            assert_eq!(inner[0].get("type").and_then(|v| v.as_str()), Some("command"));
+            assert!(inner[0].get("command").and_then(|v| v.as_str()).is_some());
+        }
         assert!(hooks
             .get("hooks")
             .unwrap()

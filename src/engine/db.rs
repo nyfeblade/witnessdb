@@ -29,8 +29,9 @@ use crate::engine::semiring::{aggregate_semiring, AggOp, SemiringAggregate};
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::memory::{
-    recall_single_tree, store_id_from_seed, MemoryError, MemoryMeta, MountInfo, PromoteReport,
-    RecallRequest, RecallResult,
+    plan_recategorize_edits, recall_single_tree, resolve_topic_in_tree, store_id_from_seed,
+    summarize_topics_in_tree, MemoryError, MemoryMeta, MountInfo, PromoteReport,
+    RecategorizeReport, RecallRequest, RecallResult, TopicSummary,
 };
 use crate::model::{
     AgreementState, ApprovalRecord, Assertion, CommitLane, CompletenessWitness, Confidentiality,
@@ -116,6 +117,40 @@ impl WitnessDB {
             priority: ScopeKind::Project.priority(),
         };
         recall_single_tree(&tree, self.repo.cas(), info, req)
+    }
+
+    /// Summarize all active free-form topics (plus `unsorted` holding bucket) with stale/expired/disputed counts.
+    pub fn list_topics(&mut self, as_of_ms: Option<u64>) -> Result<Vec<TopicSummary>, String> {
+        let _rlock = self.repo.acquire_read_lock()?;
+        let tree = self.current_tree()?;
+        summarize_topics_in_tree(&tree, as_of_ms)
+    }
+
+    /// File an `unsorted` or existing claim into a normalized topic slug in one step.
+    pub fn recategorize_claim(
+        &mut self,
+        claim_id: &str,
+        new_topic: &str,
+        role: Role,
+        author: &str,
+    ) -> Result<RecategorizeReport, String> {
+        let _wlock = self.repo.acquire_write_lock()?;
+        let tree = self.current_tree()?;
+        let (edits, report) = plan_recategorize_edits(&tree, claim_id, new_topic, now_ms())?;
+        let new_tree = tree.apply_batch(&edits)?;
+        let branch = self.current_branch().to_string();
+        self.repo.commit_on(
+            &branch,
+            &new_tree,
+            Vec::new(),
+            author,
+            role.as_str(),
+            &format!(
+                "recategorize {} ({} -> {})",
+                report.claim_id, report.old_topic, report.new_topic
+            ),
+        )?;
+        Ok(report)
     }
 
     /// Promote a verified claim upward to a broader scope inside this `WitnessDB` store.
@@ -250,6 +285,7 @@ impl WitnessDB {
             tier: Some(upgraded_tier),
             ttl_ms: None,
             half_life_ms: None,
+            topic: src_assertion.topic.clone(),
         };
         let promoted = self.commit_assertion_with_memory_at(prop, meta, commit_role, author, ts)?;
         let _ = self.maintain_replace(&src_assertion.id, &promoted.id, Role::Owner, author)?;
@@ -903,7 +939,8 @@ impl WitnessDB {
             || meta.scope.is_some()
             || meta.tier.is_some()
             || meta.ttl_ms.is_some()
-            || meta.half_life_ms.is_some();
+            || meta.half_life_ms.is_some()
+            || meta.topic.is_some();
         // Propagate `external_untrusted` taint from ANY cited SourceArtifact automatically!
         let mut inherited_untrusted = false;
         for sid in &assertion.source_ids {
@@ -919,6 +956,12 @@ impl WitnessDB {
             assertion.memory_tier = meta.tier;
             assertion.ttl_ms = meta.ttl_ms;
             assertion.half_life_ms = meta.half_life_ms;
+            if let Some(ref raw_topic) = meta.topic {
+                let (resolved_topic, _) =
+                    resolve_topic_in_tree(&tree, Some(raw_topic.as_str()))
+                        .map_err(CommitError::Storage)?;
+                assertion.topic = Some(resolved_topic);
+            }
             assertion.watch_globs = meta.watch_globs;
             assertion.git_branch = meta.git_branch;
             assertion.env = meta.env;
@@ -1199,6 +1242,7 @@ impl WitnessDB {
             row.merged_into = Some(target_id.to_string());
         }
         row.status = Status::Rejected;
+        row.lifecycle = Some(LifecycleState::Archived);
         row.reject_reason = Some(reason.to_string());
         put_assertion_with_indexes(&mut edits, &row, &key_specs);
         let new_tree = tree.apply_batch(&edits)?;
@@ -1304,6 +1348,8 @@ impl WitnessDB {
         validate_maintainer_replacement(&old_row, &new_row, role)?;
 
         old_row.status = Status::Replaced;
+        old_row.lifecycle = Some(LifecycleState::Superseded);
+        let cleared_recheck = old_row.needs_recheck.take().is_some();
         if !old_row.replaced_by.contains(&new_row.id) {
             old_row.replaced_by.push(new_row.id.clone());
         }
@@ -1313,6 +1359,9 @@ impl WitnessDB {
 
         let key_specs = load_key_specs(&tree)?;
         let mut edits = BTreeMap::new();
+        if cleared_recheck {
+            edits.insert(format!("idx/recheck/{}", old_row.id).into_bytes(), None);
+        }
         put_assertion_with_indexes(&mut edits, &old_row, &key_specs);
         put_assertion_with_indexes(&mut edits, &new_row, &key_specs);
         let taint = propagate_taint(

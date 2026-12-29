@@ -341,7 +341,7 @@ pub fn run_doctor(db_dir: &Path, fix_tmp: bool) -> Result<DoctorReport, String> 
             }
         }
 
-        // Orphaned `idx/pin/*` or `idx/recheck/*` pointing to nonexistent assertions
+        // Orphaned `idx/pin/*`, `idx/recheck/*`, or `idx/topic/*` pointing to nonexistent assertions
         for prefix in [b"idx/pin/".as_slice(), b"idx/recheck/".as_slice()] {
             for (k, _) in tree.scan_prefix(prefix)? {
                 let aid = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
@@ -349,6 +349,20 @@ pub fn run_doctor(db_dir: &Path, fix_tmp: bool) -> Result<DoctorReport, String> 
                     index_issues += 1;
                     errors.push(format!(
                         "branch '{}': orphaned index key '{}' references missing claim '{}'",
+                        branch_name,
+                        String::from_utf8_lossy(&k),
+                        aid
+                    ));
+                }
+            }
+        }
+        for (k, _) in tree.scan_prefix(b"idx/topic/")? {
+            if let Some(nul) = k.iter().rposition(|&b| b == 0) {
+                let aid = String::from_utf8_lossy(&k[nul + 1..]).to_string();
+                if !assertion_ids.contains(&aid) {
+                    index_issues += 1;
+                    errors.push(format!(
+                        "branch '{}': orphaned topic index key '{}' references missing claim '{}'",
                         branch_name,
                         String::from_utf8_lossy(&k),
                         aid

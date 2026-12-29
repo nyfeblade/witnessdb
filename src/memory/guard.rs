@@ -207,6 +207,9 @@ pub fn redact_secrets(input: &str) -> RedactionResult {
     // 5. Key=Value secret assignments (`API_KEY=...`, `DB_PASSWORD=...`, etc.)
     text = redact_secret_kv_assignments(&text, &mut findings);
 
+    // 6. Plain-English prose credentials (`The editor password is ...`, `admin password: ...`, etc.)
+    text = redact_prose_secrets(&text, &mut findings);
+
     let had_secrets = !findings.is_empty();
     RedactionResult {
         sanitized: text,
@@ -484,6 +487,137 @@ fn redact_secret_kv_assignments(input: &str, findings: &mut Vec<String>) -> Stri
     out_lines.concat()
 }
 
+fn redact_prose_secrets(input: &str, findings: &mut Vec<String>) -> String {
+    const PROSE_LABELS: &[&str] = &[
+        "password",
+        "passwd",
+        "passcode",
+        "passphrase",
+        "api key",
+        "api_key",
+        "secret key",
+        "secret_key",
+        "access token",
+        "auth token",
+        "private key",
+        "client secret",
+        "login pin",
+    ];
+    // Architecture/documentation words that legitimately follow "password is ..." without being a literal secret.
+    const NON_SECRET_WORDS: &[&str] = &[
+        "a", "an", "the", "not", "never", "always", "required", "optional", "stored", "hashed",
+        "encrypted", "salted", "validated", "verified", "checked", "missing", "unset", "empty",
+        "null", "none", "rotated", "expired", "disabled", "enabled", "managed", "configured",
+        "redacted", "used", "needed", "handled", "loaded", "passed", "read", "injected",
+        "provided", "generated", "kept", "saved", "held", "protected", "masked", "hidden",
+        "in", "from", "via", "using", "with", "on", "at", "by", "for", "of", "to",
+    ];
+
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+    let bytes = input.as_bytes();
+
+    while idx < input.len() {
+        let prev_ok = idx == 0
+            || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        if prev_ok {
+            let slice = &input[idx..];
+            let matched_lbl = PROSE_LABELS.iter().find(|&&lbl| {
+                slice.len() > lbl.len()
+                    && slice[..lbl.len()].eq_ignore_ascii_case(lbl)
+                    && !slice.as_bytes()[lbl.len()].is_ascii_alphanumeric()
+            });
+            if let Some(&lbl) = matched_lbl {
+                let after_lbl_idx = idx + lbl.len();
+                let after_lbl = &input[after_lbl_idx..];
+                // Match connector: `:`, `=`, ` is `, ` is set to `, ` = `
+                let mut conn_len = 0usize;
+                let ws_trim = after_lbl.len() - after_lbl.trim_start_matches(' ').len();
+                let rest = &after_lbl[ws_trim..];
+                if rest.starts_with(':') || rest.starts_with('=') {
+                    let after_sep = &rest[1..];
+                    let ws2 = after_sep.len() - after_sep.trim_start_matches(' ').len();
+                    conn_len = ws_trim + 1 + ws2;
+                } else if rest.len() >= 3 && rest[..2].eq_ignore_ascii_case("is") && rest.as_bytes()[2].is_ascii_whitespace() {
+                    let after_is = &rest[2..];
+                    let ws2 = after_is.len() - after_is.trim_start_matches(' ').len();
+                    let rest2 = &after_is[ws2..];
+                    if rest2.len() >= 7
+                        && rest2[..6].eq_ignore_ascii_case("set to")
+                        && rest2.as_bytes()[6].is_ascii_whitespace()
+                    {
+                        let after_set = &rest2[6..];
+                        let ws3 = after_set.len() - after_set.trim_start_matches(' ').len();
+                        conn_len = ws_trim + 2 + ws2 + 6 + ws3;
+                    } else {
+                        conn_len = ws_trim + 2 + ws2;
+                    }
+                }
+
+                if conn_len > 0 {
+                    let val_start = after_lbl_idx + conn_len;
+                    let val_slice = &input[val_start..];
+                    if !val_slice.is_empty() && !val_slice.starts_with("[REDACTED") {
+                        let (val_end, raw_val, was_quoted) =
+                            extract_prose_secret_token(input, val_start);
+                        let clean_low = raw_val
+                            .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '"'| '\'' | '`'))
+                            .to_ascii_lowercase();
+                        let looks_like_env_var = raw_val.starts_with('$')
+                            || raw_val.starts_with("ENV[")
+                            || raw_val.starts_with("env.");
+                        let is_safe_word = !was_quoted
+                            && (clean_low.len() < 3
+                                || NON_SECRET_WORDS.contains(&clean_low.as_str())
+                                || is_placeholder(&clean_low)
+                                || looks_like_env_var);
+                        if val_end > val_start && !is_safe_word {
+                            out.push_str(&input[idx..val_start]);
+                            let tag = if lbl.contains("password")
+                                || lbl.contains("pass")
+                                || lbl.contains("pin")
+                            {
+                                "[REDACTED_PASSWORD]"
+                            } else {
+                                "[REDACTED_SECRET]"
+                            };
+                            out.push_str(tag);
+                            findings.push(format!("redacted plaintext {} in prose", lbl));
+                            idx = val_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = input[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_prose_secret_token(input: &str, start: usize) -> (usize, &str, bool) {
+    let slice = &input[start..];
+    let bytes = input.as_bytes();
+    if let Some(q) = slice.chars().next().filter(|&c| matches!(c, '"' | '\'' | '`')) {
+        let qlen = q.len_utf8();
+        if let Some(close_rel) = slice[qlen..].find(q) {
+            let end = start + qlen + close_rel + qlen;
+            return (end, &input[start + qlen..start + qlen + close_rel], true);
+        }
+    }
+    let mut end = start;
+    while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+        end += 1;
+    }
+    // Preserve trailing sentence punctuation (`.`, `,`, `;`, `)`) outside the redacted token.
+    while end > start && matches!(bytes[end - 1], b'.' | b',' | b';' | b')' | b']') {
+        end -= 1;
+    }
+    (end, &input[start..end], false)
+}
+
 fn is_placeholder(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
     low.contains("example")
@@ -529,5 +663,14 @@ mod tests {
         assert!(res.sanitized.contains("[REDACTED_SECRET]"));
         assert!(res.sanitized.contains("[REDACTED_PRIVATE_KEY]"));
         assert!(res.findings.len() >= 4);
+
+        let prose = redact_secrets("The editor password is SuperSecret42! And admin password is 'hunter2'.");
+        assert!(prose.had_secrets);
+        assert!(!prose.sanitized.contains("SuperSecret42"));
+        assert!(!prose.sanitized.contains("hunter2"));
+        assert!(prose.sanitized.contains("[REDACTED_PASSWORD]"));
+
+        let safe_doc = redact_secrets("The editor password is stored in 1Password and hashed with Argon2.");
+        assert!(!safe_doc.had_secrets, "architecture prose should not false-positive: {:?}", safe_doc);
     }
 }

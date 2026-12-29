@@ -17,7 +17,7 @@ use witnessdb::engine::WitnessDB;
 use witnessdb::git_sync::{
     install_git_hooks, sync_from_git, uninstall_git_hooks, GitSyncOptions,
 };
-use witnessdb::mcp::{run_mcp_stdio_with_policy, McpPolicy};
+use witnessdb::mcp::{handle_rpc_with_policy, run_mcp_stdio_with_policy, McpPolicy};
 use witnessdb::memory::{
     build_recall_packet_from_result, detect_git_branch_readonly, gc_archive_stale_claims,
     generate_harness_setup, get_session_compliance, ingest_session_into_db,
@@ -59,6 +59,7 @@ fn run() -> Result<(), String> {
     let mut fit_tokens: usize = 1200;
     let mut hop_depth: usize = 1;
     let mut scope_filters: Vec<String> = Vec::new();
+    let mut topic_filters: Vec<String> = Vec::new();
     let mut git_branch_filter: Option<String> = None;
     let mut env_filter: Option<String> = None;
     let mut as_of_ms: Option<u64> = None;
@@ -68,6 +69,15 @@ fn run() -> Result<(), String> {
     let mut session_id_arg: Option<String> = None;
     let mut agent_arg: Option<String> = None;
     let mut input_file_arg: Option<PathBuf> = None;
+    let mut entity_arg: Option<String> = None;
+    let mut attribute_arg: Option<String> = None;
+    let mut value_arg: Option<String> = None;
+    let mut source_arg: Option<String> = None;
+    let mut quote_arg: Option<String> = None;
+    let mut evidence_arg: Option<String> = None;
+    let mut evidence_type_arg: Option<String> = None;
+    let mut replaces_arg: Option<String> = None;
+    let mut priority_arg: Option<i64> = None;
     let mut limit_arg: usize = 25;
     let mut session_ttl_ms: u64 = 3_600_000;
     let mut include_shadowed = false;
@@ -149,6 +159,13 @@ fn run() -> Result<(), String> {
                     scope_filters.push(s.to_string());
                 }
             }
+            "--topic" | "--topics" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--topic requires a topic slug (or comma list)")?;
+                for t in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                    topic_filters.push(t.to_string());
+                }
+            }
             "--git-branch" => {
                 i += 1;
                 let b = args.get(i).ok_or("--git-branch requires a branch tag")?;
@@ -219,6 +236,56 @@ fn run() -> Result<(), String> {
                 i += 1;
                 let p = args.get(i).ok_or("--file requires an input file path")?;
                 input_file_arg = Some(PathBuf::from(p));
+            }
+            "--entity" => {
+                i += 1;
+                let e = args.get(i).ok_or("--entity requires an entity string")?;
+                entity_arg = Some(e.to_string());
+            }
+            "--attribute" | "--attr" => {
+                i += 1;
+                let a = args.get(i).ok_or("--attribute requires an attribute string")?;
+                attribute_arg = Some(a.to_string());
+            }
+            "--value" => {
+                i += 1;
+                let v = args.get(i).ok_or("--value requires a value string")?;
+                value_arg = Some(v.to_string());
+            }
+            "--source" | "--source-path" => {
+                i += 1;
+                let s = args.get(i).ok_or("--source requires a file path or SourceRef")?;
+                source_arg = Some(s.to_string());
+            }
+            "--quote" | "--source-quote" => {
+                i += 1;
+                let q = args.get(i).ok_or("--quote requires a verbatim quote excerpt")?;
+                quote_arg = Some(q.to_string());
+            }
+            "--evidence" => {
+                i += 1;
+                let ev = args.get(i).ok_or("--evidence requires inferred|verified|declared")?;
+                evidence_arg = Some(ev.to_string());
+            }
+            "--evidence-type" => {
+                i += 1;
+                let et = args
+                    .get(i)
+                    .ok_or("--evidence-type requires direct|derived|structural|empirical|declared")?;
+                evidence_type_arg = Some(et.to_string());
+            }
+            "--replaces" | "--supersedes" => {
+                i += 1;
+                let r = args.get(i).ok_or("--replaces requires a claim id")?;
+                replaces_arg = Some(r.to_string());
+            }
+            "--priority" => {
+                i += 1;
+                let n = args.get(i).ok_or("--priority requires an integer (lower = earlier)")?;
+                priority_arg = Some(
+                    n.parse::<i64>()
+                        .map_err(|_| format!("invalid --priority '{}'", n))?,
+                );
             }
             "--limit" => {
                 i += 1;
@@ -360,7 +427,8 @@ fn run() -> Result<(), String> {
             }
             let mut req = RecallRequest::new(query, fit_tokens)
                 .with_hop_depth(hop_depth)
-                .with_scopes(filter_scopes);
+                .with_scopes(filter_scopes)
+                .with_topics(topic_filters);
             req.include_shadowed = include_shadowed;
             req.as_of_ms = as_of_ms;
             req.git_branch = git_branch_filter;
@@ -593,6 +661,7 @@ fn run() -> Result<(), String> {
                 hop_depth,
                 git_branch,
                 env: env_filter,
+                filter_topics: topic_filters,
                 as_of_ms,
             };
             let req = opts.to_recall_request();
@@ -753,6 +822,318 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        "remember" => {
+            let claim = positional[1..].join(" ");
+            if claim.trim().is_empty() {
+                return Err("remember requires a claim statement (e.g. witness --db .witnessdb remember \"Port is 4000\" --topic dev)".to_string());
+            }
+            let target_db = db_path.unwrap_or_else(|| {
+                let legacy = PathBuf::from(".witnessdb");
+                if legacy.exists() {
+                    legacy
+                } else {
+                    PathBuf::from(".witness")
+                }
+            });
+            let role = match role_arg {
+                Some(ref r) => Role::parse(r)?,
+                None => Role::Reviewer,
+            };
+            let hint_dir = repo_dir.as_deref().or(Some(target_db.as_path()));
+            let auto_branch = git_branch_filter
+                .or_else(|| detect_git_branch_readonly(hint_dir));
+            let mut policy = McpPolicy::pinned(role)
+                .with_repo_dir(repo_dir)
+                .with_git_branch(auto_branch);
+            if let Some(sid) = session_id_arg {
+                policy = policy.with_session(sid);
+            }
+            if let Some(ag) = agent_arg {
+                policy = policy.with_agent(ag);
+            }
+            let mut fields: Vec<(&str, witnessdb::json::Json)> =
+                vec![("claim", witnessdb::json::Json::str(claim))];
+            if let Some(t) = topic_filters.first() {
+                fields.push(("topic", witnessdb::json::Json::str(t)));
+            }
+            if let Some(s) = scope_filters.first() {
+                fields.push(("scope", witnessdb::json::Json::str(s)));
+            }
+            if let Some(e) = entity_arg {
+                fields.push(("entity", witnessdb::json::Json::str(e)));
+            }
+            if let Some(a) = attribute_arg {
+                fields.push(("attribute", witnessdb::json::Json::str(a)));
+            }
+            if let Some(v) = value_arg {
+                fields.push(("value", witnessdb::json::Json::str(v)));
+            }
+            if let Some(s) = source_arg {
+                fields.push(("source_path", witnessdb::json::Json::str(s)));
+            }
+            if let Some(q) = quote_arg {
+                fields.push(("source_quote", witnessdb::json::Json::str(q)));
+            }
+            if let Some(ev) = evidence_arg {
+                fields.push(("evidence", witnessdb::json::Json::str(ev)));
+            }
+            if let Some(et) = evidence_type_arg {
+                fields.push(("evidence_type", witnessdb::json::Json::str(et)));
+            }
+            if let Some(r) = replaces_arg {
+                fields.push(("replaces", witnessdb::json::Json::str(r)));
+            }
+            if let Some(p) = priority_arg {
+                fields.push(("priority", witnessdb::json::Json::Int(p)));
+            }
+            let req = witnessdb::json::Json::obj(vec![
+                ("id", witnessdb::json::Json::Int(1)),
+                ("jsonrpc", witnessdb::json::Json::str("2.0")),
+                ("method", witnessdb::json::Json::str("tools/call")),
+                (
+                    "params",
+                    witnessdb::json::Json::obj(vec![
+                        ("arguments", witnessdb::json::Json::obj(fields)),
+                        ("name", witnessdb::json::Json::str("witness_remember")),
+                    ]),
+                ),
+            ]);
+            let mut db = WitnessDB::open(&target_db)?;
+            let resp = handle_rpc_with_policy(&mut db, &req, &policy)
+                .ok_or("no response from witness_remember")?;
+            let res = resp.get("result").ok_or("missing result")?;
+            let txt = res
+                .get("content")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|o| o.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(txt.to_string());
+            }
+            if json_mode {
+                println!("{}", txt);
+            } else if let Ok(j) = witnessdb::json::Json::parse(txt) {
+                let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                let topic = j.get("topic").and_then(|v| v.as_str()).unwrap_or("unsorted");
+                let gs = j
+                    .get("grounding_status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("saved");
+                let replaced = j
+                    .get("replaced_claim_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                let rep_note = if replaced.is_empty() {
+                    String::new()
+                } else {
+                    format!(" replaced=[{}]", replaced)
+                };
+                println!("SAVED {} [topic={}, grounding={}]{}", id, topic, gs, rep_note);
+            } else {
+                println!("{}", txt);
+            }
+            Ok(())
+        }
+        "update" | "edit" => {
+            let claim_id = positional
+                .get(1)
+                .ok_or("update requires <claim_id> <new_claim>")?
+                .clone();
+            let new_claim = positional[2..].join(" ");
+            if new_claim.trim().is_empty() {
+                return Err("update requires <claim_id> <new_claim>".to_string());
+            }
+            let target_db = db_path.unwrap_or_else(|| {
+                let legacy = PathBuf::from(".witnessdb");
+                if legacy.exists() {
+                    legacy
+                } else {
+                    PathBuf::from(".witness")
+                }
+            });
+            let role = match role_arg {
+                Some(ref r) => Role::parse(r)?,
+                None => Role::Reviewer,
+            };
+            let mut policy = McpPolicy::pinned(role).with_repo_dir(repo_dir);
+            if let Some(sid) = session_id_arg {
+                policy = policy.with_session(sid);
+            }
+            if let Some(ag) = agent_arg {
+                policy = policy.with_agent(ag);
+            }
+            let mut fields: Vec<(&str, witnessdb::json::Json)> = vec![
+                ("claim_id", witnessdb::json::Json::str(&claim_id)),
+                ("claim", witnessdb::json::Json::str(new_claim)),
+            ];
+            if let Some(v) = value_arg {
+                fields.push(("value", witnessdb::json::Json::str(v)));
+            }
+            if let Some(t) = topic_filters.first() {
+                fields.push(("topic", witnessdb::json::Json::str(t)));
+            }
+            if let Some(s) = source_arg {
+                fields.push(("source_path", witnessdb::json::Json::str(s)));
+            }
+            if let Some(q) = quote_arg {
+                fields.push(("source_quote", witnessdb::json::Json::str(q)));
+            }
+            if let Some(p) = priority_arg {
+                fields.push(("priority", witnessdb::json::Json::Int(p)));
+            }
+            let req = witnessdb::json::Json::obj(vec![
+                ("id", witnessdb::json::Json::Int(1)),
+                ("jsonrpc", witnessdb::json::Json::str("2.0")),
+                ("method", witnessdb::json::Json::str("tools/call")),
+                (
+                    "params",
+                    witnessdb::json::Json::obj(vec![
+                        ("arguments", witnessdb::json::Json::obj(fields)),
+                        ("name", witnessdb::json::Json::str("witness_update")),
+                    ]),
+                ),
+            ]);
+            let mut db = WitnessDB::open(&target_db)?;
+            let resp = handle_rpc_with_policy(&mut db, &req, &policy)
+                .ok_or("no response from witness_update")?;
+            let res = resp.get("result").ok_or("missing result")?;
+            let txt = res
+                .get("content")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|o| o.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(txt.to_string());
+            }
+            if json_mode {
+                println!("{}", txt);
+            } else if let Ok(j) = witnessdb::json::Json::parse(txt) {
+                let new_id = j.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                let topic = j.get("topic").and_then(|v| v.as_str()).unwrap_or("unsorted");
+                println!("UPDATED {} -> {} [topic={}, history preserved]", claim_id, new_id, topic);
+            } else {
+                println!("{}", txt);
+            }
+            Ok(())
+        }
+        "topics" => {
+            let topics = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                stack.list_topics(as_of_ms).map_err(|e| e.to_string())?
+            } else {
+                let target_db = db_path.unwrap_or_else(|| {
+                    let legacy = PathBuf::from(".witnessdb");
+                    if legacy.exists() {
+                        legacy
+                    } else {
+                        PathBuf::from(".witness")
+                    }
+                });
+                let harness = WitnessHarness::open_disk(&target_db)?;
+                harness.list_topics(as_of_ms)?
+            };
+            if json_mode {
+                let j = witnessdb::json::Json::obj(vec![
+                    ("count", witnessdb::json::Json::Int(topics.len() as i64)),
+                    (
+                        "topics",
+                        witnessdb::json::Json::Array(
+                            topics.into_iter().map(|t| t.to_json()).collect(),
+                        ),
+                    ),
+                ]);
+                println!("{}", j.to_pretty_string());
+            } else if topics.is_empty() {
+                println!("No active topics found.");
+            } else {
+                println!(
+                    "{:<24} {:>6} {:>8} {:>8} {:>8} {:>5} {:>7} {:>8}",
+                    "TOPIC", "ACTIVE", "VERIFIED", "DECLARED", "INFERRED", "STALE", "EXPIRED", "DISPUTED"
+                );
+                for t in topics {
+                    let label = if t.is_unsorted {
+                        format!("{} (temp)", t.topic)
+                    } else {
+                        t.topic
+                    };
+                    println!(
+                        "{:<24} {:>6} {:>8} {:>8} {:>8} {:>5} {:>7} {:>8}",
+                        label,
+                        t.active_count,
+                        t.verified_count,
+                        t.declared_count,
+                        t.inferred_count,
+                        t.stale_count,
+                        t.expired_count,
+                        t.disputed_count
+                    );
+                }
+            }
+            Ok(())
+        }
+        "recategorize" => {
+            let claim_id = positional
+                .get(1)
+                .ok_or("recategorize requires <claim_id> <topic>")?
+                .clone();
+            let topic = positional
+                .get(2)
+                .ok_or("recategorize requires <claim_id> <topic>")?
+                .clone();
+            let role = match role_arg {
+                Some(ref r) => Role::parse(r)?,
+                None => Role::Contributor,
+            };
+            let rep = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                stack
+                    .recategorize_claim(from_rev.as_deref(), &claim_id, &topic, role, "cli-user")
+                    .map_err(|e| e.to_string())?
+            } else {
+                let target_db = db_path.unwrap_or_else(|| {
+                    let legacy = PathBuf::from(".witnessdb");
+                    if legacy.exists() {
+                        legacy
+                    } else {
+                        PathBuf::from(".witness")
+                    }
+                });
+                let harness = WitnessHarness::open_disk(&target_db)?;
+                harness.recategorize_claim(&claim_id, &topic, role, "cli-user")?
+            };
+            if json_mode {
+                println!("{}", rep.to_json().to_pretty_string());
+            } else {
+                println!(
+                    "RECATEGORIZED {}: {} -> {} [matched_existing={}, ttl_cleared={}, freshness={}]",
+                    rep.claim_id,
+                    rep.old_topic,
+                    rep.new_topic,
+                    rep.matched_existing_topic,
+                    rep.ttl_cleared,
+                    rep.freshness.as_str()
+                );
+            }
+            Ok(())
+        }
         "gc" => {
             let target_db = db_path
                 .or_else(|| positional.get(1).map(PathBuf::from))
@@ -770,13 +1151,27 @@ fn run() -> Result<(), String> {
                 println!("{}", rep.to_json().to_pretty_string());
             } else {
                 println!(
-                    "GC{} {:?} | scanned={} archived={} index_keys_pruned={} (full Merkle history preserved)",
+                    "GC{} {:?} | scanned={} archived={} (unsorted_expired={}) index_keys_pruned={} (full Merkle history preserved)",
                     if rep.dry_run { " [dry-run]" } else { "" },
                     target_db,
                     rep.scanned_assertions,
                     rep.archived_count,
+                    rep.unsorted_expired_archived_count,
                     rep.index_keys_pruned
                 );
+                if rep.unsorted_pending_count > 0 {
+                    let preview: Vec<&str> = rep
+                        .unsorted_pending_ids
+                        .iter()
+                        .take(5)
+                        .map(|s| s.as_str())
+                        .collect();
+                    println!(
+                        "  unsorted holding bucket: {} pending item(s) [{}] — file with: witness recategorize <claim_id> <topic>",
+                        rep.unsorted_pending_count,
+                        preview.join(", ")
+                    );
+                }
             }
             Ok(())
         }
@@ -1158,8 +1553,16 @@ fn print_usage() {
     println!();
     println!("CORE MEMORY-STATE ENGINE:");
     println!("  witness init <dir>                          Initialize a persistent WitnessDB store on disk");
-    println!("  witness [--db <dir>] [--mount <scope>:<R|RW>:<label>:<dir>[:<branch>]]... [--fit <N>] [--hops <H>] [--git-branch <br>] [--env <e>] [--json] recall <query>");
+    println!("  witness [--db <dir>] [--mount <scope>:<R|RW>:<label>:<dir>[:<branch>]]... [--topic <t>] [--fit <N>] [--hops <H>] [--git-branch <br>] [--env <e>] [--json] recall <query>");
     println!("                                              5-bucket token-budgeted recall with explainable RecallReceipt");
+    println!("  witness [--db <dir>] [--topic <t>] [--source <path> --quote <q>] [--priority <n>] [--json] remember <claim>");
+    println!("                                              Add or update a single fact safely under cross-process flock (no store rebuild needed)");
+    println!("  witness [--db <dir>] [--topic <t>] [--source <path> --quote <q>] [--json] update <claim_id> <new_claim>");
+    println!("                                              Correct/edit a single claim atomically, superseding the old revision cleanly (alias: edit)");
+    println!("  witness [--db <dir>] [--mount ...] [--json] topics");
+    println!("                                              List active free-form topics (plus temporary unsorted bucket) with stale/disputed counts");
+    println!("  witness [--db <dir>] [--mount ...] [--json] recategorize <claim_id> <topic>");
+    println!("                                              File an unsorted or existing claim into a normalized topic slug in one step");
     println!("  witness [--db <dir>] [--mount ...] [--role reviewer] [--json] promote <claim_id> --to <scope_or_mount> [--from <mount>]");
     println!("                                              Promote a verified claim upward to a broader writable scope");
     println!("  witness [--db <dir>] [--mount ...] [--role reviewer] [--from <session>] --to <scope_or_mount> [--json] session-commit [claim_id...]");

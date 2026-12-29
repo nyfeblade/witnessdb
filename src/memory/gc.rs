@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use crate::engine::resolver::load_all_assertions;
 use crate::engine::WitnessDB;
 use crate::json::Json;
+use crate::memory::topics::UNSORTED_TOPIC;
 use crate::model::{EvidenceLevel, EvidenceType, FreshnessState, LifecycleState, Status};
 use crate::storage::repo::now_ms;
 
@@ -21,6 +22,9 @@ pub struct MemoryGcReport {
     pub archived_count: usize,
     pub archived_claim_ids: Vec<String>,
     pub index_keys_pruned: usize,
+    pub unsorted_expired_archived_count: usize,
+    pub unsorted_pending_count: usize,
+    pub unsorted_pending_ids: Vec<String>,
     pub dry_run: bool,
 }
 
@@ -38,12 +42,25 @@ impl MemoryGcReport {
                 "scanned_assertions",
                 Json::Int(self.scanned_assertions as i64),
             ),
+            (
+                "unsorted_expired_archived_count",
+                Json::Int(self.unsorted_expired_archived_count as i64),
+            ),
+            (
+                "unsorted_pending_count",
+                Json::Int(self.unsorted_pending_count as i64),
+            ),
+            (
+                "unsorted_pending_ids",
+                Json::Array(self.unsorted_pending_ids.iter().map(Json::str).collect()),
+            ),
         ])
     }
 }
 
 /// Archive superseded, rejected, and TTL-expired claims out of active recall indexes while
 /// keeping full immutable assertion records and commit history intact.
+/// Also surfaces active unfiled `unsorted` holding-bucket items so nothing rots silently!
 pub fn gc_archive_stale_claims(
     db: &mut WitnessDB,
     dry_run: bool,
@@ -57,24 +74,31 @@ pub fn gc_archive_stale_claims(
     let scanned_assertions = all.len();
 
     let mut to_archive = Vec::new();
+    let mut unsorted_expired_archived_count = 0usize;
+    let mut unsorted_pending_ids: Vec<String> = Vec::new();
+
     for a in all {
         if a.lifecycle == Some(LifecycleState::Archived) {
             continue;
         }
-        // Declared human invariants are never auto-archived by GC.
-        if a.effective_evidence_type() == EvidenceType::Declared
-            || a.evidence_level == Some(EvidenceLevel::Declared)
-        {
-            continue;
-        }
         let st = a.effective_epistemic_state(eval_now);
-        let should_archive = matches!(a.status, Status::Replaced | Status::Rejected)
-            || st.lifecycle == LifecycleState::Superseded
-            || st.freshness == FreshnessState::Expired;
+        let is_declared = a.effective_evidence_type() == EvidenceType::Declared
+            || a.evidence_level == Some(EvidenceLevel::Declared);
+        let should_archive = !is_declared
+            && (matches!(a.status, Status::Replaced | Status::Rejected)
+                || st.lifecycle == LifecycleState::Superseded
+                || st.freshness == FreshnessState::Expired);
         if should_archive {
+            if a.effective_topic() == UNSORTED_TOPIC && st.freshness == FreshnessState::Expired {
+                unsorted_expired_archived_count += 1;
+            }
             to_archive.push(a);
+        } else if st.lifecycle == LifecycleState::Active && a.effective_topic() == UNSORTED_TOPIC {
+            unsorted_pending_ids.push(a.id.clone());
         }
     }
+    unsorted_pending_ids.sort();
+    let unsorted_pending_count = unsorted_pending_ids.len();
 
     let archived_claim_ids: Vec<String> = to_archive.iter().map(|a| a.id.clone()).collect();
     if to_archive.is_empty() {
@@ -83,6 +107,9 @@ pub fn gc_archive_stale_claims(
             archived_count: 0,
             archived_claim_ids: Vec::new(),
             index_keys_pruned: 0,
+            unsorted_expired_archived_count: 0,
+            unsorted_pending_count,
+            unsorted_pending_ids,
             dry_run,
         });
     }
@@ -112,6 +139,13 @@ pub fn gc_archive_stale_claims(
         }
         if let Some(ref sc) = a.memory_scope {
             let k = format!("idx/scope/{}\0{}", sc, id).into_bytes();
+            if tree.get(&k)?.is_some() {
+                edits.insert(k, None);
+                index_keys_pruned += 1;
+            }
+        }
+        if let Some(ref topic) = a.topic {
+            let k = format!("idx/topic/{}\0{}", topic, id).into_bytes();
             if tree.get(&k)?.is_some() {
                 edits.insert(k, None);
                 index_keys_pruned += 1;
@@ -167,6 +201,9 @@ pub fn gc_archive_stale_claims(
         archived_count,
         archived_claim_ids,
         index_keys_pruned,
+        unsorted_expired_archived_count,
+        unsorted_pending_count,
+        unsorted_pending_ids,
         dry_run,
     })
 }

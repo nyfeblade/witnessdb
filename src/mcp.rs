@@ -13,15 +13,16 @@ use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::memory::{
     detect_git_branch_readonly, detect_git_repo_and_head_readonly, get_session_compliance,
-    list_session_compliance, record_session_compliance, redact_secrets, resolve_default_agent,
-    resolve_default_session_id, ComplianceDelta, IgnoreMatcher, MemoryMeta, RecallRequest,
-    ScopeMountSpec, ScopeMountStack,
+    list_session_compliance, normalize_topic_slug, record_session_compliance, redact_secrets,
+    resolve_default_agent, resolve_default_session_id, ComplianceDelta, IgnoreMatcher, MemoryMeta,
+    RecallRequest, ScopeMountSpec, ScopeMountStack, DEFAULT_UNSORTED_HALF_LIFE_MS,
+    DEFAULT_UNSORTED_TTL_MS, UNSORTED_DEFAULT_TTL_PROP, UNSORTED_TOPIC,
 };
 use crate::memory::lifecycle::token_jaccard;
 use crate::model::{
     CommitLane, Confidentiality, EvidenceGrounding, EvidenceLevel, EvidenceType, Label,
     LifecycleState, MemoryTier, Polarity, Provenance, Role, ScopeKind, SourceRef, SourceTrust,
-    SourceType, TriState, ValidWindow, Value,
+    SourceType, Status, TriState, ValidWindow, Value,
 };
 use crate::query::execute_wql_with_role;
 
@@ -427,6 +428,83 @@ fn dispatch_tool(
             }
             let mut input = input;
             input.claim = c_red.sanitized;
+            if let Some(pri) = args.get("priority").and_then(|v| v.as_i64()) {
+                input.properties.insert("priority".to_string(), Value::Int(pri));
+            }
+            let raw_topic = args
+                .get("topic")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let topic_slug_opt = raw_topic
+                .as_deref()
+                .map(normalize_topic_slug)
+                .filter(|s| !s.is_empty());
+            let is_unsorted_topic = topic_slug_opt.is_none()
+                || topic_slug_opt.as_deref() == Some(UNSORTED_TOPIC);
+            let is_declared_fact = evidence_type == Some(EvidenceType::Declared)
+                || evidence == Some(EvidenceLevel::Declared);
+            let raw_ttl_ms = args
+                .get("ttl_ms")
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64);
+            let raw_half_life_ms = args
+                .get("half_life_ms")
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64);
+            let (eff_ttl_ms, eff_half_life_ms) =
+                if is_unsorted_topic && !is_declared_fact && raw_ttl_ms.is_none() {
+                    input.properties.insert(
+                        UNSORTED_DEFAULT_TTL_PROP.to_string(),
+                        Value::Bool(true),
+                    );
+                    (
+                        Some(DEFAULT_UNSORTED_TTL_MS),
+                        raw_half_life_ms.or(Some(DEFAULT_UNSORTED_HALF_LIFE_MS)),
+                    )
+                } else {
+                    (raw_ttl_ms, raw_half_life_ms)
+                };
+            let scope_opt = args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let git_branch_opt = args
+                .get("git_branch")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let env_opt = args
+                .get("env")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let explicit_replaces = parse_str_or_array(args, &["replaces", "supersedes"]);
+            let allow_conflict = args
+                .get("allow_conflict")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let replace_existing = args
+                .get("replace_existing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    !allow_conflict
+                        && input.key_spec.is_none()
+                        && input.lane != CommitLane::Lane2Governed
+                });
+            let prior_same_ea = if replace_existing {
+                find_active_same_ea_ids(
+                    db,
+                    &input.entity,
+                    &input.attribute,
+                    scope_opt.as_deref(),
+                    git_branch_opt.as_deref(),
+                    env_opt.as_deref(),
+                    role,
+                )?
+            } else {
+                Vec::new()
+            };
             let mem_meta = MemoryMeta {
                 evidence,
                 freshness: None,
@@ -435,33 +513,17 @@ fn dispatch_tool(
                 evidence_type,
                 source_trust,
                 watch_globs,
-                git_branch: args
-                    .get("git_branch")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                env: args
-                    .get("env")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                scope: args
-                    .get("scope")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
+                git_branch: git_branch_opt,
+                env: env_opt,
+                scope: scope_opt,
                 tier: args
                     .get("tier")
                     .and_then(|v| v.as_str())
                     .map(MemoryTier::parse)
                     .transpose()?,
-                ttl_ms: args
-                    .get("ttl_ms")
-                    .and_then(|v| v.as_i64())
-                    .filter(|&n| n >= 0)
-                    .map(|n| n as u64),
-                half_life_ms: args
-                    .get("half_life_ms")
-                    .and_then(|v| v.as_i64())
-                    .filter(|&n| n >= 0)
-                    .map(|n| n as u64),
+                ttl_ms: eff_ttl_ms,
+                half_life_ms: eff_half_life_ms,
+                topic: Some(raw_topic.unwrap_or_else(|| UNSORTED_TOPIC.to_string())),
             };
             // Allow Lane 0 axiomatic commits when explicitly recording `declared` or `structural`
             // evidence_type claims under Reviewer+ role (without needing a fake quote).
@@ -479,6 +541,16 @@ fn dispatch_tool(
             let a = db
                 .commit_assertion_with_memory(input, mem_meta, effective_role, author)
                 .map_err(format_commit_fix_hint)?;
+            let mut replaced_claim_ids: Vec<String> = Vec::new();
+            if a.status == Status::InEffect {
+                for old_id in explicit_replaces.into_iter().chain(prior_same_ea) {
+                    if old_id != a.id && !replaced_claim_ids.contains(&old_id) {
+                        if db.maintain_replace(&old_id, &a.id, Role::Owner, author).is_ok() {
+                            replaced_claim_ids.push(old_id);
+                        }
+                    }
+                }
+            }
             let sid = args
                 .get("session_id")
                 .and_then(|v| v.as_str())
@@ -494,8 +566,18 @@ fn dispatch_tool(
                 },
             );
             let mut out_json = a.to_json();
-            if !security_warnings.is_empty() {
-                if let Json::Object(ref mut m) = out_json {
+            if let Json::Object(ref mut m) = out_json {
+                m.insert(
+                    "grounding_status".to_string(),
+                    Json::str(mcp_grounding_status(&a)),
+                );
+                if !replaced_claim_ids.is_empty() {
+                    m.insert(
+                        "replaced_claim_ids".to_string(),
+                        Json::Array(replaced_claim_ids.into_iter().map(Json::str).collect()),
+                    );
+                }
+                if !security_warnings.is_empty() {
                     m.insert(
                         "security_warnings".to_string(),
                         Json::Array(security_warnings.into_iter().map(Json::str).collect()),
@@ -505,6 +587,7 @@ fn dispatch_tool(
             Ok(out_json)
         }
         "witness_remember" => dispatch_witness_remember(db, args, policy),
+        "witness_update" | "update_claim" => dispatch_witness_update(db, args, policy),
         "ingest_source" => {
             let explicit_ref = args
                 .get("source_ref")
@@ -708,9 +791,11 @@ fn dispatch_tool(
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let filter_topics = parse_str_or_array(args, &["topic", "topics"]);
             let mut req = RecallRequest::new(query, token_budget)
                 .with_hop_depth(hop_depth)
-                .with_scopes(filter_scopes);
+                .with_scopes(filter_scopes)
+                .with_topics(filter_topics);
             req.include_shadowed = include_shadowed;
             req.as_of_ms = as_of_ms;
             let explicit_branch = args
@@ -896,6 +981,71 @@ fn dispatch_tool(
                     ..Default::default()
                 },
             );
+            Ok(rep.to_json())
+        }
+        "witness_topics" | "show_topics" => {
+            let as_of_ms = args
+                .get("as_of_ms")
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64);
+            let mount_specs: Vec<String> = args
+                .get("mounts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let topics = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                stack.list_topics(as_of_ms).map_err(|e| e.to_string())?
+            } else {
+                db.list_topics(as_of_ms)?
+            };
+            Ok(Json::obj(vec![
+                ("count", Json::Int(topics.len() as i64)),
+                (
+                    "topics",
+                    Json::Array(topics.into_iter().map(|t| t.to_json()).collect()),
+                ),
+            ]))
+        }
+        "witness_recategorize" | "recategorize_claim" => {
+            let claim_id = req_arg_str(args, "claim_id")?;
+            let topic = req_arg_str(args, "topic")?;
+            let role = policy.pinned_role.unwrap_or(Role::Contributor);
+            let author = args
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&policy.agent);
+            let mount_sel = args.get("mount").and_then(|v| v.as_str());
+            let mount_specs: Vec<String> = args
+                .get("mounts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let rep = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                stack
+                    .recategorize_claim(mount_sel, &claim_id, &topic, role, author)
+                    .map_err(|e| e.to_string())?
+            } else {
+                db.recategorize_claim(&claim_id, &topic, role, author)?
+            };
             Ok(rep.to_json())
         }
         "witness_session_stats" => {
@@ -1202,26 +1352,27 @@ fn dispatch_witness_remember(
             && derived_from.is_empty());
 
     let claim_hash = ContentHash::of(claim.as_bytes()).to_hex();
-    let entity = args
+    let explicit_entity = args
         .get("entity")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if let Some(ref sp) = source_path {
-                format!("src:{}", slugify_key(sp))
-            } else if !watch_globs.is_empty() {
-                format!("glob:{}", slugify_key(&watch_globs[0]))
-            } else {
-                format!("mem:{}", slugify_key(&claim))
-            }
-        });
-    let attribute = args
+        .filter(|s| !s.is_empty());
+    let explicit_attribute = args
         .get("attribute")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("fact_{}", &claim_hash[..8]));
+        .filter(|s| !s.is_empty());
+    let explicit_ea = explicit_entity.is_some() && explicit_attribute.is_some();
+    let entity = explicit_entity.unwrap_or_else(|| {
+        if let Some(ref sp) = source_path {
+            format!("src:{}", slugify_key(sp))
+        } else if !watch_globs.is_empty() {
+            format!("glob:{}", slugify_key(&watch_globs[0]))
+        } else {
+            format!("mem:{}", slugify_key(&claim))
+        }
+    });
+    let attribute = explicit_attribute.unwrap_or_else(|| format!("fact_{}", &claim_hash[..8]));
     let value = match args.get("value") {
         Some(v) if !matches!(v, Json::Null) => Value::from_json(v)?,
         _ => Value::Str(claim.clone()),
@@ -1238,16 +1389,50 @@ fn dispatch_witness_remember(
         .and_then(|v| v.as_i64())
         .filter(|&n| n > 0)
         .map(|n| n as u64);
+    let raw_topic = args
+        .get("topic")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let topic_slug_opt = raw_topic
+        .as_deref()
+        .map(normalize_topic_slug)
+        .filter(|s| !s.is_empty());
+    let is_unsorted_topic =
+        topic_slug_opt.is_none() || topic_slug_opt.as_deref() == Some(UNSORTED_TOPIC);
+    let explicit_replaces = parse_str_or_array(args, &["replaces", "supersedes"]);
+    let allow_conflict = args
+        .get("allow_conflict")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let prior_same_ea = if explicit_ea && !allow_conflict {
+        find_active_same_ea_ids(
+            db,
+            &entity,
+            &attribute,
+            Some(scope_str.as_str()),
+            git_branch.as_deref(),
+            env_tag.as_deref(),
+            role,
+        )?
+    } else {
+        Vec::new()
+    };
 
     // Near-duplicate detection on write: avoid piling up 4 slightly different copies of the
     // same fact in the same scope/branch/env!
-    let near_dupe = find_active_near_duplicate(
-        db,
-        &claim,
-        &scope_str,
-        git_branch.as_deref(),
-        env_tag.as_deref(),
-    )?;
+    let near_dupe = if allow_conflict {
+        None
+    } else {
+        find_active_near_duplicate(
+            db,
+            &claim,
+            explicit_ea.then_some((entity.as_str(), attribute.as_str())),
+            &scope_str,
+            git_branch.as_deref(),
+            env_tag.as_deref(),
+        )?
+    };
 
     if is_inferred {
         if let Some((ref existing_id, existing_ev, ref existing_json)) = near_dupe {
@@ -1271,6 +1456,11 @@ fn dispatch_witness_remember(
             }
         }
         let ttl = ttl_arg.unwrap_or(86_400_000);
+        let mut inf_props =
+            BTreeMap::from([("session_id".to_string(), Value::Str(session_id.clone()))]);
+        if let Some(pri) = args.get("priority").and_then(|v| v.as_i64()) {
+            inf_props.insert("priority".to_string(), Value::Int(pri));
+        }
         let prop = ProposalInput {
             entity,
             attribute,
@@ -1288,7 +1478,7 @@ fn dispatch_witness_remember(
             source_timestamp: None,
             feature_version: None,
             valid_window: ValidWindow::default(),
-            properties: BTreeMap::from([("session_id".to_string(), Value::Str(session_id.clone()))]),
+            properties: inf_props,
             key_spec: None,
             derived_from,
             confidentiality: Confidentiality::public(),
@@ -1313,14 +1503,26 @@ fn dispatch_witness_remember(
             tier: Some(MemoryTier::SessionScratch),
             ttl_ms: Some(ttl),
             half_life_ms: Some((ttl / 2).max(1)),
+            topic: Some(raw_topic.unwrap_or_else(|| UNSORTED_TOPIC.to_string())),
         };
         let a = db
             .commit_assertion_with_memory(prop, meta, Role::Owner, &agent)
             .map_err(format_commit_fix_hint)?;
         let mut superseded_old = None;
+        let mut replaced_claim_ids: Vec<String> = Vec::new();
+        for old_id in explicit_replaces.into_iter().chain(prior_same_ea) {
+            if old_id != a.id && !replaced_claim_ids.contains(&old_id) {
+                if db.maintain_replace(&old_id, &a.id, Role::Owner, &agent).is_ok() {
+                    replaced_claim_ids.push(old_id);
+                }
+            }
+        }
         if let Some((old_id, _, _)) = near_dupe {
             if old_id != a.id {
-                let _ = db.maintain_replace(&old_id, &a.id, Role::Owner, &agent);
+                if !replaced_claim_ids.contains(&old_id) {
+                    let _ = db.maintain_replace(&old_id, &a.id, Role::Owner, &agent);
+                    replaced_claim_ids.push(old_id.clone());
+                }
                 superseded_old = Some(old_id);
             }
         }
@@ -1336,6 +1538,16 @@ fn dispatch_witness_remember(
         );
         let mut out = a.to_json();
         if let Json::Object(ref mut m) = out {
+            m.insert(
+                "grounding_status".to_string(),
+                Json::str(mcp_grounding_status(&a)),
+            );
+            if !replaced_claim_ids.is_empty() {
+                m.insert(
+                    "replaced_claim_ids".to_string(),
+                    Json::Array(replaced_claim_ids.into_iter().map(Json::str).collect()),
+                );
+            }
             if let Some(old_id) = superseded_old {
                 m.insert("deduped".to_string(), Json::Bool(true));
                 m.insert("dedupe_action".to_string(), Json::str("updated_existing"));
@@ -1452,6 +1664,22 @@ fn dispatch_witness_remember(
         None => Some(MemoryTier::Durable),
     };
 
+    let mut props = BTreeMap::from([("session_id".to_string(), Value::Str(session_id.clone()))]);
+    if let Some(pri) = args.get("priority").and_then(|v| v.as_i64()) {
+        props.insert("priority".to_string(), Value::Int(pri));
+    }
+    let is_declared_ev = ev_type == EvidenceType::Declared
+        || evidence_arg == Some(EvidenceLevel::Declared);
+    let (eff_ttl, eff_half_life) = if is_unsorted_topic && !is_declared_ev && ttl_arg.is_none() {
+        props.insert(UNSORTED_DEFAULT_TTL_PROP.to_string(), Value::Bool(true));
+        (
+            Some(DEFAULT_UNSORTED_TTL_MS),
+            Some(DEFAULT_UNSORTED_HALF_LIFE_MS),
+        )
+    } else {
+        (ttl_arg, ttl_arg.map(|t| (t / 2).max(1)))
+    };
+
     let prop = ProposalInput {
         entity,
         attribute,
@@ -1467,7 +1695,7 @@ fn dispatch_witness_remember(
         source_timestamp: None,
         feature_version: None,
         valid_window: ValidWindow::default(),
-        properties: BTreeMap::from([("session_id".to_string(), Value::Str(session_id.clone()))]),
+        properties: props,
         key_spec: None,
         derived_from,
         confidentiality: Confidentiality::public(),
@@ -1500,16 +1728,28 @@ fn dispatch_witness_remember(
         env: env_tag,
         scope: Some(scope_str),
         tier,
-        ttl_ms: ttl_arg,
-        half_life_ms: ttl_arg.map(|t| (t / 2).max(1)),
+        ttl_ms: eff_ttl,
+        half_life_ms: eff_half_life,
+        topic: Some(raw_topic.unwrap_or_else(|| UNSORTED_TOPIC.to_string())),
     };
     let a = db
         .commit_assertion_with_memory(prop, meta, effective_role, &agent)
         .map_err(format_commit_fix_hint)?;
     let mut superseded_old = None;
+    let mut replaced_claim_ids: Vec<String> = Vec::new();
+    for old_id in explicit_replaces.into_iter().chain(prior_same_ea) {
+        if old_id != a.id && !replaced_claim_ids.contains(&old_id) {
+            if db.maintain_replace(&old_id, &a.id, Role::Owner, &agent).is_ok() {
+                replaced_claim_ids.push(old_id);
+            }
+        }
+    }
     if let Some((old_id, _, _)) = near_dupe {
         if old_id != a.id {
-            let _ = db.maintain_replace(&old_id, &a.id, Role::Owner, &agent);
+            if !replaced_claim_ids.contains(&old_id) {
+                let _ = db.maintain_replace(&old_id, &a.id, Role::Owner, &agent);
+                replaced_claim_ids.push(old_id.clone());
+            }
             superseded_old = Some(old_id);
         }
     }
@@ -1525,6 +1765,16 @@ fn dispatch_witness_remember(
     );
     let mut out = a.to_json();
     if let Json::Object(ref mut m) = out {
+        m.insert(
+            "grounding_status".to_string(),
+            Json::str(mcp_grounding_status(&a)),
+        );
+        if !replaced_claim_ids.is_empty() {
+            m.insert(
+                "replaced_claim_ids".to_string(),
+                Json::Array(replaced_claim_ids.into_iter().map(Json::str).collect()),
+            );
+        }
         if let Some(old_id) = superseded_old {
             m.insert("deduped".to_string(), Json::Bool(true));
             m.insert("dedupe_action".to_string(), Json::str("updated_existing"));
@@ -1540,9 +1790,340 @@ fn dispatch_witness_remember(
     Ok(out)
 }
 
+/// Atomically correct/edit a single claim by ID, preserving immutable Merkle history via
+/// `maintain_replace` so two sessions sharing one store never need to rebuild from a text file!
+fn dispatch_witness_update(
+    db: &mut WitnessDB,
+    args: &Json,
+    policy: &McpPolicy,
+) -> Result<Json, String> {
+    let raw_id = req_arg_str(args, "claim_id")?;
+    let raw_claim = req_arg_str(args, "claim")?.trim().to_string();
+    if raw_claim.is_empty() {
+        return Err("Fix: claim cannot be empty.".to_string());
+    }
+
+    let role = policy.pinned_role.unwrap_or(Role::Contributor);
+    let agent = args
+        .get("agent")
+        .or_else(|| args.get("author"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| policy.agent.clone());
+
+    db.refresh_from_disk()?;
+    let old = {
+        let tree = db.current_tree()?;
+        let resolved_id = crate::memory::resolve_claim_id_in_tree(&tree, &raw_id)?
+            .ok_or_else(|| format!("claim '{}' not found", raw_id))?;
+        crate::engine::resolver::load_assertion(&tree, &resolved_id)?
+            .ok_or_else(|| format!("claim '{}' not found", resolved_id))?
+    };
+
+    let old_ev = old.effective_epistemic_state(crate::storage::repo::now_ms()).evidence;
+    if role == Role::Contributor
+        && (old_ev == EvidenceLevel::Declared
+            || old.effective_evidence_type() == EvidenceType::Declared)
+    {
+        return Err(
+            "role violation: Contributor cannot modify a declared human invariant (requires --role reviewer or owner)"
+                .to_string(),
+        );
+    }
+
+    let matcher = IgnoreMatcher::load_for_dir(policy.repo_dir.as_deref().or_else(|| db.repo().root_dir()));
+    let mut security_warnings: Vec<String> = Vec::new();
+    let claim_red = redact_secrets(&raw_claim);
+    if claim_red.had_secrets {
+        security_warnings.extend(claim_red.findings);
+    }
+    let claim = claim_red.sanitized;
+
+    let new_quote = args
+        .get("source_quote")
+        .or_else(|| args.get("quote"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| old.grounding.quote_text().map(|s| s.to_string()));
+    if let Some(ref q) = new_quote {
+        let q_red = redact_secrets(q);
+        if q_red.had_secrets {
+            return Err(format!(
+                "BLOCKED (secret-guard): source_quote contained sensitive secret material ({}).",
+                q_red.findings.join(", ")
+            ));
+        }
+    }
+
+    let mut source_ids = old.source_ids.clone();
+    if let Some(sp) = args
+        .get("source_path")
+        .or_else(|| args.get("source_ref"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(pat) = matcher.matched_pattern(sp) {
+            return Err(format!(
+                "BLOCKED (.witnessignore): refusing ignored/secret path '{}' (rule '{}').",
+                sp, pat
+            ));
+        }
+        let resolved_src =
+            resolve_or_ingest_source_path(db, sp, policy.repo_dir.as_deref(), role, &agent)?;
+        source_ids = vec![resolved_src];
+    }
+
+    let value = match args.get("value") {
+        Some(v) if !matches!(v, Json::Null) => Value::from_json(v)?,
+        _ => Value::Str(claim.clone()),
+    };
+    let mut props = old.properties.clone();
+    props.insert("updated_from_claim".to_string(), Value::Str(old.id.clone()));
+    if let Some(reason) = args.get("reason").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        props.insert("update_reason".to_string(), Value::Str(reason.trim().to_string()));
+    }
+    if let Some(pri) = args.get("priority").and_then(|v| v.as_i64()) {
+        props.insert("priority".to_string(), Value::Int(pri));
+    }
+
+    let topic_str = args
+        .get("topic")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| old.effective_topic().to_string());
+
+    let has_quote_and_src = new_quote.is_some() && !source_ids.is_empty();
+    let (lane, grounding, effective_role) = if has_quote_and_src {
+        (
+            CommitLane::Lane1Autonomous,
+            EvidenceGrounding::FullQuote {
+                quote: new_quote.unwrap(),
+                source_line: format!("Source: {:?}", source_ids),
+            },
+            role,
+        )
+    } else {
+        (
+            CommitLane::Lane0Axiomatic,
+            EvidenceGrounding::Axiomatic {
+                event_ref: format!("update:{}:{}", old.id, agent),
+            },
+            Role::Owner,
+        )
+    };
+
+    let prop = ProposalInput {
+        entity: old.entity.clone(),
+        attribute: old.attribute.clone(),
+        value,
+        polarity: Polarity::Positive,
+        claim,
+        particulars: old.particulars.clone(),
+        kind: old.kind.clone(),
+        provenance: if has_quote_and_src {
+            Provenance::Recorded
+        } else {
+            Provenance::Reported
+        },
+        grounding,
+        source_ids,
+        source_date: old.clocks.source_date.clone(),
+        source_timestamp: old.source_timestamp.clone(),
+        feature_version: old.feature_version.clone(),
+        valid_window: ValidWindow::default(),
+        properties: props,
+        key_spec: old.key_spec.clone(),
+        derived_from: old.derived_from.clone(),
+        confidentiality: old.confidentiality.clone(),
+        lane,
+        hedged: TriState::AttestedFalse {
+            by: agent.clone(),
+            at: "witness_update".to_string(),
+        },
+        approval_id: None,
+    };
+    let meta = MemoryMeta {
+        evidence: Some(if has_quote_and_src {
+            EvidenceLevel::Verified
+        } else {
+            old_ev
+        }),
+        freshness: None,
+        agreement: None,
+        lifecycle: None,
+        evidence_type: Some(old.effective_evidence_type()),
+        source_trust: Some(old.effective_source_trust()),
+        watch_globs: old.watch_globs.clone(),
+        git_branch: old.git_branch.clone(),
+        env: old.env.clone(),
+        scope: old.memory_scope.clone(),
+        tier: Some(old.effective_tier()),
+        ttl_ms: old.ttl_ms,
+        half_life_ms: old.half_life_ms,
+        topic: Some(topic_str),
+    };
+    let updated = db
+        .commit_assertion_with_memory(prop, meta, effective_role, &agent)
+        .map_err(format_commit_fix_hint)?;
+    let _ = db.maintain_replace(&old.id, &updated.id, Role::Owner, &agent);
+
+    let sid = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&policy.session_id);
+    let _ = record_session_compliance(
+        db.repo().root_dir(),
+        sid,
+        &agent,
+        updated.git_branch.as_deref(),
+        ComplianceDelta {
+            claims_written_inc: 1,
+            ..Default::default()
+        },
+    );
+
+    let mut out = updated.to_json();
+    if let Json::Object(ref mut m) = out {
+        m.insert(
+            "grounding_status".to_string(),
+            Json::str(mcp_grounding_status(&updated)),
+        );
+        m.insert(
+            "replaced_claim_ids".to_string(),
+            Json::Array(vec![Json::str(old.id)]),
+        );
+        if !security_warnings.is_empty() {
+            m.insert(
+                "security_warnings".to_string(),
+                Json::Array(security_warnings.into_iter().map(Json::str).collect()),
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn mcp_grounding_status(a: &crate::model::Assertion) -> &'static str {
+    let st = a.effective_epistemic_state(crate::storage::repo::now_ms());
+    if st.evidence == EvidenceLevel::Declared {
+        return "human_declared";
+    }
+    if st.evidence == EvidenceLevel::Inferred {
+        return if !a.derived_from.is_empty() {
+            "derived_from_claims"
+        } else {
+            "inferred_unquoted"
+        };
+    }
+    if a.effective_evidence_type() == EvidenceType::Structural {
+        return "structural_watch";
+    }
+    if a.grounding.quote_text().is_some() {
+        if a.source_ids.iter().any(|s| s.starts_with("repo:")) {
+            return "quote_matches_repo_file";
+        }
+        return "quote_matches_saved_text";
+    }
+    "quote_matches_saved_text"
+}
+
+fn parse_str_or_array(args: &Json, keys: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in keys {
+        if let Some(v) = args.get(key) {
+            match v {
+                Json::Str(s) => {
+                    for part in s.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                        if !out.iter().any(|x| x == part) {
+                            out.push(part.to_string());
+                        }
+                    }
+                }
+                Json::Array(arr) => {
+                    for item in arr {
+                        if let Some(s) = item.as_str().map(str::trim).filter(|x| !x.is_empty()) {
+                            if !out.iter().any(|x| x == s) {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn find_active_same_ea_ids(
+    db: &mut WitnessDB,
+    entity: &str,
+    attribute: &str,
+    scope: Option<&str>,
+    git_branch: Option<&str>,
+    env: Option<&str>,
+    caller_role: Role,
+) -> Result<Vec<String>, String> {
+    db.refresh_from_disk()?;
+    let tree = db.current_tree()?;
+    let now = crate::storage::repo::now_ms();
+    let prefix = format!("idx/ea/{}\0{}\0", entity, attribute);
+    let want_scope_kind = scope.and_then(|s| ScopeKind::parse(s).ok());
+    let mut matches = Vec::new();
+    for (k, _) in tree.scan_prefix(prefix.as_bytes())? {
+        if let Some(aid_b) = k.strip_prefix(prefix.as_bytes()) {
+            let aid = String::from_utf8_lossy(aid_b).to_string();
+            let Some(a) = crate::engine::resolver::load_assertion(&tree, &aid)? else {
+                continue;
+            };
+            let st = a.effective_epistemic_state(now);
+            if a.status != Status::InEffect || st.lifecycle != LifecycleState::Active {
+                continue;
+            }
+            // Protect declared human invariants from Contributor overwrites!
+            if caller_role == Role::Contributor
+                && (a.effective_evidence_type() == EvidenceType::Declared
+                    || st.evidence == EvidenceLevel::Declared)
+            {
+                continue;
+            }
+            // Never replace claims from a different Git branch or runtime environment!
+            if a.git_branch.as_deref().unwrap_or("") != git_branch.unwrap_or("") {
+                continue;
+            }
+            if !a
+                .env
+                .as_deref()
+                .unwrap_or("")
+                .eq_ignore_ascii_case(env.unwrap_or(""))
+            {
+                continue;
+            }
+            // Match within the same scope tier (or exact scope string)
+            let scope_matches = match (scope, a.memory_scope.as_deref()) {
+                (None, None) => true,
+                (Some(ws), Some(cs)) => {
+                    ws == cs
+                        || want_scope_kind.is_some()
+                            && want_scope_kind == ScopeKind::parse(cs).ok()
+                }
+                _ => false,
+            };
+            if scope_matches {
+                matches.push(aid);
+            }
+        }
+    }
+    Ok(matches)
+}
+
 fn find_active_near_duplicate(
     db: &mut WitnessDB,
     claim_text: &str,
+    explicit_ea: Option<(&str, &str)>,
     scope: &str,
     git_branch: Option<&str>,
     env: Option<&str>,
@@ -1557,6 +2138,14 @@ fn find_active_near_duplicate(
         let st = a.effective_epistemic_state(now);
         if st.lifecycle != LifecycleState::Active {
             continue;
+        }
+        // Never fuzzy-collapse distinct explicitly named `(entity, attribute)` keys (e.g. `pin:r01` vs `pin:r02`)!
+        if let Some((want_e, want_a)) = explicit_ea {
+            if !a.entity.starts_with("mem:")
+                && (a.entity != want_e || a.attribute != want_a)
+            {
+                continue;
+            }
         }
         // Only dedupe within matching branch & env context!
         if let (Some(wb), Some(cb)) = (git_branch, a.git_branch.as_deref()) {
@@ -1577,14 +2166,58 @@ fn find_active_near_duplicate(
             continue;
         }
         let sim = token_jaccard(claim_text, &a.claim);
-        if sim >= 0.72 {
-            let replace_best = best.as_ref().map(|b| sim > b.0).unwrap_or(true);
+        // Only apply numeric value-correction heuristic on non-Declared claims (so separate numbered
+        // human rules never overwrite each other; use `witness_update` or same entity+attr for rules).
+        let value_correction =
+            st.evidence != EvidenceLevel::Declared && is_short_value_correction(claim_text, &a.claim);
+        let eff_sim = if value_correction { sim.max(0.85) } else { sim };
+        if eff_sim >= 0.72 {
+            let replace_best = best.as_ref().map(|b| eff_sim > b.0).unwrap_or(true);
             if replace_best {
-                best = Some((sim, a.id.clone(), st.evidence, a.to_json()));
+                best = Some((eff_sim, a.id.clone(), st.evidence, a.to_json()));
             }
         }
     }
     Ok(best.map(|(_, id, ev, j)| (id, ev, j)))
+}
+
+/// Detect short value corrections like `"port is 3000"` -> `"port is 4000"` or
+/// `"timeout is 15s"` -> `"timeout is 30s"` where the non-numeric words match almost identically
+/// while only a numeric literal changed!
+fn is_short_value_correction(a: &str, b: &str) -> bool {
+    let words_a: Vec<String> = a
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    let words_b: Vec<String> = b
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if words_a.is_empty() || words_b.is_empty() || words_a.len() > 14 || words_b.len() > 14 {
+        return false;
+    }
+    let has_num = |ws: &[String]| ws.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()));
+    if !has_num(&words_a) || !has_num(&words_b) {
+        return false;
+    }
+    let non_num_a: std::collections::HashSet<&str> = words_a
+        .iter()
+        .filter(|w| !w.chars().any(|c| c.is_ascii_digit()))
+        .map(|s| s.as_str())
+        .collect();
+    let non_num_b: std::collections::HashSet<&str> = words_b
+        .iter()
+        .filter(|w| !w.chars().any(|c| c.is_ascii_digit()))
+        .map(|s| s.as_str())
+        .collect();
+    if non_num_a.len() < 2 || non_num_b.len() < 2 {
+        return false;
+    }
+    let inter = non_num_a.intersection(&non_num_b).count();
+    let union = non_num_a.union(&non_num_b).count();
+    inter >= 2 && (inter as f64 / union.max(1) as f64) >= 0.85
 }
 
 fn tool_catalog() -> Json {
@@ -1618,9 +2251,11 @@ fn tool_catalog() -> Json {
     Json::Array(vec![
         tool(
             "witness_recall",
-            "Call FIRST before grepping >2 files or making architectural assumptions. Single required arg: query (auto-defaults scopes, 1200-token budget, and current git_branch server-side). Returns pinned invariants, verified repo facts, stale/disputed warnings, and an explainable RecallReceipt — cheaper and faster than re-reading the repo.",
+            "Call FIRST before grepping >2 files or making architectural assumptions. Single required arg: query (auto-defaults scopes, 1200-token budget, and current git_branch server-side; optional topic/topics filter). Returns pinned invariants, verified repo facts, stale/disputed warnings, and an explainable RecallReceipt — cheaper and faster than re-reading the repo.",
             vec![
                 ("query", "string"),
+                ("topic", "string"),
+                ("topics", "array"),
                 ("token_budget", "integer"),
                 ("hop_depth", "integer"),
                 ("scopes", "array"),
@@ -1633,9 +2268,11 @@ fn tool_catalog() -> Json {
         ),
         tool(
             "witness_remember",
-            "Call when a test, quote, or human decision proves a repo fact. Minimal args: claim + optional source_quote/source_path/evidence_type (auto-fills agent, git_branch, session scope, and timestamps server-side). Returns a 1-line fix hint if a quote is missing on a non-inferred claim.",
+            "Call when a test, quote, or human decision proves a repo fact. Minimal args: claim + optional topic/source_quote/source_path/evidence_type/replaces (omitting topic assigns temporary unsorted bucket with 7d TTL; updating same entity+attribute or passing replaces supersedes old fact cleanly). Returns a 1-line fix hint if a quote is missing on a non-inferred claim.",
             vec![
                 ("claim", "string"),
+                ("topic", "string"),
+                ("replaces", "array"),
                 ("source_quote", "string"),
                 ("source_path", "string"),
                 ("evidence_type", "string"),
@@ -1648,12 +2285,47 @@ fn tool_catalog() -> Json {
                 ("value", "string"),
                 ("scope", "string"),
                 ("tier", "string"),
+                ("priority", "integer"),
                 ("git_branch", "string"),
                 ("env", "string"),
                 ("ttl_ms", "integer"),
+                ("allow_conflict", "boolean"),
                 ("session_id", "string"),
             ],
             vec!["claim"],
+        ),
+        tool(
+            "witness_update",
+            "Correct or edit a single existing claim by claim_id in one atomic step (creates a new revision and supersedes the old claim cleanly, preserving full Merkle history with zero contradictions).",
+            vec![
+                ("claim_id", "string"),
+                ("claim", "string"),
+                ("value", "string"),
+                ("topic", "string"),
+                ("source_quote", "string"),
+                ("source_path", "string"),
+                ("priority", "integer"),
+                ("reason", "string"),
+                ("session_id", "string"),
+            ],
+            vec!["claim_id", "claim"],
+        ),
+        tool(
+            "witness_topics",
+            "List active free-form topics (plus temporary unsorted bucket) with active, verified, declared, stale, expired, and disputed counts.",
+            vec![("mounts", "array"), ("as_of_ms", "integer")],
+            vec![],
+        ),
+        tool(
+            "witness_recategorize",
+            "File an unsorted or existing claim into a normalized free-form topic slug in one step (reuses obvious existing slug matches and clears temporary unsorted TTL).",
+            vec![
+                ("claim_id", "string"),
+                ("topic", "string"),
+                ("mount", "string"),
+                ("mounts", "array"),
+            ],
+            vec!["claim_id", "topic"],
         ),
         tool(
             "witness_session_stats",
@@ -1698,12 +2370,16 @@ fn tool_catalog() -> Json {
         ),
         tool(
             "assert_fact",
-            "Commit an assertion with role separation, quote verification, 4-axis epistemic state (evidence, freshness, agreement, lifecycle), evidence_type (direct|derived|structural|empirical|declared), watch_globs, git_branch, env, scope, tier, and TTL/half-life decay.",
+            "Commit or update an assertion with role separation, quote verification, optional free-form topic (defaults to unsorted with 7d TTL), automatic replacement of prior same-key claims (or explicit replaces), 4-axis epistemic state, evidence_type, watch_globs, git_branch, env, scope, tier, and TTL/half-life decay.",
             vec![
                 ("entity", "string"),
                 ("attribute", "string"),
                 ("value", "string"),
                 ("claim", "string"),
+                ("topic", "string"),
+                ("replaces", "array"),
+                ("replace_existing", "boolean"),
+                ("allow_conflict", "boolean"),
                 ("lane", "string"),
                 ("role", "string"),
                 ("quote", "string"),
@@ -1712,6 +2388,7 @@ fn tool_catalog() -> Json {
                 ("label", "string"),
                 ("scope", "string"),
                 ("tier", "string"),
+                ("priority", "integer"),
                 ("evidence", "string"),
                 ("evidence_type", "string"),
                 ("watch_globs", "array"),
@@ -1766,9 +2443,11 @@ fn tool_catalog() -> Json {
         ),
         tool(
             "recall",
-            "Explainable 5-bucket token-budgeted recall (RECALL ... FIT <N> TOKENS): returns pinned, verified, historical, disputes, and session buckets + compact RecallReceipt (tokens per bucket, omitted counts, stale_excluded explanations, selection_reasons) strictly within token_budget.",
+            "Explainable 5-bucket token-budgeted recall (RECALL ... FIT <N> TOKENS): returns pinned, verified, historical, disputes, and session buckets + compact RecallReceipt (tokens per bucket, omitted counts, stale_excluded explanations, selection_reasons) strictly within token_budget. Supports optional topic/topics filtering.",
             vec![
                 ("query", "string"),
+                ("topic", "string"),
+                ("topics", "array"),
                 ("token_budget", "integer"),
                 ("hop_depth", "integer"),
                 ("scopes", "array"),

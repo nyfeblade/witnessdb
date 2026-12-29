@@ -162,6 +162,8 @@ pub struct Assertion {
     pub ttl_ms: Option<u64>,
     /// Native Memory-State Engine: optional exponential ranking half-life in milliseconds.
     pub half_life_ms: Option<u64>,
+    /// Optional lightweight free-form topic slug (e.g. `auth`, `locking`, `build-quirks`, or `unsorted`).
+    pub topic: Option<String>,
     pub confidentiality: Confidentiality,
     pub author: String,
     pub lane: CommitLane,
@@ -329,6 +331,9 @@ impl Assertion {
         if let Some(hl) = self.half_life_ms {
             fields.push(("half_life_ms", Json::Int(hl as i64)));
         }
+        if let Some(ref topic) = self.topic {
+            fields.push(("topic", Json::str(topic)));
+        }
         Json::obj(fields)
     }
 
@@ -467,6 +472,7 @@ impl Assertion {
                 .and_then(|v| v.as_i64())
                 .filter(|&n| n >= 0)
                 .map(|n| n as u64),
+            topic: opt_str(j, "topic"),
             confidentiality: j
                 .get("confidentiality")
                 .map(Confidentiality::from_json)
@@ -500,6 +506,15 @@ impl Assertion {
             self.entity.to_ascii_lowercase(),
             self.attribute.to_ascii_lowercase(),
         )
+    }
+
+    /// Effective free-form topic slug (defaults quietly to `"unsorted"` when omitted).
+    pub fn effective_topic(&self) -> &str {
+        self.topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unsorted")
     }
 
     /// Effective evidence grounding class (`direct | derived | structural | empirical | declared`).
@@ -627,10 +642,13 @@ impl Assertion {
         };
 
         // Axis 4: lifecycle (`active | superseded | archived`)
-        let lifecycle = if let Some(lc) = self.lifecycle {
-            lc
+        // Status::Replaced / non-empty replaced_by always dominates `Active` unless already `Archived`.
+        let lifecycle = if self.lifecycle == Some(LifecycleState::Archived) {
+            LifecycleState::Archived
         } else if self.status == Status::Replaced || !self.replaced_by.is_empty() {
             LifecycleState::Superseded
+        } else if let Some(lc) = self.lifecycle {
+            lc
         } else if self.status == Status::Rejected {
             // Refuted on recheck -> superseded; explicit deletion -> archived.
             if self

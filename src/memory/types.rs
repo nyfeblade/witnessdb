@@ -127,6 +127,8 @@ pub struct MemoryMeta {
     pub tier: Option<MemoryTier>,
     pub ttl_ms: Option<u64>,
     pub half_life_ms: Option<u64>,
+    /// Optional lightweight free-form topic slug (normalized lowercase kebab-case, or `unsorted`).
+    pub topic: Option<String>,
 }
 
 /// High-level input for committing a first-class claim into the Memory-State Engine.
@@ -150,6 +152,7 @@ pub struct MemoryClaimInput {
     pub lane: CommitLane,
     pub ttl_ms: Option<u64>,
     pub half_life_ms: Option<u64>,
+    pub topic: Option<String>,
     pub confidentiality: Confidentiality,
     pub properties: BTreeMap<String, Value>,
 }
@@ -183,6 +186,7 @@ impl MemoryClaimInput {
             lane: CommitLane::Lane1Autonomous,
             ttl_ms: None,
             half_life_ms: None,
+            topic: None,
             confidentiality: Confidentiality::public(),
             properties: BTreeMap::new(),
         }
@@ -215,6 +219,7 @@ impl MemoryClaimInput {
             lane: CommitLane::Lane0Axiomatic,
             ttl_ms: None,
             half_life_ms: None,
+            topic: None,
             confidentiality: Confidentiality::public(),
             properties: BTreeMap::new(),
         }
@@ -247,6 +252,7 @@ impl MemoryClaimInput {
             lane: CommitLane::Lane0Axiomatic,
             ttl_ms: None,
             half_life_ms: None,
+            topic: None,
             confidentiality: Confidentiality::public(),
             properties: BTreeMap::new(),
         }
@@ -282,6 +288,7 @@ impl MemoryClaimInput {
             lane: CommitLane::Lane1Autonomous,
             ttl_ms,
             half_life_ms: None,
+            topic: None,
             confidentiality: Confidentiality::public(),
             properties: BTreeMap::new(),
         }
@@ -320,6 +327,7 @@ impl MemoryClaimInput {
             },
             ttl_ms: None,
             half_life_ms: None,
+            topic: None,
             confidentiality: Confidentiality::public(),
             properties: BTreeMap::new(),
         }
@@ -365,6 +373,7 @@ impl MemoryClaimInput {
             lane: CommitLane::Lane0Axiomatic,
             ttl_ms,
             half_life_ms,
+            topic: None,
             confidentiality: Confidentiality::public(),
             properties: BTreeMap::new(),
         }
@@ -426,6 +435,11 @@ impl MemoryClaimInput {
         self
     }
 
+    pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
+        self.topic = Some(topic.into());
+        self
+    }
+
     pub fn into_proposal_and_meta(self) -> (crate::engine::ProposalInput, MemoryMeta) {
         let grounding = match (&self.quote, self.lane) {
             (Some(q), _) if !q.trim().is_empty() => EvidenceGrounding::FullQuote {
@@ -468,6 +482,7 @@ impl MemoryClaimInput {
             tier: Some(self.tier),
             ttl_ms: self.ttl_ms,
             half_life_ms: self.half_life_ms,
+            topic: self.topic,
         };
         let proposal = crate::engine::ProposalInput {
             entity: self.entity,
@@ -561,10 +576,12 @@ pub struct RecalledClaim {
     pub agreement: AgreementState,
     pub lifecycle: LifecycleState,
     pub evidence_type: EvidenceType,
+    pub grounding_status: String,
     pub source_trust: SourceTrust,
     pub watch_globs: Vec<String>,
     pub git_branch: Option<String>,
     pub env: Option<String>,
+    pub topic: String,
     pub bucket: String,
     pub selection_reason: String,
     pub tier: MemoryTier,
@@ -623,6 +640,7 @@ impl RecalledClaim {
             ("evidence", self.evidence.to_json()),
             ("evidence_type", self.evidence_type.to_json()),
             ("freshness", self.freshness.to_json()),
+            ("grounding_status", Json::str(&self.grounding_status)),
             ("source_trust", self.source_trust.to_json()),
             (
                 "git_branch",
@@ -690,6 +708,7 @@ impl RecalledClaim {
             ),
             ("tier", self.tier.to_json()),
             ("tokens", Json::Int(self.tokens as i64)),
+            ("topic", Json::str(&self.topic)),
             (
                 "ttl_ms",
                 self.ttl_ms
@@ -891,6 +910,9 @@ pub struct RecallReceipt {
     pub omitted_reasons: OmittedReasons,
     pub stale_excluded_count: usize,
     pub stale_excluded: Vec<StaleExcludedEntry>,
+    pub pinned_total: usize,
+    pub pinned_omitted: usize,
+    pub pinned_omitted_ids: Vec<String>,
     pub selection_reasons: Vec<SelectionReason>,
     pub summary_line: String,
 }
@@ -903,6 +925,12 @@ impl RecallReceipt {
             ("claims_included", Json::Int(self.claims_included as i64)),
             ("claims_omitted", Json::Int(self.claims_omitted as i64)),
             ("omitted_reasons", self.omitted_reasons.to_json()),
+            ("pinned_omitted", Json::Int(self.pinned_omitted as i64)),
+            (
+                "pinned_omitted_ids",
+                Json::Array(self.pinned_omitted_ids.iter().map(Json::str).collect()),
+            ),
+            ("pinned_total", Json::Int(self.pinned_total as i64)),
             (
                 "selection_reasons",
                 Json::Array(self.selection_reasons.iter().map(|s| s.to_json()).collect()),
@@ -932,6 +960,8 @@ pub struct RecallRequest {
     pub include_shadowed: bool,
     pub as_of_ms: Option<u64>,
     pub filter_scopes: Vec<ScopeKind>,
+    /// Optional free-form topic slug filter(s) (e.g. `["auth"]`, `["unsorted"]`). Empty = all topics.
+    pub filter_topics: Vec<String>,
     /// Optional active Git branch context (e.g. `main` or `feature/auth`).
     pub git_branch: Option<String>,
     /// Optional active runtime environment context (e.g. `prod`, `staging`).
@@ -948,6 +978,7 @@ impl RecallRequest {
             include_shadowed: false,
             as_of_ms: None,
             filter_scopes: Vec::new(),
+            filter_topics: Vec::new(),
             git_branch: None,
             env: None,
             clearance: Clearance::admin(),
@@ -966,6 +997,16 @@ impl RecallRequest {
 
     pub fn with_scopes(mut self, scopes: Vec<ScopeKind>) -> Self {
         self.filter_scopes = scopes;
+        self
+    }
+
+    pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
+        self.filter_topics.push(topic.into());
+        self
+    }
+
+    pub fn with_topics(mut self, topics: Vec<String>) -> Self {
+        self.filter_topics = topics;
         self
     }
 

@@ -36,8 +36,9 @@ use crate::enterprise::{AuditEntry, AuthPrincipal};
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::memory::{
-    promote_in_single_harness, recall_single_tree, store_id_from_seed, MemoryClaimInput,
-    MemoryError, MemoryMeta, MountInfo, PromoteReport, RecallRequest, RecallResult,
+    plan_recategorize_edits, promote_in_single_harness, recall_single_tree, resolve_topic_in_tree,
+    store_id_from_seed, summarize_topics_in_tree, MemoryClaimInput, MemoryError, MemoryMeta,
+    MountInfo, PromoteReport, RecategorizeReport, RecallRequest, RecallResult, TopicSummary,
 };
 use crate::model::{
     AgreementState, Assertion, Clearance, CommitLane, Confidentiality, EvidenceLevel, EvidenceType,
@@ -406,7 +407,8 @@ impl WitnessHarness {
             || meta.scope.is_some()
             || meta.tier.is_some()
             || meta.ttl_ms.is_some()
-            || meta.half_life_ms.is_some();
+            || meta.half_life_ms.is_some()
+            || meta.topic.is_some();
         let mut inherited_untrusted = false;
         for sid in &assertion.source_ids {
             if let Ok(Some(src)) = crate::engine::commit::load_source(&tree, sid) {
@@ -421,6 +423,12 @@ impl WitnessHarness {
             assertion.memory_tier = meta.tier;
             assertion.ttl_ms = meta.ttl_ms;
             assertion.half_life_ms = meta.half_life_ms;
+            if let Some(ref raw_topic) = meta.topic {
+                let (resolved_topic, _) =
+                    resolve_topic_in_tree(&tree, Some(raw_topic.as_str()))
+                        .map_err(CommitError::Storage)?;
+                assertion.topic = Some(resolved_topic);
+            }
             assertion.watch_globs = meta.watch_globs;
             assertion.git_branch = meta.git_branch;
             assertion.env = meta.env;
@@ -534,6 +542,43 @@ impl WitnessHarness {
         author: &str,
     ) -> Result<PromoteReport, MemoryError> {
         promote_in_single_harness(self, claim_id, target_scope, role, author)
+    }
+
+    /// Summarize all active free-form topics (plus `unsorted` holding bucket) on the active branch.
+    pub fn list_topics(&self, as_of_ms: Option<u64>) -> Result<Vec<TopicSummary>, String> {
+        let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
+        let branch = self.session.branch.clone();
+        let tree = guard.store_mut().branch_tree_checkpointed(&branch)?;
+        summarize_topics_in_tree(&tree, as_of_ms)
+    }
+
+    /// File an `unsorted` or existing claim into a normalized topic slug in one step.
+    pub fn recategorize_claim(
+        &self,
+        claim_id: &str,
+        new_topic: &str,
+        role: Role,
+        author: &str,
+    ) -> Result<RecategorizeReport, String> {
+        let mut guard = self.db.write()?;
+        let _wlock = guard.store_mut().repo_mut().acquire_write_lock()?;
+        if guard.current_branch() != self.session.branch {
+            guard.checkout(&self.session.branch)?;
+        }
+        let branch = self.session.branch.clone();
+        let tree = guard.store_mut().branch_tree_checkpointed(&branch)?;
+        let (edits, report) = plan_recategorize_edits(&tree, claim_id, new_topic, now_ms())?;
+        guard.store_mut().commit_prolly_edits(
+            &edits,
+            author,
+            role.as_str(),
+            &format!(
+                "recategorize {} ({} -> {})",
+                report.claim_id, report.old_topic, report.new_topic
+            ),
+        )?;
+        Ok(report)
     }
 
     /// Record a symmetric conflict edge (`idx/conf/*`) between two assertions and propagate causal taint.

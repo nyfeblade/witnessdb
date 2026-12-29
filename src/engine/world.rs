@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::engine::causal::evaluate_watches;
-use crate::engine::commit::{load_source, CommitError};
+use crate::engine::commit::{load_source, quote_matches_source, CommitError};
 use crate::engine::crystallize::index_document_tokens;
 use crate::engine::merge::put_assertion_with_indexes;
 use crate::engine::resolver::{load_all_assertions, load_assertion, load_key_specs, QueryContext};
@@ -331,7 +331,8 @@ pub fn plan_source_supersede_ripple(
                     && (new_text.contains(q)
                         || collapse_ws(new_text).contains(&collapse_ws(q))
                         || normalize_clause_for_hash(new_text)
-                            .contains(&normalize_clause_for_hash(q)))
+                            .contains(&normalize_clause_for_hash(q))
+                        || (q.contains("...") && quote_matches_source(q, new_text)))
             }
             None => false, // Unquoted/axiomatic claim referencing superseded source is treated as needing re-verification
         };
@@ -923,9 +924,9 @@ fn expand_clause_span(text: &str, match_start: usize, match_end: usize) -> Strin
     text[start..end].trim().to_string()
 }
 
-/// Distinguish hard semantic line boundaries (blank lines, TOML/config `key = val` lines,
-/// markdown headings/bullets, new code declarations) from soft formatter wraps (`cargo fmt`
-/// multi-line signatures, trailing commas, prose reflow).
+/// Distinguish hard semantic line boundaries (blank lines, headings, bullets, numbered items,
+/// markdown tables, `Key: Value` / `key = val` lines, sentence-ended lines, new code declarations)
+/// from soft formatter wraps (`cargo fmt` multi-line signatures, trailing commas, lowercase prose reflow).
 fn is_hard_newline_boundary(text: &str, nl_idx: usize) -> bool {
     let bytes = text.as_bytes();
     let mut prev_start = nl_idx;
@@ -945,6 +946,14 @@ fn is_hard_newline_boundary(text: &str, nl_idx: usize) -> bool {
     if prev_line.is_empty() || next_line.is_empty() {
         return true;
     }
+    // Markdown headings and table rows never merge across newlines.
+    if prev_line.starts_with('#')
+        || next_line.starts_with('#')
+        || prev_line.starts_with('|')
+        || next_line.starts_with('|')
+    {
+        return true;
+    }
     // Soft formatter wrap indicators: open delimiters / comma continuation / closing delimiter.
     if prev_line.ends_with('(')
         || prev_line.ends_with('[')
@@ -955,24 +964,93 @@ fn is_hard_newline_boundary(text: &str, nl_idx: usize) -> bool {
     {
         return false;
     }
-    // Markdown headings, bullets, or new top-level code declarations start a new clause.
-    if next_line.starts_with('#')
-        || next_line.starts_with("- ")
-        || next_line.starts_with("* ")
+    // Previous line ended a sentence, clause, or label cleanly.
+    if prev_line.ends_with('.')
+        || prev_line.ends_with('!')
+        || prev_line.ends_with('?')
+        || prev_line.ends_with(':')
+        || prev_line.ends_with(';')
+    {
+        return true;
+    }
+    // Markdown bullets, task items, numbered list items, or new top-level code declarations.
+    if is_list_line(next_line)
         || [
             "pub ", "fn ", "let ", "const ", "struct ", "enum ", "impl ", "type ", "use ",
-            "class ", "def ", "export ", "import ",
+            "class ", "def ", "export ", "import ", "return ",
         ]
         .iter()
         .any(|kw| next_line.starts_with(kw))
     {
         return true;
     }
-    // Standalone key=value config entries (TOML/INI/env-style) are separate clauses.
-    if prev_line.contains('=') || next_line.contains('=') {
+    // Standalone `key = val` or `Key: Value` config/note entries are separate clauses so editing
+    // one line in a multi-fact document never bleeds into an adjacent unchanged fact!
+    if prev_line.contains('=')
+        || next_line.contains('=')
+        || looks_like_colon_kv_line(prev_line)
+        || looks_like_colon_kv_line(next_line)
+    {
+        return true;
+    }
+    // A new line beginning with an uppercase ASCII letter (when the previous line did NOT end
+    // with a soft formatter delimiter) starts a new standalone note/fact line rather than a
+    // soft-wrapped prose continuation (e.g. `Port is 3000\nDeploy runs on Fridays`).
+    if next_line
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_uppercase())
+        .unwrap_or(false)
+    {
         return true;
     }
     false
+}
+
+fn is_list_line(line: &str) -> bool {
+    if line.starts_with("- ")
+        || line.starts_with("* ")
+        || line.starts_with("+ ")
+        || line.starts_with("[ ] ")
+        || line.starts_with("[x] ")
+        || line.starts_with("[X] ")
+    {
+        return true;
+    }
+    // Numbered list item: e.g. `1. Foo` or `12) Foo`
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0
+        && i + 1 < b.len()
+        && matches!(b[i], b'.' | b')')
+        && b[i + 1].is_ascii_whitespace()
+}
+
+fn looks_like_colon_kv_line(line: &str) -> bool {
+    // Strip optional leading bullet/bold markers before checking `Label: value`.
+    let clean = line
+        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '+' | ' '))
+        .trim_start_matches("**");
+    let Some(colon) = clean.find(':') else {
+        return false;
+    };
+    if colon == 0 || colon > 40 {
+        return false;
+    }
+    // Ignore URLs (`https://...`), Rust paths (`foo::bar`), or time literals (`10:30`).
+    let after = &clean[colon + 1..];
+    if after.starts_with("//") || after.starts_with(':') {
+        return false;
+    }
+    let prefix = clean[..colon].trim_end_matches("**").trim();
+    if prefix.is_empty() || prefix.contains('.') || prefix.contains('?') || prefix.contains('!') {
+        return false;
+    }
+    let word_count = prefix.split_whitespace().count();
+    word_count >= 1 && word_count <= 4 && (after.is_empty() || after.starts_with(' '))
 }
 
 /// Normalize whitespace, soft line-wrapping, bracket spacing, and formatter trailing commas

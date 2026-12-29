@@ -167,6 +167,7 @@ pub fn promote_between_harnesses(
         lane,
         ttl_ms: None,
         half_life_ms: None,
+        topic: src_assertion.topic.clone(),
         confidentiality: src_assertion.confidentiality.clone(),
         properties: props,
     };
@@ -317,6 +318,7 @@ pub fn promote_in_single_harness(
         lane,
         ttl_ms: None,
         half_life_ms: None,
+        topic: src_assertion.topic.clone(),
         confidentiality: src_assertion.confidentiality.clone(),
         properties: props,
     };

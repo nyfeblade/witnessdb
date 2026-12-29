@@ -30,6 +30,7 @@ pub mod promote;
 pub mod recall;
 pub mod seams;
 pub mod tokens;
+pub mod topics;
 pub mod types;
 
 pub use compliance::{
@@ -61,6 +62,13 @@ pub use seams::{
     SyncReceipt, SyncTransport,
 };
 pub use tokens::{estimate_tokens, truncate_to_token_budget};
+pub use topics::{
+    existing_topics_in_tree, normalize_topic_slug, plan_recategorize_edits,
+    resolve_claim_id_in_tree, resolve_topic_against_existing, resolve_topic_in_tree,
+    summarize_topics_across_trees, summarize_topics_in_tree, RecategorizeReport, TopicSummary,
+    DEFAULT_UNSORTED_HALF_LIFE_MS, DEFAULT_UNSORTED_TTL_MS, UNSORTED_DEFAULT_TTL_PROP,
+    UNSORTED_TOPIC,
+};
 pub use types::{
     store_id_from_seed, BucketStats, EdgeRelation, MemoryClaimInput, MemoryError, MemoryMeta,
     MountInfo, OmittedReasons, OverriddenClaimRef, PromoteReport, RecallBuckets, RecallReceipt,

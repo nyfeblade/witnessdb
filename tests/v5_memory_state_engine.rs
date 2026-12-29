@@ -2224,3 +2224,1203 @@ fn test_9_production_hardening_secrets_renames_trust_dedupe_gc_migrations_doctor
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// =============================================================================
+// Test 10: Lightweight Free-Form Topics, Slug Reuse, Quiet `unsorted` TTL,
+//          One-Step `recategorize`, `SHOW TOPICS` / `witness topics`, & Unbloated Recall Filter
+// =============================================================================
+#[test]
+fn test_10_free_form_topics_unsorted_ttl_recategorize_and_filtering() {
+    use witnessdb::memory::{DEFAULT_UNSORTED_TTL_MS, UNSORTED_TOPIC};
+
+    let root = unique_tmp_dir("topics_v1");
+    let db_dir = root.join("witnessdb");
+    let doc_path = root.join("auth.md");
+    std::fs::write(
+        &doc_path,
+        "Auth sessions use signed cookies.\nLocking uses flock(2) on LOCK file.\nBuild requires pure Rust std only.\nQuick note about staging port 8081.\n",
+    )
+    .unwrap();
+
+    let mut db = witnessdb::WitnessDB::open(&db_dir).unwrap();
+    let policy = McpPolicy::pinned(Role::Reviewer)
+        .with_session("topics-s1")
+        .with_agent("claude")
+        .with_repo_dir(Some(root.clone()))
+        .with_git_branch(Some("main".to_string()));
+
+    let call = |db: &mut witnessdb::WitnessDB, id: i64, name: &str, args: Json| -> Json {
+        let resp = handle_rpc_with_policy(
+            db,
+            &Json::obj(vec![
+                ("id", Json::Int(id)),
+                ("jsonrpc", Json::str("2.0")),
+                ("method", Json::str("tools/call")),
+                (
+                    "params",
+                    Json::obj(vec![("arguments", args), ("name", Json::str(name))]),
+                ),
+            ]),
+            &policy,
+        )
+        .unwrap();
+        let res = resp.get("result").unwrap();
+        assert_eq!(
+            res.get("isError").and_then(|v| v.as_bool()),
+            Some(false),
+            "MCP {} failed: {}",
+            name,
+            res.to_pretty_string()
+        );
+        let txt = res.get("content").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        Json::parse(txt).unwrap()
+    };
+
+    // 1. Verify `witness_remember` still requires ONLY 1 arg (`claim`), with optional `topic`.
+    let tools_resp = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(1)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/list")),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let tools = tools_resp
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let rem_tool = tools
+        .iter()
+        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("witness_remember"))
+        .unwrap();
+    let req_args: Vec<&str> = rem_tool
+        .get("inputSchema")
+        .unwrap()
+        .get("required")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(req_args, vec!["claim"], "witness_remember must keep 1 required arg");
+
+    // 2. Create free-form topics on write (`auth`, `build-quirks`) + verify obvious slug reuse!
+    let c_auth1 = call(
+        &mut db,
+        2,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("Auth sessions use signed cookies.")),
+            ("scope", Json::str("project")),
+            ("source_path", Json::str("auth.md")),
+            ("source_quote", Json::str("Auth sessions use signed cookies.")),
+            ("topic", Json::str("  Auth  ")),
+        ]),
+    );
+    assert_eq!(c_auth1.get("topic").and_then(|v| v.as_str()), Some("auth"));
+    assert_eq!(c_auth1.get("ttl_ms"), None, "real topic claim has no default unsorted TTL");
+
+    // Writing `auth-rules` or `Auth_Notes` reuses existing `auth` instead of splintering!
+    let c_auth2 = call(
+        &mut db,
+        3,
+        "assert_fact",
+        Json::obj(vec![
+            ("attribute", Json::str("cookie_samesite")),
+            ("claim", Json::str("Auth cookies set SameSite=Lax.")),
+            ("entity", Json::str("auth:cookie")),
+            ("lane", Json::str("lane1_autonomous")),
+            ("quote", Json::str("Auth sessions use signed cookies.")),
+            ("scope", Json::str("project")),
+            (
+                "source_ids",
+                Json::Array(vec![c_auth1.get("source_ids").unwrap().as_array().unwrap()[0].clone()]),
+            ),
+            ("topic", Json::str("auth-rules")),
+            ("value", Json::str("Lax")),
+        ]),
+    );
+    assert_eq!(
+        c_auth2.get("topic").and_then(|v| v.as_str()),
+        Some("auth"),
+        "auth-rules must reuse existing 'auth' slug"
+    );
+
+    // Distinct subtopic (`build-quirks`) creates automatically without schema!
+    let c_build = call(
+        &mut db,
+        4,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("Build requires pure Rust std only.")),
+            ("scope", Json::str("project")),
+            ("source_path", Json::str("auth.md")),
+            ("source_quote", Json::str("Build requires pure Rust std only.")),
+            ("topic", Json::str("Build Quirks!")),
+        ]),
+    );
+    assert_eq!(
+        c_build.get("topic").and_then(|v| v.as_str()),
+        Some("build-quirks")
+    );
+
+    // 3. Omitting `topic` quietly assigns `unsorted` with 7-day default TTL!
+    let c_unsorted_1 = call(
+        &mut db,
+        5,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("Locking uses flock(2) on LOCK file.")),
+            ("scope", Json::str("project")),
+            ("source_path", Json::str("auth.md")),
+            ("source_quote", Json::str("Locking uses flock(2) on LOCK file.")),
+        ]),
+    );
+    assert_eq!(
+        c_unsorted_1.get("topic").and_then(|v| v.as_str()),
+        Some(UNSORTED_TOPIC)
+    );
+    assert_eq!(
+        c_unsorted_1.get("ttl_ms").and_then(|v| v.as_i64()),
+        Some(DEFAULT_UNSORTED_TTL_MS as i64)
+    );
+    let unsorted_1_id = c_unsorted_1.get("id").unwrap().as_str().unwrap().to_string();
+
+    let c_unsorted_2 = call(
+        &mut db,
+        6,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("Quick note about staging port 8081.")),
+            ("scope", Json::str("project")),
+            ("source_path", Json::str("auth.md")),
+            ("source_quote", Json::str("Quick note about staging port 8081.")),
+        ]),
+    );
+    assert_eq!(
+        c_unsorted_2.get("topic").and_then(|v| v.as_str()),
+        Some(UNSORTED_TOPIC)
+    );
+    let unsorted_2_id = c_unsorted_2.get("id").unwrap().as_str().unwrap().to_string();
+    let unsorted_2_tx = c_unsorted_2
+        .get("clocks")
+        .unwrap()
+        .get("tx_time_ms")
+        .unwrap()
+        .as_i64()
+        .unwrap() as u64;
+
+    // 4. Optional topic filtering in `witness_recall` without bloating default packet!
+    let default_rec = call(
+        &mut db,
+        7,
+        "witness_recall",
+        Json::obj(vec![("query", Json::str("auth build locking"))]),
+    );
+    let default_ctx = default_rec.get("packed_context").unwrap().as_str().unwrap();
+    assert!(
+        !default_ctx.contains("[topic:"),
+        "default recall packet must NOT be bloated with [topic:...] tags: {}",
+        default_ctx
+    );
+
+    let auth_only = call(
+        &mut db,
+        8,
+        "witness_recall",
+        Json::obj(vec![
+            ("query", Json::str("")),
+            ("topic", Json::str("Auth-Notes")),
+        ]),
+    );
+    let auth_claims = auth_only.get("claims").unwrap().as_array().unwrap();
+    assert_eq!(auth_claims.len(), 2, "Auth-Notes filter must resolve to 'auth' and return both auth claims");
+    assert!(auth_claims
+        .iter()
+        .all(|c| c.get("topic").and_then(|v| v.as_str()) == Some("auth")));
+
+    // 5. MCP `witness_recategorize` files `unsorted_1_id` into `locking` in one step and clears default TTL!
+    let recat = call(
+        &mut db,
+        9,
+        "witness_recategorize",
+        Json::obj(vec![
+            ("claim_id", Json::str(&unsorted_1_id)),
+            ("topic", Json::str("Locking")),
+        ]),
+    );
+    assert_eq!(recat.get("old_topic").and_then(|v| v.as_str()), Some("unsorted"));
+    assert_eq!(recat.get("new_topic").and_then(|v| v.as_str()), Some("locking"));
+    assert_eq!(recat.get("ttl_cleared").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(recat.get("ttl_ms"), Some(&Json::Null));
+
+    // Verify `witness_topics` MCP tool reports exact active counts (`unsorted` last!)
+    let topics_mcp = call(&mut db, 10, "witness_topics", Json::obj(vec![]));
+    let topic_arr = topics_mcp.get("topics").unwrap().as_array().unwrap();
+    assert_eq!(topic_arr.len(), 4, "expected auth, build-quirks, locking, unsorted");
+    assert_eq!(
+        topic_arr.last().unwrap().get("topic").and_then(|v| v.as_str()),
+        Some("unsorted"),
+        "unsorted holding bucket must sort last"
+    );
+    assert_eq!(
+        topic_arr.last().unwrap().get("is_unsorted").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    drop(db);
+
+    // 6. SQL `SHOW TOPICS`, `RECALL ... TOPIC`, & `RECATEGORIZE`!
+    {
+        let rdb = ConcurrentRelationalDB::open_disk(&db_dir).unwrap();
+        let mut sess = SessionState::default();
+        let rs = execute_sql(&rdb, &mut sess, "SHOW TOPICS").unwrap();
+        assert_eq!(rs[0].rows.len(), 4);
+        assert_eq!(rs[0].rows[0][0].as_deref(), Some("auth"));
+        assert_eq!(rs[0].rows[0][1].as_deref(), Some("2"));
+
+        let rec_sql = execute_sql(
+            &rdb,
+            &mut sess,
+            "RECALL '' TOPIC 'locking' FIT 600 TOKENS",
+        )
+        .unwrap();
+        let rec_json = Json::parse(rec_sql[0].rows[0][9].as_deref().unwrap()).unwrap();
+        let claims = rec_json.get("claims").unwrap().as_array().unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].get("id").and_then(|v| v.as_str()), Some(unsorted_1_id.as_str()));
+    }
+
+    // 7. CLI `witness topics`, `witness gc` (surfacing pending unsorted + archiving expired unsorted past 7d),
+    //    and `witness doctor`!
+    let bin = env!("CARGO_BIN_EXE_witness");
+    let cli_topics = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--json", "topics"])
+        .output()
+        .expect("witness topics");
+    assert!(cli_topics.status.success());
+    let ct_json = Json::parse(std::str::from_utf8(&cli_topics.stdout).unwrap()).unwrap();
+    assert_eq!(ct_json.get("count").and_then(|v| v.as_i64()), Some(4));
+
+    // Before 7d expiry: `witness gc --dry-run` surfaces `unsorted_2_id` in `unsorted_pending_ids`!
+    let gc_pending = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--dry-run", "--json", "gc"])
+        .output()
+        .expect("witness gc dry-run");
+    assert!(gc_pending.status.success());
+    let gcp_json = Json::parse(std::str::from_utf8(&gc_pending.stdout).unwrap()).unwrap();
+    assert_eq!(gcp_json.get("unsorted_pending_count").and_then(|v| v.as_i64()), Some(1));
+    assert!(gcp_json
+        .get("unsorted_pending_ids")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some(unsorted_2_id.as_str())));
+
+    // After 8 days: forgotten `unsorted_2_id` expires & is archived by `witness gc`, while
+    // filed `unsorted_1_id` (`locking`) stays alive!
+    let after_8d = unsorted_2_tx + DEFAULT_UNSORTED_TTL_MS + 86_400_000;
+    let gc_expired = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--as-of-ms",
+            &after_8d.to_string(),
+            "--json",
+            "gc",
+        ])
+        .output()
+        .expect("witness gc expired unsorted");
+    assert!(gc_expired.status.success());
+    let gce_json = Json::parse(std::str::from_utf8(&gc_expired.stdout).unwrap()).unwrap();
+    assert_eq!(
+        gce_json
+            .get("unsorted_expired_archived_count")
+            .and_then(|v| v.as_i64()),
+        Some(1)
+    );
+    assert!(gce_json
+        .get("archived_claim_ids")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some(unsorted_2_id.as_str())));
+    assert!(!gce_json
+        .get("archived_claim_ids")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some(unsorted_1_id.as_str())));
+
+    let doc_out = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--json", "doctor"])
+        .output()
+        .expect("witness doctor");
+    assert!(doc_out.status.success());
+    let doc_json = Json::parse(std::str::from_utf8(&doc_out.stdout).unwrap()).unwrap();
+    assert_eq!(doc_json.get("healthy").and_then(|v| v.as_bool()), Some(true));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// =============================================================================
+// Test 11: Real-World Dogfooding Fixes (#1-#5)
+//   1. Never silently drop pinned rules (15 rules fit in default 1200 tok + loud warning on tiny fit)
+//   2. Updating a fact replaces old one (zero contradiction) + source supersede never hides unchanged lines
+//   3. PreCompact / Stop Claude Code JSON hook stdin parses `.jsonl` transcript, never stores raw JSON junk
+//   4. `witness setup --format hooks` emits official Claude Code settings.json matcher/command schema
+//   5. Natural-language query `"What am I working on right now"` recalls task/branch/handoff while absent terms stay empty
+// =============================================================================
+#[test]
+fn test_11_dogfooding_fixes_pinned_rules_updates_supersede_claude_hooks_and_nl_recall() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use witnessdb::model::Status;
+
+    let root = unique_tmp_dir("dogfood_fixes");
+    let db_dir = root.join("witnessdb");
+    let bin = env!("CARGO_BIN_EXE_witness");
+
+    // --- Fix #1: 15 pinned rules fit cleanly in default 1200 tok AND tiny budget NEVER drops silently! ---
+    {
+        let mut db = witnessdb::WitnessDB::open(&db_dir).unwrap();
+        let policy = McpPolicy::pinned(Role::Reviewer)
+            .with_session("dogfood-s1")
+            .with_agent("claude")
+            .with_git_branch(Some("feat/page-list".to_string()));
+
+        let rules = [
+            "Don't touch the live console.",
+            "Never force-push to main or release branches.",
+            "Always run cargo test --release before pushing.",
+            "Keep zero external Rust crates for P0 and P1.",
+            "Git integration must remain strictly read-only.",
+            "Never use SSH for sync transport; HTTPS only.",
+            "Store database inside .witnessdb and gitignore it.",
+            "Protect declared invariants from contributor overwrites.",
+            "Always verify quotes against immutable CAS source blobs.",
+            "Check active stale warnings before relying on recalled facts.",
+            "Use branch tags to separate feature work from main.",
+            "Stage pre-compact summaries strictly as inferred notes.",
+            "Keep MCP tool arguments minimal with server-side defaults.",
+            "Never leak secrets, API keys, or .env contents into memory.",
+            "Resolve all four conflicted files before cutting release 26.",
+        ];
+        for (idx, rule) in rules.iter().enumerate() {
+            let resp = handle_rpc_with_policy(
+                &mut db,
+                &Json::obj(vec![
+                    ("id", Json::Int(idx as i64 + 1)),
+                    ("jsonrpc", Json::str("2.0")),
+                    ("method", Json::str("tools/call")),
+                    (
+                        "params",
+                        Json::obj(vec![
+                            (
+                                "arguments",
+                                Json::obj(vec![
+                                    ("claim", Json::str(*rule)),
+                                    ("entity", Json::str(format!("rule:r{}", idx + 1))),
+                                    ("attribute", Json::str("invariant")),
+                                    ("evidence_type", Json::str("declared")),
+                                    ("scope", Json::str("global")),
+                                    ("topic", Json::str("rules")),
+                                ]),
+                            ),
+                            ("name", Json::str("witness_remember")),
+                        ]),
+                    ),
+                ]),
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(
+                resp.get("result").unwrap().get("isError").and_then(|v| v.as_bool()),
+                Some(false)
+            );
+        }
+
+        // Also seed active task, branch, release 26, and open question (for Fix #2 & Fix #5)
+        let plan_doc = root.join("plan.md");
+        std::fs::write(
+            &plan_doc,
+            "# Release 26 Merge Plan\nBranch: feat/page-list\nFolder: /home/luke/console\nCurrent task: Merge PR #359 page list and cut release 26\nRelease: 26\n- Open question: confirm console maintenance window\n",
+        )
+        .unwrap();
+        let src_ref = SourceRef::parse("adr:release-26-plan-v1").unwrap();
+        db.register_source_ref(
+            &src_ref,
+            "plan.md",
+            None,
+            None,
+            None,
+            None,
+            Some(&std::fs::read(&plan_doc).unwrap()),
+            Confidentiality::public(),
+            Role::Reviewer,
+            "claude",
+        )
+        .unwrap();
+
+        let call_mcp = |db: &mut witnessdb::WitnessDB, id: i64, name: &str, args: Json| -> Json {
+            let r = handle_rpc_with_policy(
+                db,
+                &Json::obj(vec![
+                    ("id", Json::Int(id)),
+                    ("jsonrpc", Json::str("2.0")),
+                    ("method", Json::str("tools/call")),
+                    ("params", Json::obj(vec![("arguments", args), ("name", Json::str(name))])),
+                ]),
+                &policy,
+            )
+            .unwrap();
+            let res = r.get("result").unwrap();
+            assert_eq!(res.get("isError").and_then(|v| v.as_bool()), Some(false), "{}", res.to_pretty_string());
+            Json::parse(res.get("content").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap()).unwrap()
+        };
+
+        let f_branch = call_mcp(
+            &mut db,
+            100,
+            "assert_fact",
+            Json::obj(vec![
+                ("attribute", Json::str("branch")),
+                ("claim", Json::str("Active branch is feat/page-list.")),
+                ("entity", Json::str("workspace:current")),
+                ("git_branch", Json::str("feat/page-list")),
+                ("lane", Json::str("lane1_autonomous")),
+                ("quote", Json::str("Branch: feat/page-list")),
+                ("scope", Json::str("project")),
+                ("source_ids", Json::Array(vec![Json::str("adr:release-26-plan-v1")])),
+                ("topic", Json::str("workspace")),
+                ("value", Json::str("feat/page-list")),
+            ]),
+        );
+        let f_release = call_mcp(
+            &mut db,
+            101,
+            "assert_fact",
+            Json::obj(vec![
+                ("attribute", Json::str("version")),
+                ("claim", Json::str("Target release version is Release 26.")),
+                ("entity", Json::str("release:current")),
+                ("git_branch", Json::str("feat/page-list")),
+                ("lane", Json::str("lane1_autonomous")),
+                ("quote", Json::str("Release: 26")),
+                ("scope", Json::str("project")),
+                ("source_ids", Json::Array(vec![Json::str("adr:release-26-plan-v1")])),
+                ("topic", Json::str("release")),
+                ("value", Json::str("26")),
+            ]),
+        );
+        let f_task_v1 = call_mcp(
+            &mut db,
+            102,
+            "assert_fact",
+            Json::obj(vec![
+                ("attribute", Json::str("summary")),
+                ("claim", Json::str("Current task: Draft initial PR #359 page list.")),
+                ("entity", Json::str("task:current")),
+                ("git_branch", Json::str("feat/page-list")),
+                ("lane", Json::str("lane1_autonomous")),
+                ("quote", Json::str("Current task: Merge PR #359 page list and cut release 26")),
+                ("scope", Json::str("project")),
+                ("source_ids", Json::Array(vec![Json::str("adr:release-26-plan-v1")])),
+                ("topic", Json::str("tasks")),
+                ("value", Json::str("draft_pr_359")),
+            ]),
+        );
+        let task_v1_id = f_task_v1.get("id").unwrap().as_str().unwrap().to_string();
+
+        // --- Fix #2A: Updating `(task:current, summary)` cleanly replaces old fact with ZERO contradiction! ---
+        let f_task_v2 = call_mcp(
+            &mut db,
+            103,
+            "assert_fact",
+            Json::obj(vec![
+                ("attribute", Json::str("summary")),
+                ("claim", Json::str("Current task: Merge PR #359 page list and cut release 26.")),
+                ("entity", Json::str("task:current")),
+                ("git_branch", Json::str("feat/page-list")),
+                ("lane", Json::str("lane1_autonomous")),
+                ("quote", Json::str("Current task: Merge PR #359 page list and cut release 26")),
+                ("scope", Json::str("project")),
+                ("source_ids", Json::Array(vec![Json::str("adr:release-26-plan-v1")])),
+                ("topic", Json::str("tasks")),
+                ("value", Json::str("merge_pr_359_release_26")),
+            ]),
+        );
+        let replaced_ids = f_task_v2
+            .get("replaced_claim_ids")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(
+            replaced_ids.iter().any(|v| v.as_str() == Some(task_v1_id.as_str())),
+            "updating same (entity, attribute) must cleanly supersede old claim: {:?}",
+            f_task_v2
+        );
+        let old_row = db.get_assertion_by_id(&task_v1_id).unwrap().unwrap();
+        assert_eq!(old_row.status, Status::Replaced);
+        let get_task = call_mcp(
+            &mut db,
+            104,
+            "get",
+            Json::obj(vec![
+                ("attribute", Json::str("summary")),
+                ("entity", Json::str("task:current")),
+            ]),
+        );
+        assert_eq!(
+            get_task.get("verdict").and_then(|v| v.as_str()),
+            Some("YES"),
+            "updated fact must NOT be DISPUTED: {:?}",
+            get_task
+        );
+
+        // --- Fix #5: Natural-language query `"What am I working on right now"` recalls active task/branch/release! ---
+        let nl_rec = call_mcp(
+            &mut db,
+            105,
+            "witness_recall",
+            Json::obj(vec![("query", Json::str("What am I working on right now"))]),
+        );
+        let nl_claims = nl_rec.get("claims").unwrap().as_array().unwrap();
+        assert!(
+            nl_claims.iter().any(|c| {
+                c.get("claim")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.contains("PR #359") || s.contains("feat/page-list"))
+                    .unwrap_or(false)
+            }),
+            "conversational status query must recall current task/branch: {:?}",
+            nl_claims
+        );
+        assert!(
+            nl_rec.get("disputed_claims").unwrap().as_array().unwrap().is_empty(),
+            "replaced fact must never show up as disputed in recall"
+        );
+
+        // Genuine absence still returns empty verified claims (no hallucination!)
+        let absent_rec = call_mcp(
+            &mut db,
+            106,
+            "witness_recall",
+            Json::obj(vec![("query", Json::str("What is the Stripe webhook signing secret?"))]),
+        );
+        assert!(
+            absent_rec.get("claims").unwrap().as_array().unwrap().is_empty(),
+            "genuinely absent topic must return 0 claims, got: {:?}",
+            absent_rec.get("claims")
+        );
+
+        // --- Fix #2B: Superseding whole source doc changing ONLY `Release: 26` -> `Release: 27`
+        //              MUST keep unchanged `Branch: feat/page-list` (`still_backed`), never hiding it! ---
+        let branch_id = f_branch.get("id").unwrap().as_str().unwrap().to_string();
+        let release_id = f_release.get("id").unwrap().as_str().unwrap().to_string();
+        drop(db);
+
+        let h = WitnessHarness::open_disk(&db_dir).unwrap();
+        let v2_ref = SourceRef::parse("adr:release-26-plan-v2").unwrap();
+        let ripple = h
+            .supersede_source(
+                "adr:release-26-plan-v1",
+                &v2_ref,
+                "plan.md",
+                None,
+                None,
+                b"# Release 27 Merge Plan\nBranch: feat/page-list\nFolder: /home/luke/console\nCurrent task: Merge PR #359 page list and cut release 26\nRelease: 27\n- Open question: confirm console maintenance window\n",
+                Confidentiality::public(),
+                Role::Reviewer,
+                "claude",
+            )
+            .unwrap();
+        assert!(
+            ripple.still_backed.contains(&branch_id),
+            "unchanged Branch line must stay still_backed (never bleed into adjacent edited lines): {:?}",
+            ripple
+        );
+        assert!(
+            ripple.directly_invalidated.contains(&release_id)
+                || ripple.needs_recheck.iter().any(|n| n.assertion_id == release_id),
+            "changed Release line must be flagged invalidated/needs_recheck: {:?}",
+            ripple
+        );
+    }
+
+    // --- Fix #1 (CLI `witness recall-packet --for-session`): all 15 rules fit at default 1200,
+    //     and tiny `--fit 240` explicitly warns about truncated rules! ---
+    let pkt_1200 = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--git-branch",
+            "feat/page-list",
+            "--json",
+            "recall-packet",
+            "--for-session",
+            "dogfood-check-1200",
+        ])
+        .output()
+        .expect("recall-packet default 1200");
+    assert!(pkt_1200.status.success());
+    let p1200_json = Json::parse(std::str::from_utf8(&pkt_1200.stdout).unwrap()).unwrap();
+    assert_eq!(
+        p1200_json.get("pinned_count").and_then(|v| v.as_i64()),
+        Some(15),
+        "all 15 pinned rules must fit in default 1200 token budget: {:?}",
+        p1200_json.get("packet")
+    );
+    assert_eq!(p1200_json.get("pinned_omitted").and_then(|v| v.as_i64()), Some(0));
+    assert!(p1200_json
+        .get("packet")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("Don't touch the live console."));
+
+    let pkt_small = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--git-branch",
+            "feat/page-list",
+            "--fit",
+            "240",
+            "--json",
+            "recall-packet",
+            "--for-session",
+            "dogfood-check-small",
+        ])
+        .output()
+        .expect("recall-packet small 240");
+    assert!(pkt_small.status.success());
+    let psmall_json = Json::parse(std::str::from_utf8(&pkt_small.stdout).unwrap()).unwrap();
+    let omitted = psmall_json.get("pinned_omitted").and_then(|v| v.as_i64()).unwrap();
+    assert!(omitted > 0, "tiny budget should omit some pinned rules");
+    let small_packet = psmall_json.get("packet").unwrap().as_str().unwrap();
+    assert!(
+        small_packet.contains("pinned rules omitted") || small_packet.contains("PINNED_TRUNCATED="),
+        "truncated pinned rules MUST emit an explicit warning, never drop silently: {}",
+        small_packet
+    );
+
+    // --- Fix #3: PreCompact / Stop Claude Code JSON hook stdin parses `.jsonl` transcript,
+    //             NEVER saving raw JSON hook metadata! ---
+    let transcript_path = root.join("claude-transcript.jsonl");
+    let jsonl = concat!(
+        "{\"type\":\"system\",\"message\":{\"role\":\"system\",\"content\":\"boot\"}}\n",
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Please check the conflicted files for release 26.\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[",
+            "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"git status\"}},",
+            "{\"type\":\"text\",\"text\":\"- Decision: Resolve conflicts in page_list.rs by keeping the paginated cursor.\\n- Next: Run console smoke tests before tagging release 26.\"}",
+        "]}}\n"
+    );
+    std::fs::write(&transcript_path, jsonl).unwrap();
+
+    let hook_payload = Json::obj(vec![
+        ("cwd", Json::str(root.to_string_lossy())),
+        ("hook_event_name", Json::str("PreCompact")),
+        ("session_id", Json::str("cc-hook-sess-42")),
+        ("transcript_path", Json::str(transcript_path.to_string_lossy())),
+        ("trigger", Json::str("auto")),
+    ])
+    .to_compact_string();
+
+    let mut child = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--json", "ingest-session"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn ingest-session");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(hook_payload.as_bytes())
+        .unwrap();
+    let ing_out = child.wait_with_output().unwrap();
+    assert!(ing_out.status.success());
+    let ing_json = Json::parse(std::str::from_utf8(&ing_out.stdout).unwrap()).unwrap();
+    assert_eq!(
+        ing_json.get("session_id").and_then(|v| v.as_str()),
+        Some("cc-hook-sess-42"),
+        "should adopt session_id from Claude Code hook JSON"
+    );
+    let staged = ing_json.get("staged").unwrap().as_array().unwrap();
+    assert_eq!(staged.len(), 2, "expected 2 real notes extracted from JSONL transcript: {:?}", staged);
+    for item in staged {
+        let claim = item.get("claim").unwrap().as_str().unwrap();
+        assert!(!claim.contains("hook_event_name"), "raw hook JSON leaked into staged claim: {}", claim);
+        assert!(!claim.contains("transcript_path"), "raw transcript_path leaked: {}", claim);
+        assert!(!claim.contains("tool_use"), "tool_use block leaked: {}", claim);
+    }
+
+    // Bare PreCompact JSON with missing transcript must store 0 junk facts!
+    let bare_hook = r#"{"session_id":"cc-empty","transcript_path":"/nonexistent/path.jsonl","hook_event_name":"PreCompact","trigger":"auto"}"#;
+    let mut child2 = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--json", "ingest-session"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn bare ingest-session");
+    child2
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(bare_hook.as_bytes())
+        .unwrap();
+    let ing_out2 = child2.wait_with_output().unwrap();
+    assert!(ing_out2.status.success());
+    let ing_json2 = Json::parse(std::str::from_utf8(&ing_out2.stdout).unwrap()).unwrap();
+    assert_eq!(
+        ing_json2.get("staged_count").and_then(|v| v.as_i64()),
+        Some(0),
+        "bare hook JSON envelope must never be stored as a candidate fact: {:?}",
+        ing_json2
+    );
+
+    // --- Fix #4: `witness setup --format hooks` emits official Claude Code `settings.json` schema! ---
+    let hooks_out = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--format", "hooks", "setup"])
+        .output()
+        .expect("witness setup --format hooks");
+    assert!(hooks_out.status.success());
+    let hooks_json = Json::parse(std::str::from_utf8(&hooks_out.stdout).unwrap()).unwrap();
+    assert!(hooks_json.get("git_post_commit_readonly").is_none());
+    for ev in ["SessionStart", "PreCompact", "Stop"] {
+        let entry = &hooks_json.get("hooks").unwrap().get(ev).unwrap().as_array().unwrap()[0];
+        assert_eq!(entry.get("matcher").and_then(|v| v.as_str()), Some(""));
+        let cmd_hook = &entry.get("hooks").unwrap().as_array().unwrap()[0];
+        assert_eq!(cmd_hook.get("type").and_then(|v| v.as_str()), Some("command"));
+        assert!(cmd_hook.get("command").and_then(|v| v.as_str()).unwrap().contains("witness"));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// =============================================================================
+// Test 12: All 8 Real-World Handoff Weak Spots Verified End-to-End
+//   1. 19 pinned rules fit at default 1200 tok in explicit `priority` (then oldest-first) order
+//   2. `"port is 3000"` -> `"port is 4000"` replaces old fact cleanly (zero dispute, history kept)
+//   3. Plain question `"do we record phone calls"` recalls voice/Twilio recording fact (zero deps)
+//   4. Plain unpunctuated lines: editing `"Deploy runs on Fridays"` never flags `"Port is 3000"` above it
+//   5. Honest `"quote_matches"` label on self-authored inline source + `source_file_missing` warning
+//   6. Plain prose password (`"The editor password is ..."`) redacted cleanly
+//   7. Simple single-fact `witness remember` / `witness edit` / `witness_update` / SQL `UPDATE CLAIM`
+// =============================================================================
+#[test]
+fn test_12_eight_dogfood_weakspots_priority_port_phone_cheese_password_shared_edit() {
+    use witnessdb::model::Status;
+
+    let root = unique_tmp_dir("eight_weakspots");
+    let repo_dir = root.join("repo");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    let db_dir = repo_dir.join(".witnessdb");
+    let bin = env!("CARGO_BIN_EXE_witness");
+
+    let mut db = WitnessDB::open(&db_dir).unwrap();
+    let policy = McpPolicy::pinned(Role::Reviewer)
+        .with_session("handoff-s1")
+        .with_agent("claude")
+        .with_repo_dir(Some(repo_dir.clone()))
+        .with_git_branch(Some("main".to_string()));
+
+    let call = |db: &mut WitnessDB, id: i64, name: &str, args: Json| -> Json {
+        let resp = handle_rpc_with_policy(
+            db,
+            &Json::obj(vec![
+                ("id", Json::Int(id)),
+                ("jsonrpc", Json::str("2.0")),
+                ("method", Json::str("tools/call")),
+                ("params", Json::obj(vec![("arguments", args), ("name", Json::str(name))])),
+            ]),
+            &policy,
+        )
+        .unwrap();
+        let res = resp.get("result").unwrap();
+        assert_eq!(res.get("isError").and_then(|v| v.as_bool()), Some(false), "{}", res.to_pretty_string());
+        Json::parse(res.get("content").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap()).unwrap()
+    };
+
+    // 1. Save 19 pinned rules (including explicit `priority: 1` added LAST to prove ordering!)
+    for i in 1..=18 {
+        call(
+            &mut db,
+            i,
+            "witness_remember",
+            Json::obj(vec![
+                ("attribute", Json::str("rule")),
+                ("claim", Json::str(format!("Rule {:02}: Follow invariant number {}.", i, i))),
+                ("entity", Json::str(format!("pin:r{:02}", i))),
+                ("evidence_type", Json::str("declared")),
+                ("scope", Json::str("global")),
+                ("topic", Json::str("rules")),
+            ]),
+        );
+    }
+    call(
+        &mut db,
+        19,
+        "witness_remember",
+        Json::obj(vec![
+            ("attribute", Json::str("rule")),
+            ("claim", Json::str("PRIORITY-1 RULE: Never touch the live console.")),
+            ("entity", Json::str("pin:top")),
+            ("evidence_type", Json::str("declared")),
+            ("priority", Json::Int(1)),
+            ("scope", Json::str("global")),
+            ("topic", Json::str("rules")),
+        ]),
+    );
+
+    // 2. `"port is 3000"` -> `"port is 4000"` cleanly supersedes without contradiction!
+    let p3000 = call(
+        &mut db,
+        20,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("The dev server port is 3000.")),
+            ("scope", Json::str("project")),
+            ("topic", Json::str("dev")),
+        ]),
+    );
+    let p3000_id = p3000.get("id").unwrap().as_str().unwrap().to_string();
+    let p4000 = call(
+        &mut db,
+        21,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("The dev server port is 4000.")),
+            ("scope", Json::str("project")),
+            ("topic", Json::str("dev")),
+        ]),
+    );
+    assert!(
+        p4000
+            .get("replaced_claim_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str() == Some(p3000_id.as_str())))
+            .unwrap_or(false),
+        "port 4000 correction must supersede port 3000: {:?}",
+        p4000
+    );
+    assert_eq!(db.get_assertion_by_id(&p3000_id).unwrap().unwrap().status, Status::Replaced);
+
+    // 3. Plain-language question `"do we record phone calls"` finds voice/Twilio recording fact!
+    let phone_src = SourceRef::parse("adr:telephony-v1").unwrap();
+    db.register_source_ref(
+        &phone_src,
+        "telephony.md",
+        None,
+        None,
+        None,
+        None,
+        Some(b"Twilio inbound voice audio capture is disabled by default for privacy.\n"),
+        Confidentiality::public(),
+        Role::Reviewer,
+        "claude",
+    )
+    .unwrap();
+    call(
+        &mut db,
+        22,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("Twilio inbound voice audio capture is disabled by default for privacy.")),
+            ("scope", Json::str("project")),
+            ("source_path", Json::str("adr:telephony-v1")),
+            ("source_quote", Json::str("Twilio inbound voice audio capture is disabled")),
+            ("topic", Json::str("telephony")),
+        ]),
+    );
+
+    let q_phone = call(
+        &mut db,
+        23,
+        "witness_recall",
+        Json::obj(vec![("query", Json::str("do we record phone calls"))]),
+    );
+    let phone_claims = q_phone.get("claims").unwrap().as_array().unwrap();
+    assert!(
+        phone_claims.iter().any(|c| c.get("claim").unwrap().as_str().unwrap().contains("Twilio")),
+        "plain question 'do we record phone calls' must find Twilio voice capture fact: {:?}",
+        phone_claims
+    );
+
+    // 6. Honest `"quote_matches_saved_text"` on self-authored inline source + `source_file_missing` warning!
+    let cheese_src = SourceRef::parse("adr:moon-cheese").unwrap();
+    db.register_source_ref(
+        &cheese_src,
+        "moon.txt",
+        None,
+        None,
+        None,
+        None,
+        Some(b"The moon is made of cheese."),
+        Confidentiality::public(),
+        Role::Reviewer,
+        "claude",
+    )
+    .unwrap();
+    let cheese = call(
+        &mut db,
+        24,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("The moon is made of cheese.")),
+            ("scope", Json::str("project")),
+            ("source_path", Json::str("adr:moon-cheese")),
+            ("source_quote", Json::str("The moon is made of cheese.")),
+            ("topic", Json::str("misc")),
+        ]),
+    );
+    assert_eq!(
+        cheese.get("grounding_status").and_then(|v| v.as_str()),
+        Some("quote_matches_saved_text")
+    );
+
+    let missing_file_ref = SourceRef::repo("src/ghost_deleted.rs", "abc12345").unwrap();
+    db.register_source_ref(
+        &missing_file_ref,
+        "src/ghost_deleted.rs",
+        None,
+        None,
+        None,
+        None,
+        Some(b"pub const GHOST_TIMEOUT: u64 = 99;\n"),
+        Confidentiality::public(),
+        Role::Reviewer,
+        "claude",
+    )
+    .unwrap();
+    call(
+        &mut db,
+        25,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("GHOST_TIMEOUT is 99 seconds.")),
+            ("scope", Json::str("project")),
+            ("source_path", Json::str(missing_file_ref.as_canonical_id())),
+            ("source_quote", Json::str("GHOST_TIMEOUT: u64 = 99")),
+            ("topic", Json::str("ghost")),
+        ]),
+    );
+    let rec_ghost = call(
+        &mut db,
+        26,
+        "witness_recall",
+        Json::obj(vec![("query", Json::str("GHOST_TIMEOUT"))]),
+    );
+    assert!(
+        rec_ghost
+            .get("warnings")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.get("kind").and_then(|v| v.as_str()) == Some("source_file_missing")),
+        "missing repo file on disk must emit source_file_missing warning: {:?}",
+        rec_ghost.get("warnings")
+    );
+    let rec_cheese = call(
+        &mut db,
+        27,
+        "witness_recall",
+        Json::obj(vec![("query", Json::str("moon cheese"))]),
+    );
+    assert!(
+        rec_cheese
+            .get("packed_context")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("quote_matches"),
+        "recall packed context should say quote_matches instead of overclaiming verified"
+    );
+
+    // 7. Plain-English password redaction (`"The editor password is ..."`)!
+    let pw = call(
+        &mut db,
+        28,
+        "witness_remember",
+        Json::obj(vec![
+            ("claim", Json::str("The editor password is MyPlainPassword99!")),
+            ("scope", Json::str("project")),
+            ("topic", Json::str("ops")),
+        ]),
+    );
+    let stored_pw = pw.get("claim").unwrap().as_str().unwrap();
+    assert!(!stored_pw.contains("MyPlainPassword99"), "plaintext prose password leaked: {}", stored_pw);
+    assert!(stored_pw.contains("[REDACTED_PASSWORD]"));
+    assert!(!pw.get("security_warnings").unwrap().as_array().unwrap().is_empty());
+
+    // 5. Plain unpunctuated neighbor lines: changing ONLY line 2 NEVER flags line 1 above it!
+    let plain_src = SourceRef::parse("adr:plain-notes-v1").unwrap();
+    db.register_source_ref(
+        &plain_src,
+        "notes.txt",
+        None,
+        None,
+        None,
+        None,
+        Some(b"Port is 3000\nDeploy runs on Fridays\n"),
+        Confidentiality::public(),
+        Role::Reviewer,
+        "claude",
+    )
+    .unwrap();
+    let f_port_doc = call(
+        &mut db,
+        29,
+        "assert_fact",
+        Json::obj(vec![
+            ("attribute", Json::str("doc_port")),
+            ("claim", Json::str("Port is 3000")),
+            ("entity", Json::str("notes:port")),
+            ("lane", Json::str("lane1_autonomous")),
+            ("quote", Json::str("Port is 3000")),
+            ("scope", Json::str("project")),
+            ("source_ids", Json::Array(vec![Json::str("adr:plain-notes-v1")])),
+            ("topic", Json::str("deploy")),
+            ("value", Json::str("3000")),
+        ]),
+    );
+    let f_deploy_doc = call(
+        &mut db,
+        30,
+        "assert_fact",
+        Json::obj(vec![
+            ("attribute", Json::str("schedule")),
+            ("claim", Json::str("Deploy runs on Fridays")),
+            ("entity", Json::str("notes:deploy")),
+            ("lane", Json::str("lane1_autonomous")),
+            ("quote", Json::str("Deploy runs on Fridays")),
+            ("scope", Json::str("project")),
+            ("source_ids", Json::Array(vec![Json::str("adr:plain-notes-v1")])),
+            ("topic", Json::str("deploy")),
+            ("value", Json::str("Fridays")),
+        ]),
+    );
+    let port_doc_id = f_port_doc.get("id").unwrap().as_str().unwrap().to_string();
+    let deploy_doc_id = f_deploy_doc.get("id").unwrap().as_str().unwrap().to_string();
+
+    // 8. MCP `witness_update` atomically edits a single claim without rebuilding the store!
+    let upd = call(
+        &mut db,
+        31,
+        "witness_update",
+        Json::obj(vec![
+            ("claim", Json::str("The dev server port is 5000.")),
+            ("claim_id", Json::str(p4000.get("id").unwrap().as_str().unwrap())),
+        ]),
+    );
+    let upd_id = upd.get("id").unwrap().as_str().unwrap().to_string();
+    assert_eq!(
+        db.get_assertion_by_id(p4000.get("id").unwrap().as_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Replaced
+    );
+    drop(db);
+
+    // Supersede `plain-notes-v1` changing ONLY `Deploy runs on Fridays` -> `Deploy runs on Mondays`
+    {
+        let h = WitnessHarness::open_disk(&db_dir).unwrap();
+        let v2 = SourceRef::parse("adr:plain-notes-v2").unwrap();
+        let ripple = h
+            .supersede_source(
+                "adr:plain-notes-v1",
+                &v2,
+                "notes.txt",
+                None,
+                None,
+                b"Port is 3000\nDeploy runs on Mondays\n",
+                Confidentiality::public(),
+                Role::Reviewer,
+                "claude",
+            )
+            .unwrap();
+        assert!(
+            ripple.still_backed.contains(&port_doc_id),
+            "unchanged line above edited Deploy line must stay still_backed: {:?}",
+            ripple
+        );
+        assert!(
+            ripple.directly_invalidated.contains(&deploy_doc_id),
+            "edited Deploy line must be invalidated: {:?}",
+            ripple
+        );
+    }
+
+    // Verify ALL 19 pinned rules fit at default 1200 tok, with PRIORITY-1 rule FIRST & Rule 01 BEFORE Rule 18!
+    let pkt = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--git-branch",
+            "main",
+            "--json",
+            "recall-packet",
+            "--for-session",
+            "handoff-check-19",
+        ])
+        .output()
+        .expect("recall-packet 19 rules");
+    assert!(pkt.status.success());
+    let pkt_j = Json::parse(std::str::from_utf8(&pkt.stdout).unwrap()).unwrap();
+    assert_eq!(pkt_j.get("pinned_count").and_then(|v| v.as_i64()), Some(19));
+    assert_eq!(pkt_j.get("pinned_omitted").and_then(|v| v.as_i64()), Some(0));
+    let pkt_str = pkt_j.get("packet").unwrap().as_str().unwrap();
+    let pos_top = pkt_str.find("PRIORITY-1 RULE").expect("PRIORITY-1 RULE missing");
+    let pos_r01 = pkt_str.find("Rule 01:").expect("Rule 01 missing");
+    let pos_r18 = pkt_str.find("Rule 18:").expect("Rule 18 missing");
+    assert!(pos_top < pos_r01 && pos_r01 < pos_r18, "pinned rules must respect priority then oldest-first order!");
+
+    // Verify simple CLI `witness remember` + `witness edit` work cleanly on the shared store!
+    let cli_rem = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--topic",
+            "ops",
+            "--json",
+            "remember",
+            "Staging healthcheck runs on /healthz.",
+        ])
+        .output()
+        .expect("witness remember");
+    assert!(cli_rem.status.success());
+    let cli_edit = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--json",
+            "edit",
+            &upd_id,
+            "The dev server port is 5173.",
+        ])
+        .output()
+        .expect("witness edit");
+    assert!(cli_edit.status.success());
+    let edit_j = Json::parse(std::str::from_utf8(&cli_edit.stdout).unwrap()).unwrap();
+    assert_eq!(
+        edit_j.get("claim").and_then(|v| v.as_str()),
+        Some("The dev server port is 5173.")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

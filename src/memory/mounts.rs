@@ -15,6 +15,9 @@ use crate::hash::ContentHash;
 use crate::memory::promote::promote_between_harnesses;
 use crate::memory::recall::{recall_snapshots_with_embedder, MountSnapshot};
 use crate::memory::seams::{Embedder, SyncReceipt, SyncTransport};
+use crate::memory::topics::{
+    summarize_topics_across_trees, RecategorizeReport, TopicSummary,
+};
 use crate::memory::types::{
     store_id_from_seed, MemoryClaimInput, MemoryError, MountInfo, PromoteReport, RecallRequest,
     RecallResult, SessionExitReport, SessionExitSkipped,
@@ -512,6 +515,64 @@ impl ScopeMountStack {
             })
             .collect();
         recall_snapshots_with_embedder(&snaps, req, self.embedder.as_deref())
+    }
+
+    /// Summarize active topics (and stale/expired/disputed counts) across all mounted stores.
+    pub fn list_topics(&self, as_of_ms: Option<u64>) -> Result<Vec<TopicSummary>, MemoryError> {
+        let mut trees: Vec<crate::storage::ProllyTree> = Vec::with_capacity(self.mounts.len());
+        for m in &self.mounts {
+            let mut guard = m.harness.db().write().map_err(MemoryError::Storage)?;
+            let _rlock = guard
+                .store_mut()
+                .repo_mut()
+                .acquire_read_lock()
+                .map_err(MemoryError::Storage)?;
+            let tree = guard
+                .store_mut()
+                .branch_tree_checkpointed(m.harness.current_branch())
+                .map_err(MemoryError::Storage)?;
+            trees.push(tree);
+        }
+        let refs: Vec<&crate::storage::ProllyTree> = trees.iter().collect();
+        summarize_topics_across_trees(&refs, as_of_ms).map_err(MemoryError::Storage)
+    }
+
+    /// Recategorize a claim inside a writable (`RW`) mount (auto-locates narrowest->broadest if `mount_selector` is None).
+    pub fn recategorize_claim(
+        &self,
+        mount_selector: Option<&str>,
+        claim_id: &str,
+        new_topic: &str,
+        role: Role,
+        author: &str,
+    ) -> Result<RecategorizeReport, MemoryError> {
+        let idx = match mount_selector {
+            Some(sel) => self.find_mount_index(sel)?,
+            None => {
+                let mut found = None;
+                for (i, m) in self.mounts.iter().enumerate().rev() {
+                    if m.harness
+                        .get_assertion(claim_id)
+                        .map_err(MemoryError::Storage)?
+                        .is_some()
+                    {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found.ok_or_else(|| {
+                    MemoryError::NotFound(format!(
+                        "claim '{}' not found in any mounted scope",
+                        claim_id
+                    ))
+                })?
+            }
+        };
+        self.require_writable(idx, "recategorize claim")?;
+        self.mounts[idx]
+            .harness
+            .recategorize_claim(claim_id, new_topic, role, author)
+            .map_err(MemoryError::Storage)
     }
 
     /// Push a mounted store's content-addressed delta over the optional P2 HTTPS `SyncTransport`.

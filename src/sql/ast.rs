@@ -120,11 +120,25 @@ pub enum SqlStmt {
         watch_globs: Vec<String>,
         git_branch: Option<String>,
         env: Option<String>,
+        topic: Option<String>,
+        priority: Option<i64>,
+        replaces: Vec<String>,
     },
-    /// Native Memory-State Engine: token-budgeted recall (`RECALL '...' [SCOPES ...] [MOUNTS ...] [BRANCH ...] [ENV ...] [HOPS n] FIT <N> TOKENS`).
+    /// Atomically correct/edit a single claim by ID, superseding the old revision cleanly.
+    UpdateClaim {
+        claim_id: String,
+        claim: String,
+        value: Option<Scalar>,
+        topic: Option<String>,
+        quote: Option<String>,
+        source_ref: Option<String>,
+        priority: Option<i64>,
+    },
+    /// Native Memory-State Engine: token-budgeted recall (`RECALL '...' [TOPIC '...'] [SCOPES ...] [MOUNTS ...] [BRANCH ...] [ENV ...] [HOPS n] FIT <N> TOKENS`).
     Recall {
         query: String,
         scopes: Vec<String>,
+        topics: Vec<String>,
         mounts: Vec<String>,
         git_branch: Option<String>,
         env: Option<String>,
@@ -132,6 +146,11 @@ pub enum SqlStmt {
         token_budget: usize,
         as_of_ms: Option<u64>,
         include_shadowed: bool,
+    },
+    /// Native Memory-State Engine: file a claim into a normalized free-form topic in one step (`RECATEGORIZE [CLAIM] '<id>' [TO] '<topic>'`).
+    RecategorizeClaim {
+        claim_id: String,
+        topic: String,
     },
     /// Native Memory-State Engine: explicit upward promotion (`PROMOTE CLAIM '<id>' TO '<scope>'`).
     PromoteClaim {
@@ -177,6 +196,10 @@ pub enum SqlStmt {
     ShowMetrics,
     /// Per-session compliance telemetry (recalled_count, claims_written, stale_flags_seen, handoff_written).
     ShowSessions,
+    /// Active free-form topic counts + stale/expired/disputed counts (including `unsorted` bucket).
+    ShowTopics {
+        as_of_ms: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug)]
