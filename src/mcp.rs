@@ -9,9 +9,10 @@ use std::io::{self, BufRead, Write};
 
 use crate::engine::{AggOp, ProposalInput, QueryContext, WitnessDB};
 use crate::json::Json;
+use crate::memory::{MemoryMeta, RecallRequest, ScopeMountSpec, ScopeMountStack};
 use crate::model::{
-    CommitLane, Confidentiality, EvidenceGrounding, Label, Polarity, Provenance, Role, SourceRef,
-    SourceType, TriState, ValidWindow, Value,
+    ClaimState, CommitLane, Confidentiality, EvidenceGrounding, Label, MemoryTier, Polarity,
+    Provenance, Role, ScopeKind, SourceRef, SourceType, TriState, ValidWindow, Value,
 };
 use crate::query::execute_wql_with_role;
 
@@ -318,8 +319,34 @@ fn dispatch_tool(
                 hedged: TriState::Unattested,
                 approval_id: None,
             };
+            let mem_meta = MemoryMeta {
+                claim_state: args
+                    .get("claim_state")
+                    .and_then(|v| v.as_str())
+                    .map(ClaimState::parse)
+                    .transpose()?,
+                scope: args
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                tier: args
+                    .get("tier")
+                    .and_then(|v| v.as_str())
+                    .map(MemoryTier::parse)
+                    .transpose()?,
+                ttl_ms: args
+                    .get("ttl_ms")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as u64),
+                half_life_ms: args
+                    .get("half_life_ms")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as u64),
+            };
             let a = db
-                .commit_assertion(input, role, author)
+                .commit_assertion_with_memory(input, mem_meta, role, author)
                 .map_err(|e| e.to_string())?;
             Ok(a.to_json())
         }
@@ -468,6 +495,117 @@ fn dispatch_tool(
             let gaps = db.list_gaps()?;
             Ok(Json::Array(gaps.iter().map(|g| g.to_json()).collect()))
         }
+        "recall" => {
+            let query = req_arg_str(args, "query")?;
+            let token_budget = args
+                .get("token_budget")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1200)
+                .max(1) as usize;
+            let hop_depth = args
+                .get("hop_depth")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1)
+                .max(0) as usize;
+            let include_shadowed = args
+                .get("include_shadowed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let as_of_ms = args
+                .get("as_of_ms")
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64);
+            let filter_scopes: Vec<ScopeKind> = args
+                .get("scopes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(ScopeKind::parse)
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let mut req = RecallRequest::new(query, token_budget)
+                .with_hop_depth(hop_depth)
+                .with_scopes(filter_scopes);
+            req.include_shadowed = include_shadowed;
+            req.as_of_ms = as_of_ms;
+
+            let mount_specs: Vec<String> = args
+                .get("mounts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let res = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                stack.recall(&req).map_err(|e| e.to_string())?
+            } else {
+                db.recall(&req).map_err(|e| e.to_string())?
+            };
+            Ok(res.to_json())
+        }
+        "promote_claim" => {
+            let claim_id = req_arg_str(args, "claim_id")?;
+            let target_scope = req_arg_str(args, "target_scope")?;
+            let requested_role = args
+                .get("role")
+                .and_then(|v| v.as_str())
+                .map(Role::parse)
+                .transpose()?;
+            let role = match (policy.pinned_role, requested_role) {
+                (Some(pinned), Some(req)) if req != pinned => {
+                    return Err(format!(
+                        "role violation: MCP server is pinned to '{}'; agent cannot self-declare '{}'",
+                        pinned.as_str(),
+                        req.as_str()
+                    ));
+                }
+                (Some(pinned), _) => pinned,
+                (None, Some(req)) => req,
+                (None, None) => Role::Reviewer,
+            };
+            let author = args
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mcp-reviewer");
+            let from_mount = args.get("from_mount").and_then(|v| v.as_str());
+            let mount_specs: Vec<String> = args
+                .get("mounts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let rep = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                stack
+                    .promote(from_mount, &claim_id, &target_scope, role, author)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let scope = ScopeKind::parse(&target_scope)?;
+                db.promote_claim(&claim_id, scope, role, author)
+                    .map_err(|e| e.to_string())?
+            };
+            Ok(rep.to_json())
+        }
         other => Err(format!("unknown tool '{}'", other)),
     }
 }
@@ -538,17 +676,23 @@ fn tool_catalog() -> Json {
         ),
         tool(
             "assert_fact",
-            "Commit an assertion on Lane 0/1/2 with role separation, quote verification, and confidentiality lattice checks.",
+            "Commit an assertion on Lane 0/1/2 with role separation, quote verification, confidentiality lattice checks, and optional Memory-State Engine fields (scope, tier, ttl_ms, half_life_ms, claim_state).",
             vec![
                 ("entity", "string"),
                 ("attribute", "string"),
                 ("value", "string"),
+                ("claim", "string"),
                 ("lane", "string"),
                 ("role", "string"),
                 ("quote", "string"),
                 ("source_ids", "array"),
                 ("derived_from", "array"),
                 ("label", "string"),
+                ("scope", "string"),
+                ("tier", "string"),
+                ("claim_state", "string"),
+                ("ttl_ms", "integer"),
+                ("half_life_ms", "integer"),
             ],
             vec!["entity", "attribute", "value"],
         ),
@@ -593,6 +737,33 @@ fn tool_catalog() -> Json {
             "List read-driven epistemic maintenance gap events (miss/conflict/duplicate/stale).",
             vec![],
             vec![],
+        ),
+        tool(
+            "recall",
+            "Token-budgeted Memory-State Engine recall (FIT <N> TOKENS): ranks and packs pinned rules, active claims with scope override metadata, 1-hop edges (depends_on, supersedes, contradicts, sourced_from), and stale/disputed warnings strictly within token_budget.",
+            vec![
+                ("query", "string"),
+                ("token_budget", "integer"),
+                ("hop_depth", "integer"),
+                ("scopes", "array"),
+                ("mounts", "array"),
+                ("include_shadowed", "boolean"),
+                ("as_of_ms", "integer"),
+            ],
+            vec!["query"],
+        ),
+        tool(
+            "promote_claim",
+            "Promote a verified claim upward to a broader writable scope (e.g. session -> project), copying linked SourceArtifacts and upgrading tier to durable while enforcing --role and RW access.",
+            vec![
+                ("claim_id", "string"),
+                ("target_scope", "string"),
+                ("from_mount", "string"),
+                ("mounts", "array"),
+                ("role", "string"),
+                ("author", "string"),
+            ],
+            vec!["claim_id", "target_scope"],
         ),
     ])
 }

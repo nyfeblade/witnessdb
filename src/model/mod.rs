@@ -11,6 +11,7 @@ pub use record::{
 };
 pub use source_ref::{ResolvedSourceRef, SourceRef};
 pub use types::{
-    add_days_ymd, Clock4, CommitLane, EvidenceGrounding, MergePolicy, NoReason, Polarity,
-    Provenance, Role, SourceType, Status, TriState, ValidWindow, Value, Verdict, Warning,
+    add_days_ymd, ClaimState, Clock4, CommitLane, EvidenceGrounding, MemoryTier, MergePolicy,
+    MountAccess, NoReason, Polarity, Provenance, Role, ScopeKind, SourceType, Status, TriState,
+    ValidWindow, Value, Verdict, Warning,
 };

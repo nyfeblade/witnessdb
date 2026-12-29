@@ -19,9 +19,10 @@ use crate::engine::resolver::{load_all_assertions, load_assertion, load_key_spec
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::{
-    add_days_ymd, ClauseAnchor, Confidentiality, GapEvent, RecheckPending, RecheckVerdict, Role,
-    SourceArtifact, SourceRef, SourceType, Status, TriState, WatchEvent,
+    add_days_ymd, ClaimState, ClauseAnchor, Confidentiality, GapEvent, RecheckPending,
+    RecheckVerdict, Role, SourceArtifact, SourceRef, SourceType, Status, TriState, WatchEvent,
 };
+use crate::storage::repo::now_ms;
 use crate::storage::{CasStore, ProllyTree};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,6 +377,7 @@ pub fn plan_source_supersede_ripple(
                     minimal_diff: minimal_diff.clone(),
                     reason: reason.clone(),
                 });
+                a.claim_state = Some(ClaimState::Stale);
                 touched_subjects.insert((a.entity.clone(), a.attribute.clone()));
                 put_assertion_with_indexes(&mut edits, &a, &key_specs);
                 ripple_seeds.push((
@@ -405,6 +407,10 @@ pub fn plan_source_supersede_ripple(
                 if a.needs_recheck.take().is_some() {
                     edits.insert(format!("idx/recheck/{}", a.id).into_bytes(), None);
                 }
+                if a.status == Status::InEffect {
+                    a.claim_state = Some(ClaimState::Verified);
+                    a.last_verified_ms = Some(now_ms());
+                }
                 if updated_src || a.clause_anchor.is_some() {
                     put_assertion_with_indexes(&mut edits, &a, &key_specs);
                 }
@@ -416,6 +422,7 @@ pub fn plan_source_supersede_ripple(
                 old_source_id, new_id
             );
             a.premise_tainted = Some(reason);
+            a.claim_state = Some(ClaimState::Stale);
             if a.needs_recheck.take().is_some() {
                 edits.insert(format!("idx/recheck/{}", a.id).into_bytes(), None);
             }
@@ -450,6 +457,7 @@ pub fn plan_source_supersede_ripple(
                         load_assertion(tree, &child_id).map_err(CommitError::Storage)?
                     {
                         child.premise_tainted = Some(cause_msg.clone());
+                        child.claim_state = Some(ClaimState::Stale);
                         touched_subjects.insert((child.entity.clone(), child.attribute.clone()));
                         put_assertion_with_indexes(&mut edits, &child, &key_specs);
                         cascaded_stale.push(CascadedStaleNode {
@@ -537,9 +545,12 @@ pub fn plan_resolve_recheck(
     let res_note = format!("{} by {}: {}", verdict.as_str(), reviewer, reason);
     a.recheck_resolution = Some(res_note);
 
+    let verified_now = now_ms();
     match verdict {
         RecheckVerdict::StillBacked => {
             a.premise_tainted = None;
+            a.claim_state = Some(ClaimState::Verified);
+            a.last_verified_ms = Some(verified_now);
             let new_hash = ContentHash::of(collapse_ws(&pending.new_clause).as_bytes());
             a.clause_anchor = Some(ClauseAnchor {
                 source_id: pending.new_source_id.clone(),
@@ -560,10 +571,12 @@ pub fn plan_resolve_recheck(
         }
         RecheckVerdict::Refuted => {
             a.status = Status::Rejected;
+            a.claim_state = Some(ClaimState::Superseded);
             a.reject_reason = Some(reason.to_string());
             a.premise_tainted = Some(format!("refuted on recheck: {}", reason));
         }
         RecheckVerdict::Disputed => {
+            a.claim_state = Some(ClaimState::Disputed);
             a.hedged = TriState::AttestedTrue {
                 by: reviewer.to_string(),
                 at: "recheck".to_string(),
@@ -603,6 +616,16 @@ pub fn plan_resolve_recheck(
                                     .unwrap_or(false)
                                 {
                                     child.premise_tainted = None;
+                                    child.claim_state = Some(
+                                        if !child.derived_from.is_empty()
+                                            && child.grounding.quote_text().is_none()
+                                        {
+                                            ClaimState::Inferred
+                                        } else {
+                                            ClaimState::Verified
+                                        },
+                                    );
+                                    child.last_verified_ms = Some(verified_now);
                                     put_assertion_with_indexes(&mut edits, &child, &key_specs);
                                     cleared_downstream.push(child.id.clone());
                                 }
@@ -612,6 +635,7 @@ pub fn plan_resolve_recheck(
                                     "upstream {} refuted on recheck: {}",
                                     a.id, reason
                                 ));
+                                child.claim_state = Some(ClaimState::Stale);
                                 put_assertion_with_indexes(&mut edits, &child, &key_specs);
                                 updated_downstream.push(child.id.clone());
                             }
@@ -620,6 +644,7 @@ pub fn plan_resolve_recheck(
                                     "upstream {} disputed on recheck: {}",
                                     a.id, reason
                                 ));
+                                child.claim_state = Some(ClaimState::Stale);
                                 put_assertion_with_indexes(&mut edits, &child, &key_specs);
                                 updated_downstream.push(child.id.clone());
                             }

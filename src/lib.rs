@@ -10,6 +10,7 @@ pub mod git_sync;
 pub mod hash;
 pub mod json;
 pub mod mcp;
+pub mod memory;
 pub mod model;
 pub mod pgwire;
 pub mod query;
@@ -34,8 +35,14 @@ pub use git_sync::{
     install_git_hooks, sync_from_git, uninstall_git_hooks, GitSyncOptions, GitSyncReport,
     GitSyncedSource, HookInstallReport,
 };
+pub use memory::{
+    estimate_tokens, EdgeRelation, MemoryClaimInput, MemoryError, MemoryMeta, MountInfo,
+    OverriddenClaimRef, PromoteReport, RecallRequest, RecallResult, RecalledClaim, RecalledEdge,
+    RecalledWarning, ScopeMount, ScopeMountSpec, ScopeMountStack,
+};
 pub use model::{
-    ClauseAnchor, RecheckPending, RecheckVerdict, ResolvedSourceRef, SourceRef,
+    ClaimState, ClauseAnchor, MemoryTier, MountAccess, RecheckPending, RecheckVerdict,
+    ResolvedSourceRef, ScopeKind, SourceRef,
 };
 pub use pgwire::{PgWireClient, PgWireServer};
 pub use query::{execute_wql, parse_wql, QueryOutput};

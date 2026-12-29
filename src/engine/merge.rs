@@ -482,6 +482,19 @@ pub fn put_assertion_with_indexes(
             Some(Vec::new()),
         );
     }
+    if a.memory_tier == Some(crate::model::MemoryTier::Pinned) {
+        if a.status == Status::InEffect && a.replaced_by.is_empty() {
+            edits.insert(format!("idx/pin/{}", a.id).into_bytes(), Some(Vec::new()));
+        } else {
+            edits.insert(format!("idx/pin/{}", a.id).into_bytes(), None);
+        }
+    }
+    if let Some(ref scope) = a.memory_scope {
+        edits.insert(
+            format!("idx/scope/{}\0{}", scope, a.id).into_bytes(),
+            Some(Vec::new()),
+        );
+    }
 }
 
 fn merge_seq_counters(

@@ -610,7 +610,11 @@ fn mcp_derived_fact_readable_numeric_string_sum_and_gemini_array_items_schema() 
             }
         }
     }
-    assert_eq!(checked_arrays, 2, "expected source_ids and derived_from array schemas");
+    assert!(
+        checked_arrays >= 2,
+        "expected at least source_ids and derived_from array schemas (found {})",
+        checked_arrays
+    );
 
     // 2. Seed one source + base fact A-0001, then save derived fact A-0002 with derived_from ONLY (no quote, no source_ids)!
     let (s_err, s_txt) = agent.call_tool(

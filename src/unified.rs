@@ -35,9 +35,14 @@ use crate::engine::world::{
 use crate::enterprise::{AuditEntry, AuthPrincipal};
 use crate::hash::ContentHash;
 use crate::json::Json;
+use crate::memory::{
+    promote_in_single_harness, recall_single_tree, store_id_from_seed, MemoryClaimInput,
+    MemoryError, MemoryMeta, MountInfo, PromoteReport, RecallRequest, RecallResult,
+};
 use crate::model::{
-    Assertion, Clearance, CommitLane, Confidentiality, Label, RecheckVerdict, ResolvedSourceRef,
-    Role, SourceArtifact, SourceRef, SourceType, Status, TriState, Value, WatchSpec,
+    Assertion, ClaimState, Clearance, CommitLane, Confidentiality, Label, MountAccess,
+    RecheckVerdict, ResolvedSourceRef, Role, ScopeKind, SourceArtifact, SourceRef, SourceType,
+    Status, TriState, Value, WatchSpec,
 };
 use crate::relational::{
     ConcurrentRelationalDB, GroupCommitHandle, MetricsSnapshot, OccError, RelationalDB,
@@ -305,7 +310,52 @@ impl WitnessHarness {
         role: Role,
         author: &str,
     ) -> Result<Assertion, CommitError> {
-        let tx_time_ms = now_ms();
+        self.assert_fact_with_memory_at(input, MemoryMeta::default(), role, author, now_ms())
+    }
+
+    /// Commit an epistemic assertion with first-class Memory-State metadata (`claim_state`,
+    /// `memory_scope`, `memory_tier`, `ttl_ms`, `half_life_ms`, `last_verified_ms`).
+    pub fn assert_fact_with_memory(
+        &self,
+        input: ProposalInput,
+        meta: MemoryMeta,
+        role: Role,
+        author: &str,
+    ) -> Result<Assertion, CommitError> {
+        self.assert_fact_with_memory_at(input, meta, role, author, now_ms())
+    }
+
+    /// Commit a high-level `MemoryClaimInput` directly into the native Memory-State Engine.
+    pub fn commit_memory_claim(
+        &self,
+        input: MemoryClaimInput,
+        role: Role,
+        author: &str,
+    ) -> Result<Assertion, CommitError> {
+        let (prop, meta) = input.into_proposal_and_meta();
+        self.assert_fact_with_memory_at(prop, meta, role, author, now_ms())
+    }
+
+    /// Commit a `MemoryClaimInput` at an explicit `tx_time_ms` (for deterministic time/decay tests).
+    pub fn commit_memory_claim_at(
+        &self,
+        input: MemoryClaimInput,
+        role: Role,
+        author: &str,
+        tx_time_ms: u64,
+    ) -> Result<Assertion, CommitError> {
+        let (prop, meta) = input.into_proposal_and_meta();
+        self.assert_fact_with_memory_at(prop, meta, role, author, tx_time_ms)
+    }
+
+    pub fn assert_fact_with_memory_at(
+        &self,
+        input: ProposalInput,
+        meta: MemoryMeta,
+        role: Role,
+        author: &str,
+        tx_time_ms: u64,
+    ) -> Result<Assertion, CommitError> {
         let mut guard = self.db.write().map_err(CommitError::Storage)?;
         let _wlock = guard
             .store_mut()
@@ -340,6 +390,37 @@ impl WitnessHarness {
         let mut assertion = build_assertion(id.clone(), input, status, author.to_string(), tx_time_ms);
         assertion.clause_anchor =
             compute_clause_anchor_for_assertion(&tree, guard.store().repo().cas(), &assertion);
+
+        // Apply first-class Memory-State Engine metadata cleanly when supplied.
+        let has_mem_meta = meta.claim_state.is_some()
+            || meta.scope.is_some()
+            || meta.tier.is_some()
+            || meta.ttl_ms.is_some()
+            || meta.half_life_ms.is_some();
+        if has_mem_meta {
+            assertion.memory_scope = meta.scope;
+            assertion.memory_tier = meta.tier;
+            assertion.ttl_ms = meta.ttl_ms;
+            assertion.half_life_ms = meta.half_life_ms;
+            let resolved_state = match meta.claim_state {
+                Some(cs) => cs,
+                None => {
+                    if status == Status::Proposed
+                        || (!assertion.derived_from.is_empty()
+                            && assertion.grounding.quote_text().is_none())
+                    {
+                        ClaimState::Inferred
+                    } else {
+                        ClaimState::Verified
+                    }
+                }
+            };
+            assertion.claim_state = Some(resolved_state);
+            if resolved_state == ClaimState::Verified && status == Status::InEffect {
+                assertion.last_verified_ms = Some(tx_time_ms);
+            }
+        }
+
         let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
 
         let mut edits = BTreeMap::new();
@@ -367,6 +448,54 @@ impl WitnessHarness {
             )
             .map_err(CommitError::Storage)?;
         Ok(assertion)
+    }
+
+    /// Native token-budgeted recall (`recall` / `FIT <N> TOKENS`) on this harness's active branch!
+    /// Also resolves in-DB layered `memory_scope` priority (`session > agent > subproject > project > global`).
+    pub fn recall(&self, req: &RecallRequest) -> Result<RecallResult, MemoryError> {
+        let mut guard = self.db.write().map_err(MemoryError::Storage)?;
+        let _rlock = guard
+            .store_mut()
+            .repo_mut()
+            .acquire_read_lock()
+            .map_err(MemoryError::Storage)?;
+        let branch = self.session.branch.clone();
+        let tree = guard
+            .store_mut()
+            .branch_tree_checkpointed(&branch)
+            .map_err(MemoryError::Storage)?;
+        let seed = guard.store().repo().prolly_config().hash_seed;
+        let store_id = store_id_from_seed(seed);
+        let db_path = guard
+            .store()
+            .repo()
+            .root_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "memory://local".to_string());
+        let cas = guard.store().repo().cas().clone();
+        drop(guard);
+        let info = MountInfo {
+            id: "local".to_string(),
+            label: "local".to_string(),
+            scope: ScopeKind::Project,
+            access: MountAccess::ReadWrite,
+            branch,
+            db_path,
+            store_id,
+            priority: ScopeKind::Project.priority(),
+        };
+        recall_single_tree(&tree, &cas, info, req)
+    }
+
+    /// Promote a verified claim upward to a broader scope inside this WitnessDB store.
+    pub fn promote_claim(
+        &self,
+        claim_id: &str,
+        target_scope: ScopeKind,
+        role: Role,
+        author: &str,
+    ) -> Result<PromoteReport, MemoryError> {
+        promote_in_single_harness(self, claim_id, target_scope, role, author)
     }
 
     /// Record a symmetric conflict edge (`idx/conf/*`) between two assertions and propagate causal taint.
@@ -406,6 +535,8 @@ impl WitnessHarness {
         if !b.conflicts_with.contains(&a.id) {
             b.conflicts_with.push(a.id.clone());
         }
+        a.claim_state = Some(ClaimState::Disputed);
+        b.claim_state = Some(ClaimState::Disputed);
 
         let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
         let mut edits = BTreeMap::new();
@@ -461,6 +592,8 @@ impl WitnessHarness {
             .ok_or_else(|| CommitError::NotFound(new_id.to_string()))?;
         validate_maintainer_replacement(&old, &new, role)?;
         old.status = Status::Replaced;
+        old.claim_state = Some(ClaimState::Superseded);
+        let cleared_recheck = old.needs_recheck.take().is_some();
         if !old.replaced_by.contains(&new.id) {
             old.replaced_by.push(new.id.clone());
         }
@@ -470,6 +603,9 @@ impl WitnessHarness {
 
         let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
         let mut edits = BTreeMap::new();
+        if cleared_recheck {
+            edits.insert(format!("idx/recheck/{}", old.id).into_bytes(), None);
+        }
         put_assertion_with_indexes(&mut edits, &old, &key_specs);
         put_assertion_with_indexes(&mut edits, &new, &key_specs);
         let taint = propagate_taint(&tree, &old.id, &format!("replaced by {}", new.id), &mut edits)
@@ -584,11 +720,21 @@ impl WitnessHarness {
     /// mutating canonical truth until a Reviewer accepts it.
     pub fn propose_fact(
         &self,
+        input: ProposalInput,
+        author: &str,
+    ) -> Result<Assertion, CommitError> {
+        self.propose_fact_with_memory(input, MemoryMeta::default(), author)
+    }
+
+    /// Safely propose a Lane 2 fact with optional native Memory-State metadata (`scope`, `tier`, `ttl_ms`, `half_life_ms`).
+    pub fn propose_fact_with_memory(
+        &self,
         mut input: ProposalInput,
+        meta: MemoryMeta,
         author: &str,
     ) -> Result<Assertion, CommitError> {
         input.lane = CommitLane::Lane2Governed;
-        let a = self.assert_fact(input, Role::Contributor, author)?;
+        let a = self.assert_fact_with_memory(input, meta, Role::Contributor, author)?;
         self.db.audit_log().record(
             author,
             Role::Contributor,
@@ -641,6 +787,15 @@ impl WitnessHarness {
         validate_reviewer_accept(&tree, &a, role, a.approval_id.as_deref(), now_ms())?;
 
         a.status = Status::InEffect;
+        let accepted_now = now_ms();
+        a.last_verified_ms = Some(accepted_now);
+        a.claim_state = Some(
+            if a.grounding.quote_text().is_some() || a.lane == CommitLane::Lane0Axiomatic {
+                ClaimState::Verified
+            } else {
+                ClaimState::Inferred
+            },
+        );
         let today = "2026-12-28".to_string();
         a.hedged = if hedged {
             TriState::AttestedTrue {
@@ -725,10 +880,15 @@ impl WitnessHarness {
             .map_err(CommitError::Storage)?
             .ok_or_else(|| CommitError::NotFound(assertion_id.to_string()))?;
         a.status = Status::Rejected;
+        a.claim_state = Some(ClaimState::Superseded);
+        let cleared_recheck = a.needs_recheck.take().is_some();
         a.reject_reason = Some(reason.to_string());
 
         let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
         let mut edits = BTreeMap::new();
+        if cleared_recheck {
+            edits.insert(format!("idx/recheck/{}", a.id).into_bytes(), None);
+        }
         put_assertion_with_indexes(&mut edits, &a, &key_specs);
         let _ = propagate_taint(&tree, &a.id, &format!("rejected: {}", reason), &mut edits)
             .map_err(CommitError::Storage)?;

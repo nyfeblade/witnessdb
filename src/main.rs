@@ -18,7 +18,8 @@ use witnessdb::git_sync::{
     install_git_hooks, sync_from_git, uninstall_git_hooks, GitSyncOptions,
 };
 use witnessdb::mcp::{run_mcp_stdio_with_policy, McpPolicy};
-use witnessdb::model::{Role, Value};
+use witnessdb::memory::{RecallRequest, ScopeMountSpec, ScopeMountStack};
+use witnessdb::model::{Role, ScopeKind, Value};
 use witnessdb::pgwire::PgWireServer;
 use witnessdb::query::execute_wql;
 use witnessdb::relational::{ConcurrentRelationalDB, SessionState};
@@ -48,6 +49,12 @@ fn run() -> Result<(), String> {
     let mut branch_name: Option<String> = None;
     let mut role_arg: Option<String> = None;
     let mut witness_bin: Option<PathBuf> = None;
+    let mut mount_specs: Vec<String> = Vec::new();
+    let mut fit_tokens: usize = 1200;
+    let mut hop_depth: usize = 1;
+    let mut scope_filters: Vec<String> = Vec::new();
+    let mut as_of_ms: Option<u64> = None;
+    let mut include_shadowed = false;
     let mut dry_run = false;
     let mut quiet = false;
     let mut json_mode = false;
@@ -96,6 +103,44 @@ fn run() -> Result<(), String> {
                 let p = args.get(i).ok_or("--bin requires a witness binary path")?;
                 witness_bin = Some(PathBuf::from(p));
             }
+            "--mount" | "-m" => {
+                i += 1;
+                let m = args
+                    .get(i)
+                    .ok_or("--mount requires <scope>:<R|RW>:<path> or <scope>:<R|RW>:<label>:<path>[:<branch>]")?;
+                mount_specs.push(m.to_string());
+            }
+            "--fit" | "--tokens" | "--budget" => {
+                i += 1;
+                let n = args.get(i).ok_or("--fit requires a token budget integer")?;
+                fit_tokens = n
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --fit token budget '{}'", n))?
+                    .max(1);
+            }
+            "--hops" => {
+                i += 1;
+                let n = args.get(i).ok_or("--hops requires a non-negative integer")?;
+                hop_depth = n
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --hops '{}'", n))?;
+            }
+            "--scope" | "--scopes" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--scope requires a scope list")?;
+                for s in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                    scope_filters.push(s.to_string());
+                }
+            }
+            "--as-of-ms" => {
+                i += 1;
+                let n = args.get(i).ok_or("--as-of-ms requires epoch milliseconds")?;
+                as_of_ms = Some(
+                    n.parse::<u64>()
+                        .map_err(|_| format!("invalid --as-of-ms '{}'", n))?,
+                );
+            }
+            "--include-shadowed" => include_shadowed = true,
             "--dry-run" => dry_run = true,
             "--quiet" | "-q" => quiet = true,
             "--json" => json_mode = true,
@@ -205,6 +250,103 @@ fn run() -> Result<(), String> {
                     }
                     Err(e) => eprintln!("ERR: {}", e),
                 }
+            }
+            Ok(())
+        }
+        "recall" => {
+            let query = positional[1..].join(" ");
+            let mut filter_scopes = Vec::new();
+            for s in &scope_filters {
+                filter_scopes.push(ScopeKind::parse(s)?);
+            }
+            let mut req = RecallRequest::new(query, fit_tokens)
+                .with_hop_depth(hop_depth)
+                .with_scopes(filter_scopes);
+            req.include_shadowed = include_shadowed;
+            req.as_of_ms = as_of_ms;
+
+            let res = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                stack.recall(&req).map_err(|e| e.to_string())?
+            } else {
+                let harness = match db_path {
+                    Some(p) => WitnessHarness::open_disk(p)?,
+                    None => WitnessHarness::in_memory()?,
+                };
+                harness.recall(&req).map_err(|e| e.to_string())?
+            };
+
+            if json_mode {
+                println!("{}", res.to_json().to_pretty_string());
+            } else {
+                println!(
+                    "RECALL query={:?} tokens={}/{} truncated={} pinned={} claims={} edges={} warnings={} ({} us)",
+                    res.query,
+                    res.tokens_used,
+                    res.token_budget,
+                    res.truncated,
+                    res.pinned_rules.len(),
+                    res.claims.len(),
+                    res.edges.len(),
+                    res.warnings.len(),
+                    res.elapsed_us
+                );
+                if !res.packed_context.is_empty() {
+                    println!("{}", res.packed_context);
+                }
+            }
+            Ok(())
+        }
+        "promote" => {
+            let claim_id = positional
+                .get(1)
+                .ok_or("promote requires <claim_id> --to <target_scope_or_mount>")?
+                .clone();
+            let target = to_rev
+                .or_else(|| positional.get(2).cloned())
+                .ok_or("promote requires --to <target_scope_or_mount>")?;
+            let role = match role_arg {
+                Some(ref r) => Role::parse(r)?,
+                None => Role::Reviewer,
+            };
+            let rep = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                stack
+                    .promote(from_rev.as_deref(), &claim_id, &target, role, "cli-reviewer")
+                    .map_err(|e| e.to_string())?
+            } else {
+                let scope = ScopeKind::parse(&target)?;
+                let harness = match db_path {
+                    Some(p) => WitnessHarness::open_disk(p)?,
+                    None => WitnessHarness::in_memory()?,
+                };
+                harness
+                    .promote_claim(&claim_id, scope, role, "cli-reviewer")
+                    .map_err(|e| e.to_string())?
+            };
+            if json_mode {
+                println!("{}", rep.to_json().to_pretty_string());
+            } else {
+                println!(
+                    "PROMOTED {}:{} ({}) -> {}:{} ({}) [tier={}, state={}, copied_sources={}]",
+                    rep.source_mount,
+                    rep.source_claim_id,
+                    rep.source_scope.as_str(),
+                    rep.target_mount,
+                    rep.target_claim_id,
+                    rep.target_scope.as_str(),
+                    rep.upgraded_tier.as_str(),
+                    rep.claim_state.as_str(),
+                    rep.copied_sources.len()
+                );
             }
             Ok(())
         }
@@ -568,6 +710,10 @@ fn print_usage() {
     println!("                                              Read-only Git listener: auto-fires SUPERSEDE SOURCE on changed tracked files (alias: sync)");
     println!("  witness [--db <dir>] install-git-hook [--repo <git>]   Install opt-in non-blocking post-commit & post-merge hooks");
     println!("  witness uninstall-git-hook [--repo <git>]              Remove opt-in WitnessDB Git hook blocks cleanly");
+    println!("  witness [--db <dir>] [--mount <scope>:<R|RW>:<label>:<dir>[:<branch>]]... [--fit <N>] [--hops <H>] [--json] recall <query>");
+    println!("                                              Token-budgeted Memory-State recall with layered scope resolution");
+    println!("  witness [--db <dir>] [--mount ...] [--role reviewer] [--json] promote <claim_id> --to <scope_or_mount> [--from <mount>]");
+    println!("                                              Promote a verified claim upward to a broader writable scope");
     println!("  witness [--db <dir>] [--role contributor|reviewer|maintainer|owner] mcp");
     println!("                                              Run JSON-RPC 2.0 MCP server over stdio (default role: contributor; cross-process locked)");
 }

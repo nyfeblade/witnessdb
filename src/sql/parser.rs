@@ -294,12 +294,20 @@ impl Parser {
                 let (entity, attribute) = self.parse_entity_attr()?;
                 self.expect_tok(SqlTok::Eq)?;
                 let value = self.parse_scalar_literal()?;
+                let mut claim = None;
                 let mut source_ref = None;
                 let mut quote = None;
                 let mut derived_from = Vec::new();
                 let mut lane = 2u8;
+                let mut scope = None;
+                let mut tier = None;
+                let mut ttl_ms = None;
+                let mut half_life_ms = None;
+                let mut claim_state = None;
                 loop {
-                    if self.eat_kw("SOURCE") {
+                    if self.eat_kw("CLAIM") {
+                        claim = Some(self.expect_string()?);
+                    } else if self.eat_kw("SOURCE") {
                         source_ref = Some(self.expect_string()?);
                     } else if self.eat_kw("QUOTE") {
                         quote = Some(self.expect_string()?);
@@ -307,6 +315,16 @@ impl Parser {
                         derived_from.push(self.expect_string()?);
                     } else if self.eat_kw("LANE") {
                         lane = self.parse_i64()?.clamp(0, 2) as u8;
+                    } else if self.eat_kw("SCOPE") {
+                        scope = Some(self.expect_string()?);
+                    } else if self.eat_kw("TIER") {
+                        tier = Some(self.expect_string()?);
+                    } else if self.eat_kw("TTL") || self.eat_kw("TTL_MS") {
+                        ttl_ms = Some(self.parse_i64()?.max(0) as u64);
+                    } else if self.eat_kw("HALF_LIFE") || self.eat_kw("HALF_LIFE_MS") {
+                        half_life_ms = Some(self.parse_i64()?.max(0) as u64);
+                    } else if self.eat_kw("STATE") {
+                        claim_state = Some(self.expect_string()?);
                     } else {
                         break;
                     }
@@ -315,10 +333,87 @@ impl Parser {
                     entity,
                     attribute,
                     value,
+                    claim,
                     source_ref,
                     quote,
                     derived_from,
                     lane,
+                    scope,
+                    tier,
+                    ttl_ms,
+                    half_life_ms,
+                    claim_state,
+                })
+            }
+            "RECALL" => {
+                self.next();
+                let query = self.expect_string()?;
+                let mut scopes = Vec::new();
+                let mut mounts = Vec::new();
+                let mut hop_depth = 1usize;
+                let mut token_budget = 1200usize;
+                let mut as_of_ms = None;
+                let mut include_shadowed = false;
+                loop {
+                    if self.eat_kw("SCOPES") || self.eat_kw("SCOPE") {
+                        let raw = self.expect_string()?;
+                        for s in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                            scopes.push(s.to_string());
+                        }
+                    } else if self.eat_kw("MOUNTS") || self.eat_kw("MOUNT") {
+                        let raw = self.expect_string()?;
+                        for m in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                            mounts.push(m.to_string());
+                        }
+                    } else if self.eat_kw("HOPS") || self.eat_kw("MAX_HOPS") {
+                        hop_depth = self.parse_i64()?.max(0) as usize;
+                    } else if self.eat_kw("FIT") || self.eat_kw("BUDGET") {
+                        token_budget = self.parse_i64()?.max(1) as usize;
+                        let _ = self.eat_kw("TOKENS");
+                    } else if self.eat_kw("AS_OF_MS") {
+                        as_of_ms = Some(self.parse_i64()?.max(0) as u64);
+                    } else if self.eat_kw("INCLUDE") {
+                        let _ = self.eat_kw("SHADOWED");
+                        include_shadowed = true;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(SqlStmt::Recall {
+                    query,
+                    scopes,
+                    mounts,
+                    hop_depth,
+                    token_budget,
+                    as_of_ms,
+                    include_shadowed,
+                })
+            }
+            "PROMOTE" => {
+                self.next();
+                let _ = self.eat_kw("CLAIM");
+                let claim_id = self.parse_branch_name()?;
+                self.expect_kw("TO")?;
+                let target_scope = self.expect_string()?;
+                let mut from_mount = None;
+                let mut mounts = Vec::new();
+                loop {
+                    if self.eat_kw("FROM") {
+                        from_mount = Some(self.expect_string()?);
+                    } else if self.eat_kw("MOUNTS") || self.eat_kw("MOUNT") {
+                        let raw = self.expect_string()?;
+                        for m in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                            mounts.push(m.to_string());
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Ok(SqlStmt::PromoteClaim {
+                    claim_id,
+                    target_scope,
+                    from_mount,
+                    mounts,
                 })
             }
             "ACCEPT" => {

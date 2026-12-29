@@ -817,3 +817,160 @@ impl Warning {
         }
     }
 }
+
+/// First-class epistemic state for a Memory-State Engine claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClaimState {
+    Verified,
+    Inferred,
+    Disputed,
+    Stale,
+    Superseded,
+}
+
+impl ClaimState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClaimState::Verified => "verified",
+            ClaimState::Inferred => "inferred",
+            ClaimState::Disputed => "disputed",
+            ClaimState::Stale => "stale",
+            ClaimState::Superseded => "superseded",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "verified" => Ok(ClaimState::Verified),
+            "inferred" => Ok(ClaimState::Inferred),
+            "disputed" => Ok(ClaimState::Disputed),
+            "stale" => Ok(ClaimState::Stale),
+            "superseded" => Ok(ClaimState::Superseded),
+            other => Err(format!(
+                "unknown claim_state '{}': expected verified, inferred, disputed, stale, or superseded",
+                other
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}
+
+/// Retention & ranking tier for memory claims (controls decay and pinned packing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemoryTier {
+    Pinned,
+    Durable,
+    SessionScratch,
+}
+
+impl MemoryTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemoryTier::Pinned => "pinned",
+            MemoryTier::Durable => "durable",
+            MemoryTier::SessionScratch => "session_scratch",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pinned" | "pin" => Ok(MemoryTier::Pinned),
+            "durable" | "normal" => Ok(MemoryTier::Durable),
+            "session_scratch" | "scratch" | "ephemeral" => Ok(MemoryTier::SessionScratch),
+            other => Err(format!(
+                "unknown memory tier '{}': expected pinned, durable, or session_scratch",
+                other
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}
+
+/// Layered scope priority hierarchy (lowest priority = Global, highest priority = Session).
+/// Higher-priority scopes override lower-priority scopes on `(entity, attribute)` without
+/// mutating lower-priority databases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScopeKind {
+    Global = 0,
+    Project = 1,
+    Subproject = 2,
+    Agent = 3,
+    Session = 4,
+}
+
+impl ScopeKind {
+    pub fn priority(&self) -> u8 {
+        *self as u8
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScopeKind::Global => "global",
+            ScopeKind::Project => "project",
+            ScopeKind::Subproject => "subproject",
+            ScopeKind::Agent => "agent",
+            ScopeKind::Session => "session",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let lower = s.trim().to_ascii_lowercase();
+        let head = lower.split(':').next().unwrap_or(&lower);
+        match head {
+            "global" => Ok(ScopeKind::Global),
+            "project" => Ok(ScopeKind::Project),
+            "subproject" => Ok(ScopeKind::Subproject),
+            "agent" => Ok(ScopeKind::Agent),
+            "session" => Ok(ScopeKind::Session),
+            other => Err(format!(
+                "unknown scope '{}': expected global, project, subproject, agent, or session",
+                other
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}
+
+/// Explicit read-only (`R`) vs read-write (`RW`) mount access permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MountAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl MountAccess {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MountAccess::ReadOnly => "R",
+            MountAccess::ReadWrite => "RW",
+        }
+    }
+
+    pub fn is_writable(&self) -> bool {
+        matches!(self, MountAccess::ReadWrite)
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "R" | "RO" | "READ" | "READONLY" | "READ_ONLY" => Ok(MountAccess::ReadOnly),
+            "RW" | "W" | "WRITE" | "READWRITE" | "READ_WRITE" => Ok(MountAccess::ReadWrite),
+            other => Err(format!(
+                "unknown mount access '{}': expected R or RW",
+                other
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}

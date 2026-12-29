@@ -28,10 +28,15 @@ use crate::engine::resolver::{
 use crate::engine::semiring::{aggregate_semiring, AggOp, SemiringAggregate};
 use crate::hash::ContentHash;
 use crate::json::Json;
+use crate::memory::{
+    recall_single_tree, store_id_from_seed, MemoryError, MemoryMeta, MountInfo, PromoteReport,
+    RecallRequest, RecallResult,
+};
 use crate::model::{
-    ApprovalRecord, Assertion, CompletenessWitness, Confidentiality, GapEvent, KeySpec,
-    MergePolicy, PrecedenceRule, Procedure, Role, SourceArtifact, SourceRef, SourceType, Status,
-    TriState, Value, WatchEvent, WatchSpec,
+    ApprovalRecord, Assertion, ClaimState, CommitLane, CompletenessWitness, Confidentiality,
+    EvidenceGrounding, GapEvent, KeySpec, MemoryTier, MergePolicy, MountAccess, Polarity,
+    PrecedenceRule, Procedure, Provenance, Role, ScopeKind, SourceArtifact, SourceRef, SourceType,
+    Status, TriState, ValidWindow, Value, WatchEvent, WatchSpec,
 };
 use crate::storage::repo::now_ms;
 use crate::storage::{Commit, DeltaBundle, DiffEntry, ProllyTree, Repo};
@@ -82,6 +87,165 @@ impl WitnessDB {
 
     pub fn current_tree(&self) -> Result<ProllyTree, String> {
         self.repo.tree_for_branch(self.repo.current_branch())
+    }
+
+    /// Native token-budgeted recall (`recall` / `FIT <N> TOKENS`) directly on `WitnessDB`.
+    pub fn recall(&mut self, req: &RecallRequest) -> Result<RecallResult, MemoryError> {
+        let _rlock = self.repo.acquire_read_lock().map_err(MemoryError::Storage)?;
+        let tree = self.current_tree().map_err(MemoryError::Storage)?;
+        let seed = self.repo.prolly_config().hash_seed;
+        let store_id = store_id_from_seed(seed);
+        let db_path = self
+            .repo
+            .root_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "memory://local".to_string());
+        let info = MountInfo {
+            id: "local".to_string(),
+            label: "local".to_string(),
+            scope: ScopeKind::Project,
+            access: MountAccess::ReadWrite,
+            branch: self.current_branch().to_string(),
+            db_path,
+            store_id,
+            priority: ScopeKind::Project.priority(),
+        };
+        recall_single_tree(&tree, self.repo.cas(), info, req)
+    }
+
+    /// Promote a verified claim upward to a broader scope inside this `WitnessDB` store.
+    pub fn promote_claim(
+        &mut self,
+        claim_id: &str,
+        target_scope: ScopeKind,
+        role: Role,
+        author: &str,
+    ) -> Result<PromoteReport, MemoryError> {
+        if !matches!(role, Role::Reviewer | Role::Maintainer | Role::Owner | Role::System) {
+            return Err(MemoryError::Commit(CommitError::RoleViolation {
+                role,
+                action: "promote claim".to_string(),
+                detail: "Contributor cannot promote claims upward (requires Reviewer/Maintainer/Owner)"
+                    .to_string(),
+            }));
+        }
+        let ts = now_ms();
+        let src_assertion = {
+            let _rlock = self.repo.acquire_read_lock().map_err(MemoryError::Storage)?;
+            let tree = self.current_tree().map_err(MemoryError::Storage)?;
+            load_assertion(&tree, claim_id)
+                .map_err(MemoryError::Storage)?
+                .ok_or_else(|| MemoryError::NotFound(format!("claim '{}' not found", claim_id)))?
+        };
+        let src_scope_str = src_assertion
+            .memory_scope
+            .clone()
+            .unwrap_or_else(|| "session".to_string());
+        let src_scope = ScopeKind::parse(&src_scope_str).unwrap_or(ScopeKind::Session);
+        if target_scope.priority() >= src_scope.priority() {
+            return Err(MemoryError::InvalidPromotionDirection {
+                from_scope: src_scope,
+                to_scope: target_scope,
+            });
+        }
+        let state = src_assertion.effective_claim_state(ts);
+        if state != ClaimState::Verified {
+            return Err(MemoryError::NotVerifiedForPromotion {
+                claim_id: claim_id.to_string(),
+                state,
+            });
+        }
+        let upgraded_tier = match src_assertion.effective_tier() {
+            MemoryTier::Pinned => MemoryTier::Pinned,
+            MemoryTier::Durable | MemoryTier::SessionScratch => MemoryTier::Durable,
+        };
+        let mut props = src_assertion.properties.clone();
+        props.insert(
+            "promoted_from_scope".to_string(),
+            Value::Str(src_scope.as_str().to_string()),
+        );
+        props.insert(
+            "promoted_from_claim".to_string(),
+            Value::Str(src_assertion.id.clone()),
+        );
+        let quote = src_assertion.grounding.quote_text().map(|q| q.to_string());
+        let has_quote = quote.as_deref().map(|q| !q.trim().is_empty()).unwrap_or(false);
+        let lane = if has_quote && !src_assertion.source_ids.is_empty() {
+            CommitLane::Lane1Autonomous
+        } else {
+            CommitLane::Lane0Axiomatic
+        };
+        let grounding = if let Some(q) = quote {
+            EvidenceGrounding::FullQuote {
+                quote: q,
+                source_line: format!("Source: {:?}", src_assertion.source_ids),
+            }
+        } else {
+            EvidenceGrounding::Axiomatic {
+                event_ref: format!("promote:{}", src_assertion.id),
+            }
+        };
+        let commit_role = if lane == CommitLane::Lane0Axiomatic {
+            Role::Owner
+        } else {
+            role
+        };
+        let prop = ProposalInput {
+            entity: src_assertion.entity.clone(),
+            attribute: src_assertion.attribute.clone(),
+            value: src_assertion.value.clone(),
+            polarity: Polarity::Positive,
+            claim: src_assertion.claim.clone(),
+            particulars: src_assertion.particulars.clone(),
+            kind: "memory".to_string(),
+            provenance: if has_quote {
+                Provenance::Recorded
+            } else {
+                Provenance::Axiomatic
+            },
+            grounding,
+            source_ids: src_assertion.source_ids.clone(),
+            source_date: src_assertion.clocks.source_date.clone(),
+            source_timestamp: src_assertion.source_timestamp.clone(),
+            feature_version: src_assertion.feature_version.clone(),
+            valid_window: ValidWindow::default(),
+            properties: props,
+            key_spec: src_assertion.key_spec.clone(),
+            derived_from: src_assertion.derived_from.clone(),
+            confidentiality: src_assertion.confidentiality.clone(),
+            lane,
+            hedged: TriState::AttestedFalse {
+                by: author.to_string(),
+                at: "promote".to_string(),
+            },
+            approval_id: None,
+        };
+        let meta = MemoryMeta {
+            claim_state: Some(ClaimState::Verified),
+            scope: Some(target_scope.as_str().to_string()),
+            tier: Some(upgraded_tier),
+            ttl_ms: None,
+            half_life_ms: None,
+        };
+        let promoted = self.commit_assertion_with_memory_at(prop, meta, commit_role, author, ts)?;
+        let _ = self.maintain_replace(&src_assertion.id, &promoted.id, Role::Owner, author)?;
+        let clause_hash = promoted
+            .clause_anchor
+            .as_ref()
+            .map(|ca| ca.clause_hash.to_hex());
+        Ok(PromoteReport {
+            source_mount: src_scope_str,
+            source_scope: src_scope,
+            source_claim_id: src_assertion.id,
+            target_mount: target_scope.as_str().to_string(),
+            target_scope,
+            target_claim_id: promoted.id,
+            copied_sources: Vec::new(),
+            upgraded_tier,
+            claim_state: ClaimState::Verified,
+            clause_hash,
+            last_verified_ms: promoted.last_verified_ms.unwrap_or(ts),
+        })
     }
 
     pub fn tree_for_branch(&self, branch: &str) -> Result<ProllyTree, String> {
@@ -579,12 +743,33 @@ impl WitnessDB {
         role: Role,
         author: &str,
     ) -> Result<Assertion, CommitError> {
-        self.commit_assertion_at(input, role, author, now_ms())
+        self.commit_assertion_with_memory_at(input, MemoryMeta::default(), role, author, now_ms())
     }
 
     pub fn commit_assertion_at(
         &mut self,
         input: ProposalInput,
+        role: Role,
+        author: &str,
+        tx_time_ms: u64,
+    ) -> Result<Assertion, CommitError> {
+        self.commit_assertion_with_memory_at(input, MemoryMeta::default(), role, author, tx_time_ms)
+    }
+
+    pub fn commit_assertion_with_memory(
+        &mut self,
+        input: ProposalInput,
+        meta: MemoryMeta,
+        role: Role,
+        author: &str,
+    ) -> Result<Assertion, CommitError> {
+        self.commit_assertion_with_memory_at(input, meta, role, author, now_ms())
+    }
+
+    pub fn commit_assertion_with_memory_at(
+        &mut self,
+        input: ProposalInput,
+        meta: MemoryMeta,
         role: Role,
         author: &str,
         tx_time_ms: u64,
@@ -596,6 +781,34 @@ impl WitnessDB {
         let mut assertion = build_assertion(id.clone(), input, status, author.to_string(), tx_time_ms);
         assertion.clause_anchor =
             compute_clause_anchor_for_assertion(&tree, self.repo.cas(), &assertion);
+        let has_mem_meta = meta.claim_state.is_some()
+            || meta.scope.is_some()
+            || meta.tier.is_some()
+            || meta.ttl_ms.is_some()
+            || meta.half_life_ms.is_some();
+        if has_mem_meta {
+            assertion.memory_scope = meta.scope;
+            assertion.memory_tier = meta.tier;
+            assertion.ttl_ms = meta.ttl_ms;
+            assertion.half_life_ms = meta.half_life_ms;
+            let resolved_state = match meta.claim_state {
+                Some(cs) => cs,
+                None => {
+                    if status == Status::Proposed
+                        || (!assertion.derived_from.is_empty()
+                            && assertion.grounding.quote_text().is_none())
+                    {
+                        ClaimState::Inferred
+                    } else {
+                        ClaimState::Verified
+                    }
+                }
+            };
+            assertion.claim_state = Some(resolved_state);
+            if resolved_state == ClaimState::Verified && status == Status::InEffect {
+                assertion.last_verified_ms = Some(tx_time_ms);
+            }
+        }
         let key_specs = load_key_specs(&tree)?;
 
         let mut edits = BTreeMap::new();

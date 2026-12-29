@@ -244,6 +244,10 @@ impl Repo {
         &self.cas
     }
 
+    pub fn root_dir(&self) -> Option<&Path> {
+        self.root_dir.as_deref()
+    }
+
     /// Acquire a cross-process exclusive file lock (`LOCK_EX`) on `<db_dir>/LOCK`.
     /// Returns `Ok(None)` for in-memory repositories.
     pub fn lock_exclusive(&self) -> Result<Option<DbFileLock>, String> {

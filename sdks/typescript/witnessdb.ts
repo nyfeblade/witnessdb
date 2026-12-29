@@ -20,6 +20,112 @@ export interface QueryResult {
 
 export type RowDict = Record<string, string | null>;
 
+export type ClaimState = "verified" | "inferred" | "disputed" | "stale" | "superseded";
+export type MemoryTier = "pinned" | "durable" | "session_scratch";
+export type ScopeKind = "global" | "project" | "subproject" | "agent" | "session";
+
+export interface MountInfo {
+  id: string;
+  label: string;
+  scope: ScopeKind;
+  access: "R" | "RW";
+  branch: string;
+  db_path: string;
+  store_id: string;
+  priority: number;
+}
+
+export interface OverriddenClaimRef {
+  mount_id: string;
+  scope: ScopeKind;
+  owning_db: string;
+  claim_id: string;
+  claim_state: ClaimState;
+  claim: string;
+}
+
+export interface RecalledClaim {
+  id: string;
+  entity: string;
+  attribute: string;
+  value: unknown;
+  claim: string;
+  claim_state: ClaimState;
+  tier: MemoryTier;
+  owning_mount: string;
+  owning_scope: ScopeKind;
+  owning_db: string;
+  owning_store_id: string;
+  owning_branch: string;
+  owning_access: "R" | "RW";
+  overrides_parent: boolean;
+  overridden_claims: OverriddenClaimRef[];
+  created_at_ms: number;
+  last_verified_ms: number | null;
+  ttl_ms: number | null;
+  half_life_ms: number | null;
+  decay_factor: number;
+  score: number;
+  tokens: number;
+  quote: string | null;
+  source_ids: string[];
+  clause_anchor: { source_id: string; clause_text: string; clause_hash: string } | null;
+  needs_recheck: {
+    old_source_id: string;
+    new_source_id: string;
+    old_clause: string;
+    new_clause: string;
+    minimal_diff: string;
+    reason: string;
+  } | null;
+  premise_tainted: string | null;
+}
+
+export interface RecalledEdge {
+  from_id: string;
+  to_id: string;
+  relation: "depends_on" | "supersedes" | "contradicts" | "sourced_from";
+  owning_mount: string;
+  owning_scope: ScopeKind;
+  summary: string;
+  tokens: number;
+}
+
+export interface RecalledWarning {
+  claim_id: string;
+  owning_mount: string;
+  owning_scope: ScopeKind;
+  kind: "needs_recheck" | "premise_tainted" | "disputed" | "ttl_expired";
+  minimal_diff: string | null;
+  message: string;
+  tokens: number;
+}
+
+export interface RecallOptions {
+  tokenBudget?: number;
+  hopDepth?: number;
+  scopes?: ScopeKind[];
+  /** Optional multi-DB layered mount specs (`<scope>:<R|RW>:<label>:<dbPath>[:<branch>]`). */
+  mounts?: string[];
+  asOfMs?: number;
+  includeShadowed?: boolean;
+}
+
+export interface RecallResult {
+  query: string;
+  token_budget: number;
+  tokens_used: number;
+  truncated: boolean;
+  dropped_count: number;
+  elapsed_us: number;
+  mounts: MountInfo[];
+  pinned_rules: RecalledClaim[];
+  claims: RecalledClaim[];
+  edges: RecalledEdge[];
+  warnings: RecalledWarning[];
+  packed_context: string;
+}
+
 export function resultDicts(res: QueryResult): RowDict[] {
   return res.rows.map((row) => {
     const obj: RowDict = {};
@@ -247,14 +353,64 @@ export class WitnessClient {
     entity: string,
     attribute: string,
     value: string | number | boolean | null,
-    opts?: { sourceRef?: string; quote?: string; derivedFrom?: string[]; lane?: 0 | 1 | 2 }
+    opts?: {
+      claim?: string;
+      sourceRef?: string;
+      quote?: string;
+      derivedFrom?: string[];
+      lane?: 0 | 1 | 2;
+      scope?: string;
+      tier?: MemoryTier;
+      ttlMs?: number;
+      halfLifeMs?: number;
+      claimState?: ClaimState;
+    }
   ): Promise<QueryResult> {
     let q = `PROPOSE ${sqlQuote(entity)} ${sqlQuote(attribute)} = ${sqlLit(value)}`;
+    if (opts?.claim) q += ` CLAIM ${sqlQuote(opts.claim)}`;
     if (opts?.sourceRef) q += ` SOURCE ${sqlQuote(opts.sourceRef)}`;
     if (opts?.quote) q += ` QUOTE ${sqlQuote(opts.quote)}`;
     for (const dep of opts?.derivedFrom ?? []) q += ` DERIVED_FROM ${sqlQuote(dep)}`;
     q += ` LANE ${opts?.lane ?? 2}`;
+    if (opts?.scope) q += ` SCOPE ${sqlQuote(opts.scope)}`;
+    if (opts?.tier) q += ` TIER ${sqlQuote(opts.tier)}`;
+    if (opts?.ttlMs !== undefined) q += ` TTL ${Math.max(0, Math.floor(opts.ttlMs))}`;
+    if (opts?.halfLifeMs !== undefined) {
+      q += ` HALF_LIFE ${Math.max(0, Math.floor(opts.halfLifeMs))}`;
+    }
+    if (opts?.claimState) q += ` STATE ${sqlQuote(opts.claimState)}`;
     return (await this.query(q))[0];
+  }
+
+  /**
+   * Native Memory-State Engine token-budgeted recall (`RECALL ... FIT <N> TOKENS`).
+   * Packs pinned rules, active matching claims with scope override info, 1-hop edges,
+   * and stale/disputed warnings strictly within `tokenBudget`.
+   */
+  async recall(query: string, opts?: RecallOptions): Promise<RecallResult> {
+    let q = `RECALL ${sqlQuote(query)}`;
+    if (opts?.scopes?.length) q += ` SCOPES ${sqlQuote(opts.scopes.join(","))}`;
+    if (opts?.mounts?.length) q += ` MOUNTS ${sqlQuote(opts.mounts.join(","))}`;
+    if (opts?.hopDepth !== undefined) q += ` HOPS ${Math.max(0, Math.floor(opts.hopDepth))}`;
+    q += ` FIT ${Math.max(1, Math.floor(opts?.tokenBudget ?? 1200))} TOKENS`;
+    if (opts?.asOfMs !== undefined) q += ` AS_OF_MS ${Math.max(0, Math.floor(opts.asOfMs))}`;
+    if (opts?.includeShadowed) q += ` INCLUDE SHADOWED`;
+    const row = resultDicts((await this.query(q))[0])[0];
+    return JSON.parse(row.recall_json ?? "{}") as RecallResult;
+  }
+
+  /**
+   * Promote a verified claim upward to a broader writable scope (e.g. `session -> project`).
+   */
+  async promoteClaim(
+    claimId: string,
+    targetScope: string,
+    opts?: { fromMount?: string; mounts?: string[] }
+  ): Promise<RowDict> {
+    let q = `PROMOTE CLAIM ${sqlQuote(claimId)} TO ${sqlQuote(targetScope)}`;
+    if (opts?.fromMount) q += ` FROM ${sqlQuote(opts.fromMount)}`;
+    if (opts?.mounts?.length) q += ` MOUNTS ${sqlQuote(opts.mounts.join(","))}`;
+    return resultDicts((await this.query(q))[0])[0];
   }
 
   async showProposals(): Promise<RowDict[]> {

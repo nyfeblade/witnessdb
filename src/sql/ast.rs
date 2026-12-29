@@ -106,10 +106,33 @@ pub enum SqlStmt {
         entity: String,
         attribute: String,
         value: Scalar,
+        claim: Option<String>,
         source_ref: Option<String>,
         quote: Option<String>,
         derived_from: Vec<String>,
         lane: u8,
+        scope: Option<String>,
+        tier: Option<String>,
+        ttl_ms: Option<u64>,
+        half_life_ms: Option<u64>,
+        claim_state: Option<String>,
+    },
+    /// Native Memory-State Engine: token-budgeted recall (`RECALL '...' [SCOPES ...] [MOUNTS ...] [HOPS n] FIT <N> TOKENS`).
+    Recall {
+        query: String,
+        scopes: Vec<String>,
+        mounts: Vec<String>,
+        hop_depth: usize,
+        token_budget: usize,
+        as_of_ms: Option<u64>,
+        include_shadowed: bool,
+    },
+    /// Native Memory-State Engine: explicit upward promotion (`PROMOTE CLAIM '<id>' TO '<scope>'`).
+    PromoteClaim {
+        claim_id: String,
+        target_scope: String,
+        from_mount: Option<String>,
+        mounts: Vec<String>,
     },
     ShowProposals,
     AcceptProposal {

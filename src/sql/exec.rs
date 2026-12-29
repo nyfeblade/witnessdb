@@ -841,10 +841,16 @@ fn exec_one(
             entity,
             attribute,
             value,
+            claim,
             source_ref,
             quote,
             derived_from,
             lane,
+            scope,
+            tier,
+            ttl_ms,
+            half_life_ms,
+            claim_state,
         } => {
             let mut h = crate::unified::WitnessHarness::from_db(db.clone());
             h.session_mut().branch = session.branch.clone();
@@ -889,12 +895,31 @@ fn exec_one(
                     }
                 }
             }
+            let parsed_tier = tier
+                .as_deref()
+                .map(crate::model::MemoryTier::parse)
+                .transpose()
+                .map_err(SqlError::syntax)?;
+            let parsed_state = claim_state
+                .as_deref()
+                .map(crate::model::ClaimState::parse)
+                .transpose()
+                .map_err(SqlError::syntax)?;
+            let mem_meta = crate::memory::MemoryMeta {
+                claim_state: parsed_state,
+                scope,
+                tier: parsed_tier,
+                ttl_ms,
+                half_life_ms,
+            };
+            let claim_text = claim
+                .unwrap_or_else(|| format!("{}.{} = {}", entity, attribute, format_scalar_plain(&value)));
             let input = crate::engine::ProposalInput {
                 entity: entity.clone(),
                 attribute: attribute.clone(),
                 value: mval,
                 polarity: crate::model::Polarity::Positive,
-                claim: format!("{}.{} = {}", entity, attribute, format_scalar_plain(&value)),
+                claim: claim_text,
                 particulars: None,
                 kind: "fact".into(),
                 provenance: prov,
@@ -913,10 +938,10 @@ fn exec_one(
                 approval_id: None,
             };
             let a = if lane == 2 {
-                h.propose_fact(input, &session.principal)
+                h.propose_fact_with_memory(input, mem_meta, &session.principal)
                     .map_err(|e| SqlError::runtime(e.to_string()))?
             } else {
-                h.assert_fact(input, session.role, &session.principal)
+                h.assert_fact_with_memory(input, mem_meta, session.role, &session.principal)
                     .map_err(|e| SqlError::runtime(e.to_string()))?
             };
             Ok(SqlResultSet {
@@ -927,6 +952,134 @@ fn exec_one(
                     Some(a.lane.as_str().into()),
                 ]],
                 command_tag: "PROPOSE".into(),
+            })
+        }
+        SqlStmt::Recall {
+            query,
+            scopes,
+            mounts,
+            hop_depth,
+            token_budget,
+            as_of_ms,
+            include_shadowed,
+        } => {
+            let mut filter_scopes = Vec::new();
+            for s in scopes {
+                filter_scopes.push(crate::model::ScopeKind::parse(&s).map_err(SqlError::syntax)?);
+            }
+            let mut req = crate::memory::RecallRequest::new(query, token_budget)
+                .with_hop_depth(hop_depth)
+                .with_scopes(filter_scopes)
+                .with_clearance(session.clearance.clone());
+            req.include_shadowed = include_shadowed;
+            req.as_of_ms = as_of_ms;
+
+            let res = if !mounts.is_empty() {
+                let mut stack = crate::memory::ScopeMountStack::new();
+                for spec_s in mounts {
+                    let spec = crate::memory::ScopeMountSpec::parse(&spec_s)
+                        .map_err(|e| SqlError::syntax(e.to_string()))?;
+                    stack
+                        .mount_spec(&spec)
+                        .map_err(|e| SqlError::runtime(e.to_string()))?;
+                }
+                stack
+                    .recall(&req)
+                    .map_err(|e| SqlError::runtime(e.to_string()))?
+            } else {
+                let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+                h.session_mut().branch = session.branch.clone();
+                h.session_mut().clearance = session.clearance.clone();
+                h.recall(&req)
+                    .map_err(|e| SqlError::runtime(e.to_string()))?
+            };
+
+            let json_str = res.to_json().to_compact_string();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "tokens_used".into(),
+                    "token_budget".into(),
+                    "truncated".into(),
+                    "pinned_count".into(),
+                    "claim_count".into(),
+                    "edge_count".into(),
+                    "warning_count".into(),
+                    "elapsed_us".into(),
+                    "packed_context".into(),
+                    "recall_json".into(),
+                ],
+                rows: vec![vec![
+                    Some(res.tokens_used.to_string()),
+                    Some(res.token_budget.to_string()),
+                    Some(res.truncated.to_string()),
+                    Some(res.pinned_rules.len().to_string()),
+                    Some(res.claims.len().to_string()),
+                    Some(res.edges.len().to_string()),
+                    Some(res.warnings.len().to_string()),
+                    Some(res.elapsed_us.to_string()),
+                    Some(res.packed_context),
+                    Some(json_str),
+                ]],
+                command_tag: "RECALL 1".into(),
+            })
+        }
+        SqlStmt::PromoteClaim {
+            claim_id,
+            target_scope,
+            from_mount,
+            mounts,
+        } => {
+            let rep = if !mounts.is_empty() {
+                let mut stack = crate::memory::ScopeMountStack::new();
+                for spec_s in mounts {
+                    let spec = crate::memory::ScopeMountSpec::parse(&spec_s)
+                        .map_err(|e| SqlError::syntax(e.to_string()))?;
+                    stack
+                        .mount_spec(&spec)
+                        .map_err(|e| SqlError::runtime(e.to_string()))?;
+                }
+                stack
+                    .promote(
+                        from_mount.as_deref(),
+                        &claim_id,
+                        &target_scope,
+                        session.role,
+                        &session.principal,
+                    )
+                    .map_err(|e| SqlError::runtime(e.to_string()))?
+            } else {
+                let scope =
+                    crate::model::ScopeKind::parse(&target_scope).map_err(SqlError::syntax)?;
+                let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+                h.session_mut().branch = session.branch.clone();
+                h.session_mut().clearance = session.clearance.clone();
+                h.session_mut().principal = session.principal.clone();
+                h.session_mut().role = session.role;
+                h.promote_claim(&claim_id, scope, session.role, &session.principal)
+                    .map_err(|e| SqlError::runtime(e.to_string()))?
+            };
+            Ok(SqlResultSet {
+                columns: vec![
+                    "source_claim_id".into(),
+                    "source_scope".into(),
+                    "target_claim_id".into(),
+                    "target_scope".into(),
+                    "upgraded_tier".into(),
+                    "claim_state".into(),
+                    "clause_hash".into(),
+                    "copied_sources".into(),
+                ],
+                rows: vec![vec![
+                    Some(rep.source_claim_id),
+                    Some(rep.source_scope.as_str().into()),
+                    Some(rep.target_claim_id),
+                    Some(rep.target_scope.as_str().into()),
+                    Some(rep.upgraded_tier.as_str().into()),
+                    Some(rep.claim_state.as_str().into()),
+                    rep.clause_hash,
+                    Some(rep.copied_sources.join(",")),
+                ]],
+                command_tag: "PROMOTE CLAIM".into(),
             })
         }
         SqlStmt::ShowProposals => {

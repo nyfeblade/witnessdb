@@ -6,8 +6,8 @@ use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::lattice::Confidentiality;
 use crate::model::types::{
-    Clock4, CommitLane, EvidenceGrounding, MergePolicy, Polarity, Provenance, SourceType, Status,
-    TriState, Value, Verdict,
+    ClaimState, Clock4, CommitLane, EvidenceGrounding, MemoryTier, MergePolicy, Polarity,
+    Provenance, SourceType, Status, TriState, Value, Verdict,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +133,19 @@ pub struct Assertion {
     pub needs_recheck: Option<RecheckPending>,
     /// Audit note recording how a `needs_recheck` flag was resolved via `RESOLVE RECHECK`.
     pub recheck_resolution: Option<String>,
+    /// Native Memory-State Engine: explicit epistemic state (`verified`, `inferred`, `disputed`,
+    /// `stale`, `superseded`), kept synchronized with `needs_recheck`, `RESOLVE RECHECK`, and TTLs.
+    pub claim_state: Option<ClaimState>,
+    /// Native Memory-State Engine: owning scope identifier (e.g. `global`, `project:artery`, `session:run-1`).
+    pub memory_scope: Option<String>,
+    /// Native Memory-State Engine: retention/ranking tier (`pinned`, `durable`, `session_scratch`).
+    pub memory_tier: Option<MemoryTier>,
+    /// Native Memory-State Engine: epoch-ms timestamp when this claim was last verified against its source.
+    pub last_verified_ms: Option<u64>,
+    /// Native Memory-State Engine: optional TTL in milliseconds after which the claim transitions to `stale`.
+    pub ttl_ms: Option<u64>,
+    /// Native Memory-State Engine: optional exponential ranking half-life in milliseconds.
+    pub half_life_ms: Option<u64>,
     pub confidentiality: Confidentiality,
     pub author: String,
     pub lane: CommitLane,
@@ -255,6 +268,24 @@ impl Assertion {
         if let Some(ref rr) = self.recheck_resolution {
             fields.push(("recheck_resolution", Json::str(rr)));
         }
+        if let Some(cs) = self.claim_state {
+            fields.push(("claim_state", cs.to_json()));
+        }
+        if let Some(ref ms) = self.memory_scope {
+            fields.push(("memory_scope", Json::str(ms)));
+        }
+        if let Some(mt) = self.memory_tier {
+            fields.push(("memory_tier", mt.to_json()));
+        }
+        if let Some(lv) = self.last_verified_ms {
+            fields.push(("last_verified_ms", Json::Int(lv as i64)));
+        }
+        if let Some(ttl) = self.ttl_ms {
+            fields.push(("ttl_ms", Json::Int(ttl as i64)));
+        }
+        if let Some(hl) = self.half_life_ms {
+            fields.push(("half_life_ms", Json::Int(hl as i64)));
+        }
         Json::obj(fields)
     }
 
@@ -313,6 +344,32 @@ impl Assertion {
                 .map(RecheckPending::from_json)
                 .transpose()?,
             recheck_resolution: opt_str(j, "recheck_resolution"),
+            claim_state: j
+                .get("claim_state")
+                .and_then(|v| v.as_str())
+                .map(ClaimState::parse)
+                .transpose()?,
+            memory_scope: opt_str(j, "memory_scope"),
+            memory_tier: j
+                .get("memory_tier")
+                .and_then(|v| v.as_str())
+                .map(MemoryTier::parse)
+                .transpose()?,
+            last_verified_ms: j
+                .get("last_verified_ms")
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64),
+            ttl_ms: j
+                .get("ttl_ms")
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64),
+            half_life_ms: j
+                .get("half_life_ms")
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n >= 0)
+                .map(|n| n as u64),
             confidentiality: j
                 .get("confidentiality")
                 .map(Confidentiality::from_json)
@@ -338,6 +395,107 @@ impl Assertion {
             self.polarity.as_str(),
             self.value.canonical_key()
         )
+    }
+
+    /// Logical claim key `(entity, attribute)` used for cross-scope priority overrides.
+    pub fn logical_claim_key(&self) -> (String, String) {
+        (
+            self.entity.to_ascii_lowercase(),
+            self.attribute.to_ascii_lowercase(),
+        )
+    }
+
+    /// True if this claim has an explicit `ttl_ms` that has elapsed at `now_ms`.
+    pub fn is_ttl_expired(&self, now_ms: u64) -> bool {
+        let Some(ttl) = self.ttl_ms else {
+            return false;
+        };
+        let anchor = self.last_verified_ms.unwrap_or(self.clocks.tx_time_ms);
+        now_ms.saturating_sub(anchor) > ttl
+    }
+
+    /// First-class effective epistemic state machine at `now_ms`:
+    /// integrates `needs_recheck`, `premise_tainted`, `RESOLVE RECHECK`, conflicts, replacements,
+    /// and TTL expiration seamlessly across both new and legacy assertions.
+    pub fn effective_claim_state(&self, now_ms: u64) -> ClaimState {
+        if matches!(self.status, Status::Replaced | Status::Rejected) || !self.replaced_by.is_empty()
+        {
+            return ClaimState::Superseded;
+        }
+        if self.needs_recheck.is_some() || self.is_ttl_expired(now_ms) {
+            return ClaimState::Stale;
+        }
+        if !self.conflicts_with.is_empty() || self.claim_state == Some(ClaimState::Disputed) {
+            return ClaimState::Disputed;
+        }
+        if self.premise_tainted.is_some() {
+            return ClaimState::Stale;
+        }
+        if let Some(explicit) = self.claim_state {
+            return explicit;
+        }
+        if self.status == Status::Proposed
+            || (!self.derived_from.is_empty() && self.grounding.quote_text().is_none())
+        {
+            return ClaimState::Inferred;
+        }
+        ClaimState::Verified
+    }
+
+    /// Effective retention tier (`Pinned`, `Durable`, or `SessionScratch`).
+    pub fn effective_tier(&self) -> MemoryTier {
+        if let Some(tier) = self.memory_tier {
+            return tier;
+        }
+        if let Some(ref scope) = self.memory_scope {
+            if scope.to_ascii_lowercase().starts_with("session") {
+                return MemoryTier::SessionScratch;
+            }
+        }
+        MemoryTier::Durable
+    }
+
+    /// Effective last-verified timestamp in epoch-ms.
+    pub fn effective_last_verified_ms(&self) -> Option<u64> {
+        if let Some(ts) = self.last_verified_ms {
+            return Some(ts);
+        }
+        if self.status == Status::InEffect
+            && (self.grounding.quote_text().is_some() || self.lane == CommitLane::Lane0Axiomatic)
+        {
+            return Some(self.clocks.tx_time_ms);
+        }
+        None
+    }
+
+    /// Deterministic exponential ranking decay factor in `(0.0, 1.0]` at `now_ms`.
+    /// - `Pinned` rules never decay (`1.0`).
+    /// - `SessionScratch` decays with `half_life_ms` (default 6h = `21_600_000 ms`).
+    /// - `Durable` decays only when an explicit `half_life_ms` is configured.
+    /// - Expired TTL claims drop to `0.15`.
+    pub fn decay_factor(&self, now_ms: u64) -> f64 {
+        const DEFAULT_SESSION_HALF_LIFE_MS: f64 = 6.0 * 3600.0 * 1000.0;
+        let tier = self.effective_tier();
+        if tier == MemoryTier::Pinned {
+            return 1.0;
+        }
+        if self.is_ttl_expired(now_ms) {
+            return 0.15;
+        }
+        let hl = match (tier, self.half_life_ms) {
+            (_, Some(h)) if h > 0 => Some(h as f64),
+            (MemoryTier::SessionScratch, None) => Some(DEFAULT_SESSION_HALF_LIFE_MS),
+            _ => None,
+        };
+        let Some(half_life) = hl else {
+            return 1.0;
+        };
+        let anchor = self.last_verified_ms.unwrap_or(self.clocks.tx_time_ms);
+        let age_ms = now_ms.saturating_sub(anchor) as f64;
+        if age_ms <= 0.0 {
+            return 1.0;
+        }
+        0.5_f64.powf(age_ms / half_life).clamp(0.05, 1.0)
     }
 }
 
