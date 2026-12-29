@@ -669,6 +669,9 @@ pub fn build_assertion(
         related_to: Vec::new(),
         derived_from: input.derived_from,
         premise_tainted: None,
+        clause_anchor: None,
+        needs_recheck: None,
+        recheck_resolution: None,
         confidentiality: input.confidentiality,
         author,
         lane: input.lane,
@@ -676,4 +679,46 @@ pub fn build_assertion(
         reject_reason: None,
         merged_into: None,
     }
+}
+
+/// Extract and hash the governing sentence/clause around an assertion's quote from its linked
+/// non-encrypted CAS `SourceArtifact` so future `SUPERSEDE SOURCE` calls catch qualifier flips
+/// (e.g., `"All customers..."` -> `"Enterprise customers..."`) even when the quote substring remains!
+pub fn compute_clause_anchor_for_assertion(
+    tree: &ProllyTree,
+    cas: &CasStore,
+    assertion: &Assertion,
+) -> Option<crate::model::ClauseAnchor> {
+    let quote = assertion.grounding.quote_text()?;
+    if quote.trim().is_empty() {
+        return None;
+    }
+    for sid in &assertion.source_ids {
+        let Ok(Some(src)) = load_source(tree, sid) else {
+            continue;
+        };
+        if src.content_hash.is_zero() || !cas.has(&src.content_hash) {
+            continue;
+        }
+        let Ok(bytes) = cas.get(&src.content_hash) else {
+            continue;
+        };
+        // Never copy plaintext out of GDPR-encrypted envelopes into unencrypted Assertion JSON.
+        if bytes.starts_with(b"WDB_ENV1:") {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if let Some((clause_text, clause_hash)) =
+            crate::engine::world::extract_governing_clause(text, quote, None)
+        {
+            return Some(crate::model::ClauseAnchor {
+                source_id: sid.clone(),
+                clause_text,
+                clause_hash,
+            });
+        }
+    }
+    None
 }

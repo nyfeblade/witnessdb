@@ -25,15 +25,18 @@ pub use backup::{
 pub use crypto::{DecryptedPayload, EnvelopeCiphertext, ShredReceipt, SubjectKeyStore};
 pub use engine::{
     AuditedEvidenceItem, CascadedStaleNode, EdgeKind, ForensicAuditCertificate, GraphEdge,
-    GraphNode, GraphWalkOptions, GraphWalkResult, ProposalInput, QueryContext,
-    QuoteVerificationStatus, WitnessDB, WorldHealthReport, WorldRippleReport,
+    GraphNode, GraphWalkOptions, GraphWalkResult, NeedsRecheckItem, ProposalInput, QueryContext,
+    QuoteVerificationStatus, RecheckResolutionReport, WitnessDB, WorldHealthReport,
+    WorldRippleReport,
 };
 pub use enterprise::{AuditEntry, AuditLog, AuthClaims, AuthPrincipal, ClaimMapper};
 pub use git_sync::{
     install_git_hooks, sync_from_git, uninstall_git_hooks, GitSyncOptions, GitSyncReport,
     GitSyncedSource, HookInstallReport,
 };
-pub use model::{ResolvedSourceRef, SourceRef};
+pub use model::{
+    ClauseAnchor, RecheckPending, RecheckVerdict, ResolvedSourceRef, SourceRef,
+};
 pub use pgwire::{PgWireClient, PgWireServer};
 pub use query::{execute_wql, parse_wql, QueryOutput};
 pub use relational::{

@@ -476,6 +476,12 @@ pub fn put_assertion_with_indexes(
             Some(Vec::new()),
         );
     }
+    if a.needs_recheck.is_some() {
+        edits.insert(
+            format!("idx/recheck/{}", a.id).into_bytes(),
+            Some(Vec::new()),
+        );
+    }
 }
 
 fn merge_seq_counters(

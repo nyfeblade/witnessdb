@@ -5,8 +5,9 @@ pub mod types;
 
 pub use lattice::{Clearance, Confidentiality, Label};
 pub use record::{
-    ApprovalRecord, Assertion, CompletenessWitness, GapEvent, GapKind, KeySpec, PrecedenceRule,
-    Procedure, ProcedureBranch, ProcedureStep, SourceArtifact, WatchEvent, WatchSpec,
+    ApprovalRecord, Assertion, ClauseAnchor, CompletenessWitness, GapEvent, GapKind, KeySpec,
+    PrecedenceRule, Procedure, ProcedureBranch, ProcedureStep, RecheckPending, RecheckVerdict,
+    SourceArtifact, WatchEvent, WatchSpec,
 };
 pub use source_ref::{ResolvedSourceRef, SourceRef};
 pub use types::{

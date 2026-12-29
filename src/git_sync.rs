@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::engine::world::CascadedStaleNode;
+use crate::engine::world::{CascadedStaleNode, NeedsRecheckItem};
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::{Role, SourceArtifact, SourceRef, SourceType};
@@ -56,6 +56,7 @@ pub struct GitSyncedSource {
     pub new_source_id: String,
     pub deleted_in_git: bool,
     pub still_backed: Vec<String>,
+    pub needs_recheck: Vec<NeedsRecheckItem>,
     pub directly_invalidated: Vec<String>,
     pub cascaded_stale: Vec<CascadedStaleNode>,
     pub watch_events_fired: usize,
@@ -72,6 +73,10 @@ impl GitSyncedSource {
             (
                 "directly_invalidated",
                 Json::Array(self.directly_invalidated.iter().map(Json::str).collect()),
+            ),
+            (
+                "needs_recheck",
+                Json::Array(self.needs_recheck.iter().map(|n| n.to_json()).collect()),
             ),
             ("new_source_id", Json::str(&self.new_source_id)),
             ("old_source_id", Json::str(&self.old_source_id)),
@@ -103,6 +108,10 @@ impl GitSyncReport {
             .iter()
             .map(|s| s.directly_invalidated.len())
             .sum()
+    }
+
+    pub fn total_needs_recheck(&self) -> usize {
+        self.superseded.iter().map(|s| s.needs_recheck.len()).sum()
     }
 
     pub fn total_cascaded_stale(&self) -> usize {
@@ -139,6 +148,10 @@ impl GitSyncReport {
                 Json::Int(self.total_invalidated() as i64),
             ),
             (
+                "total_needs_recheck",
+                Json::Int(self.total_needs_recheck() as i64),
+            ),
+            (
                 "tracked_sources_checked",
                 Json::Int(self.tracked_sources_checked as i64),
             ),
@@ -165,14 +178,16 @@ impl GitSyncReport {
         }
         let mut lines = Vec::new();
         let inv = self.total_invalidated();
+        let rec = self.total_needs_recheck();
         let casc = self.total_cascaded_stale();
         let paths: Vec<&str> = self.superseded.iter().map(|s| s.path.as_str()).collect();
         lines.push(format!(
-            "{} sync @{}: {} source(s) superseded ({}) -> {} invalidated, {} cascaded stale",
+            "{} sync @{}: {} source(s) superseded ({}) -> {} needs_recheck, {} invalidated, {} cascaded stale",
             prefix,
             self.to_commit,
             self.superseded.len(),
             paths.join(", "),
+            rec,
             inv,
             casc
         ));
@@ -181,6 +196,14 @@ impl GitSyncReport {
             let mut detail = format!("  - {} -> {}{}", s.old_source_id, s.new_source_id, del);
             if !s.still_backed.is_empty() {
                 detail.push_str(&format!(" | still_backed=[{}]", s.still_backed.join(", ")));
+            }
+            if !s.needs_recheck.is_empty() {
+                let nids: Vec<String> = s
+                    .needs_recheck
+                    .iter()
+                    .map(|n| format!("{} ({})", n.assertion_id, n.minimal_diff))
+                    .collect();
+                detail.push_str(&format!(" | needs_recheck=[{}]", nids.join(", ")));
             }
             if !s.directly_invalidated.is_empty() {
                 detail.push_str(&format!(
@@ -327,6 +350,7 @@ pub fn sync_from_git(
                     new_source_id: new_id.clone(),
                     deleted_in_git,
                     still_backed: Vec::new(),
+                    needs_recheck: Vec::new(),
                     directly_invalidated: Vec::new(),
                     cascaded_stale: Vec::new(),
                     watch_events_fired: 0,
@@ -355,6 +379,7 @@ pub fn sync_from_git(
                 new_source_id: ripple.new_source_id,
                 deleted_in_git,
                 still_backed: ripple.still_backed,
+                needs_recheck: ripple.needs_recheck,
                 directly_invalidated: ripple.directly_invalidated,
                 cascaded_stale: ripple.cascaded_stale,
                 watch_events_fired: ripple.watch_events.len(),
@@ -398,7 +423,7 @@ pub fn install_git_hooks(
     for (hook_name, from_rev) in [("post-commit", "HEAD~1"), ("post-merge", "ORIG_HEAD")] {
         let hook_path = hooks_dir.join(hook_name);
         let snippet = format!(
-            "{start}\n{bin} --db {db} sync --repo {repo} --from {from} --to HEAD --quiet || true\n{end}\n",
+            "{start}\n{bin} --db {db} sync-git --repo {repo} --from {from} --to HEAD --quiet || true\n{end}\n",
             start = HOOK_START_MARKER,
             bin = sh_quote(&abs_bin.to_string_lossy()),
             db = sh_quote(&abs_db.to_string_lossy()),

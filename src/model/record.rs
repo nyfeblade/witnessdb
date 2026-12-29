@@ -10,6 +10,94 @@ use crate::model::types::{
     TriState, Value, Verdict,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClauseAnchor {
+    pub source_id: String,
+    pub clause_text: String,
+    pub clause_hash: ContentHash,
+}
+
+impl ClauseAnchor {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("clause_hash", Json::str(self.clause_hash.to_hex())),
+            ("clause_text", Json::str(&self.clause_text)),
+            ("source_id", Json::str(&self.source_id)),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            source_id: req_str(j, "source_id")?,
+            clause_text: req_str(j, "clause_text")?,
+            clause_hash: ContentHash::from_hex(&req_str(j, "clause_hash")?)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecheckPending {
+    pub old_source_id: String,
+    pub new_source_id: String,
+    pub old_clause: String,
+    pub new_clause: String,
+    pub minimal_diff: String,
+    pub reason: String,
+}
+
+impl RecheckPending {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("minimal_diff", Json::str(&self.minimal_diff)),
+            ("new_clause", Json::str(&self.new_clause)),
+            ("new_source_id", Json::str(&self.new_source_id)),
+            ("old_clause", Json::str(&self.old_clause)),
+            ("old_source_id", Json::str(&self.old_source_id)),
+            ("reason", Json::str(&self.reason)),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            old_source_id: req_str(j, "old_source_id")?,
+            new_source_id: req_str(j, "new_source_id")?,
+            old_clause: req_str(j, "old_clause")?,
+            new_clause: req_str(j, "new_clause")?,
+            minimal_diff: req_str(j, "minimal_diff")?,
+            reason: req_str(j, "reason")?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecheckVerdict {
+    StillBacked,
+    Refuted,
+    Disputed,
+}
+
+impl RecheckVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RecheckVerdict::StillBacked => "still_backed",
+            RecheckVerdict::Refuted => "refuted",
+            RecheckVerdict::Disputed => "disputed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "still_backed" => Ok(RecheckVerdict::StillBacked),
+            "refuted" => Ok(RecheckVerdict::Refuted),
+            "disputed" => Ok(RecheckVerdict::Disputed),
+            other => Err(format!(
+                "invalid recheck verdict '{}': expected still_backed, refuted, or disputed",
+                other
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Assertion {
     pub id: String,
@@ -38,6 +126,13 @@ pub struct Assertion {
     pub derived_from: Vec<String>,
     /// Automatically populated by Causal Truth Maintenance when an upstream premise flips.
     pub premise_tainted: Option<String>,
+    /// Optional governing sentence/clause hash captured around the quote at commit time.
+    pub clause_anchor: Option<ClauseAnchor>,
+    /// Populated when a source update preserves the verbatim quote substring but alters its
+    /// governing sentence/clause context (never silently treated as `still_backed`).
+    pub needs_recheck: Option<RecheckPending>,
+    /// Audit note recording how a `needs_recheck` flag was resolved via `RESOLVE RECHECK`.
+    pub recheck_resolution: Option<String>,
     pub confidentiality: Confidentiality,
     pub author: String,
     pub lane: CommitLane,
@@ -52,7 +147,7 @@ impl Assertion {
         for (k, v) in &self.properties {
             props.insert(k.clone(), v.to_json());
         }
-        Json::obj(vec![
+        let mut fields = vec![
             (
                 "approval_id",
                 self.approval_id
@@ -149,7 +244,18 @@ impl Assertion {
             ),
             ("status", Json::str(self.status.as_str())),
             ("value", self.value.to_json()),
-        ])
+        ];
+        // Backward-compatible optional fields: omitted when None so existing snapshots keep exact bytes!
+        if let Some(ref ca) = self.clause_anchor {
+            fields.push(("clause_anchor", ca.to_json()));
+        }
+        if let Some(ref nr) = self.needs_recheck {
+            fields.push(("needs_recheck", nr.to_json()));
+        }
+        if let Some(ref rr) = self.recheck_resolution {
+            fields.push(("recheck_resolution", Json::str(rr)));
+        }
+        Json::obj(fields)
     }
 
     pub fn from_json(j: &Json) -> Result<Self, String> {
@@ -196,6 +302,17 @@ impl Assertion {
             related_to: str_vec(j, "related_to"),
             derived_from: str_vec(j, "derived_from"),
             premise_tainted: opt_str(j, "premise_tainted"),
+            clause_anchor: j
+                .get("clause_anchor")
+                .filter(|v| !matches!(v, Json::Null))
+                .map(ClauseAnchor::from_json)
+                .transpose()?,
+            needs_recheck: j
+                .get("needs_recheck")
+                .filter(|v| !matches!(v, Json::Null))
+                .map(RecheckPending::from_json)
+                .transpose()?,
+            recheck_resolution: opt_str(j, "recheck_resolution"),
             confidentiality: j
                 .get("confidentiality")
                 .map(Confidentiality::from_json)

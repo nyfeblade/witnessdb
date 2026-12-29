@@ -216,11 +216,11 @@ fn run() -> Result<(), String> {
             let mut db = open_or_mem(db_path)?;
             run_mcp_stdio_with_policy(&mut db, McpPolicy::pinned(pinned_role))
         }
-        "sync" => {
+        "sync" | "sync-git" => {
             let repo = repo_dir
                 .or_else(|| positional.get(1).map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("."));
-            let db_dir = db_path.unwrap_or_else(|| repo.join(".witnessdb"));
+            let db_dir = db_path.unwrap_or_else(|| repo.join(".witness"));
             if quiet && !db_dir.exists() {
                 return Ok(());
             }
@@ -236,7 +236,10 @@ fn run() -> Result<(), String> {
             if json_mode {
                 println!("{}", report.to_json().to_pretty_string());
             } else if quiet {
-                if report.total_invalidated() > 0 || report.total_cascaded_stale() > 0 {
+                if report.total_invalidated() > 0
+                    || report.total_needs_recheck() > 0
+                    || report.total_cascaded_stale() > 0
+                {
                     eprintln!("{}", report.format_summary());
                 }
             } else {
@@ -554,8 +557,8 @@ fn print_usage() {
     println!("  witness restore <backup_dir> <target_dir>   Restore & cryptographically verify all branches");
     println!("  witness export-wdb <db_dir> <out.wdb>       Export single-file SHA-256-sealed portable .wdb archive");
     println!("  witness import-wdb <in.wdb> <target_dir>    Verify & unpack single-file .wdb archive");
-    println!("  witness [--db <dir>] [--json] sync [--repo <git>] [--from <rev>] [--to <rev>] [--dry-run] [--quiet]");
-    println!("                                              Read-only Git listener: auto-fires SUPERSEDE SOURCE on changed tracked files");
+    println!("  witness [--db <dir>] [--json] sync-git [--repo <git>] [--from <rev>] [--to <rev>] [--dry-run] [--quiet]");
+    println!("                                              Read-only Git listener: auto-fires SUPERSEDE SOURCE on changed tracked files (alias: sync)");
     println!("  witness [--db <dir>] install-git-hook [--repo <git>]   Install opt-in non-blocking post-commit & post-merge hooks");
     println!("  witness uninstall-git-hook [--repo <git>]              Remove opt-in WitnessDB Git hook blocks cleanly");
     println!("  witness [--db <dir>] [--role contributor|reviewer|maintainer|owner] mcp");

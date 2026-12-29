@@ -126,6 +126,11 @@ pub enum SqlStmt {
         new_ref: String,
         body: String,
     },
+    ResolveRecheck {
+        id: String,
+        verdict: String,
+        reason: String,
+    },
     WorldHealth {
         as_of_date: Option<String>,
     },

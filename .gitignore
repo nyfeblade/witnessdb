@@ -2,6 +2,7 @@
 **/*.rs.bk
 *.pdb
 .DS_Store
+.witness/
 *.witnessdb/
 *.db/
 __pycache__/

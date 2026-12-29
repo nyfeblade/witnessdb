@@ -15,7 +15,8 @@ use crate::crypto::{DecryptedPayload, ShredReceipt};
 use crate::engine::audit::{build_forensic_audit_certificate, ForensicAuditCertificate};
 use crate::engine::causal::{evaluate_watches, propagate_taint, TaintReport};
 use crate::engine::commit::{
-    build_assertion, load_source, validate_maintainer_conflict, validate_maintainer_replacement,
+    build_assertion, compute_clause_anchor_for_assertion, load_source,
+    validate_maintainer_conflict, validate_maintainer_replacement,
     validate_new_assertion_with_keystore, validate_reviewer_accept, CommitError, ProposalInput,
 };
 use crate::engine::crystallize::{index_document_tokens, search_bm25, SearchHit};
@@ -28,14 +29,15 @@ use crate::engine::resolver::{
     load_all_assertions, load_assertion, load_key_specs, resolve, QueryContext, ResolutionResult,
 };
 use crate::engine::world::{
-    compute_world_health, plan_source_supersede_ripple, WorldHealthReport, WorldRippleReport,
+    compute_world_health, plan_resolve_recheck, plan_source_supersede_ripple,
+    RecheckResolutionReport, WorldHealthReport, WorldRippleReport,
 };
 use crate::enterprise::{AuditEntry, AuthPrincipal};
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::{
-    Assertion, Clearance, CommitLane, Confidentiality, Label, ResolvedSourceRef, Role,
-    SourceArtifact, SourceRef, SourceType, Status, TriState, Value, WatchSpec,
+    Assertion, Clearance, CommitLane, Confidentiality, Label, RecheckVerdict, ResolvedSourceRef,
+    Role, SourceArtifact, SourceRef, SourceType, Status, TriState, Value, WatchSpec,
 };
 use crate::relational::{
     ConcurrentRelationalDB, GroupCommitHandle, MetricsSnapshot, OccError, RelationalDB,
@@ -335,7 +337,9 @@ impl WitnessHarness {
         )?;
         drop(ks);
         let (id, seq_bytes) = next_id(&tree, "assert", "A").map_err(CommitError::Storage)?;
-        let assertion = build_assertion(id.clone(), input, status, author.to_string(), tx_time_ms);
+        let mut assertion = build_assertion(id.clone(), input, status, author.to_string(), tx_time_ms);
+        assertion.clause_anchor =
+            compute_clause_anchor_for_assertion(&tree, guard.store().repo().cas(), &assertion);
         let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
 
         let mut edits = BTreeMap::new();
@@ -881,7 +885,64 @@ impl WitnessHarness {
         Ok(report)
     }
 
-    /// Snapshot live world-model health (active, pending Lane 2 proposals, disputed, tainted, stale, gaps).
+    /// Fetch a single assertion record by ID from the active branch (includes `clause_anchor`,
+    /// `needs_recheck`, `premise_tainted`, and `recheck_resolution`).
+    pub fn get_assertion(&self, id: &str) -> Result<Option<Assertion>, String> {
+        let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
+        let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
+        load_assertion(&tree, id)
+    }
+
+    /// Resolve a `needs_recheck` assertion (`still_backed`, `refuted`, or `disputed`) with an
+    /// audit explanation after evaluating the minimal `old_clause` vs `new_clause` diff.
+    pub fn resolve_recheck(
+        &self,
+        assertion_id: &str,
+        verdict: RecheckVerdict,
+        reason: &str,
+        role: Role,
+        reviewer: &str,
+    ) -> Result<RecheckResolutionReport, CommitError> {
+        let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        let _wlock = guard
+            .store_mut()
+            .repo_mut()
+            .acquire_write_lock()
+            .map_err(CommitError::Storage)?;
+        if guard.current_branch() != self.session.branch {
+            guard
+                .checkout(&self.session.branch)
+                .map_err(CommitError::Storage)?;
+        }
+        let branch = self.session.branch.clone();
+        let tree = guard
+            .store_mut()
+            .branch_tree_checkpointed(&branch)
+            .map_err(CommitError::Storage)?;
+        let (edits, report) =
+            plan_resolve_recheck(&tree, assertion_id, verdict, reason, role, reviewer)?;
+        guard
+            .store_mut()
+            .commit_prolly_edits(
+                &edits,
+                reviewer,
+                role.as_str(),
+                &format!("resolve recheck {} as {}", assertion_id, verdict.as_str()),
+            )
+            .map_err(CommitError::Storage)?;
+        self.db.audit_log().record(
+            reviewer,
+            role,
+            &branch,
+            "resolve_recheck",
+            &format!("{} -> {} ({})", assertion_id, verdict.as_str(), reason),
+            "ok",
+        );
+        Ok(report)
+    }
+
+    /// Snapshot live world-model health (active, pending Lane 2 proposals, disputed, needs_recheck, tainted, stale, gaps).
     pub fn world_health(&self, today: Option<&str>) -> Result<WorldHealthReport, String> {
         let mut guard = self.db.write()?;
         let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;

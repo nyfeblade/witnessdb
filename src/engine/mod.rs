@@ -26,6 +26,7 @@ pub use procedure::{ProcedureStatus, ProcedureTrace};
 pub use resolver::{QueryContext, ResolutionResult};
 pub use semiring::{AggOp, BoundKind, SemiringAggregate};
 pub use world::{
-    compute_world_health, plan_source_supersede_ripple, CascadedStaleNode, WorldHealthReport,
-    WorldRippleReport,
+    compute_minimal_clause_diff, compute_world_health, extract_governing_clause,
+    plan_resolve_recheck, plan_source_supersede_ripple, CascadedStaleNode, NeedsRecheckItem,
+    RecheckResolutionReport, WorldHealthReport, WorldRippleReport,
 };

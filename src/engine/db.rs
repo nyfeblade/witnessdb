@@ -9,9 +9,9 @@ use std::path::Path;
 
 use crate::engine::causal::{evaluate_watches, propagate_taint, trace_lineage, LineageTrace, TaintReport};
 use crate::engine::commit::{
-    build_assertion, load_key_spec, validate_maintainer_conflict, validate_maintainer_replacement,
-    validate_maintainer_verify, validate_new_assertion, validate_reviewer_accept, CommitError,
-    ProposalInput,
+    build_assertion, compute_clause_anchor_for_assertion, load_key_spec,
+    validate_maintainer_conflict, validate_maintainer_replacement, validate_maintainer_verify,
+    validate_new_assertion, validate_reviewer_accept, CommitError, ProposalInput,
 };
 use crate::engine::crystallize::{
     crystallize_from_sources, index_document_tokens, search_bm25, CrystallizeReport, SearchHit,
@@ -594,6 +594,8 @@ impl WitnessDB {
         let status = validate_new_assertion(&tree, self.repo.cas(), &input, role, tx_time_ms)?;
         let (id, seq_bytes) = next_id(&tree, "assert", "A")?;
         let mut assertion = build_assertion(id.clone(), input, status, author.to_string(), tx_time_ms);
+        assertion.clause_anchor =
+            compute_clause_anchor_for_assertion(&tree, self.repo.cas(), &assertion);
         let key_specs = load_key_specs(&tree)?;
 
         let mut edits = BTreeMap::new();

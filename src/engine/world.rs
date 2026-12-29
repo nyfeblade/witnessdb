@@ -19,8 +19,8 @@ use crate::engine::resolver::{load_all_assertions, load_assertion, load_key_spec
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::{
-    add_days_ymd, Confidentiality, GapEvent, Role, SourceArtifact, SourceRef, SourceType, Status,
-    WatchEvent,
+    add_days_ymd, ClauseAnchor, Confidentiality, GapEvent, RecheckPending, RecheckVerdict, Role,
+    SourceArtifact, SourceRef, SourceType, Status, TriState, WatchEvent,
 };
 use crate::storage::{CasStore, ProllyTree};
 
@@ -47,12 +47,67 @@ impl CascadedStaleNode {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeedsRecheckItem {
+    pub assertion_id: String,
+    pub entity: String,
+    pub attribute: String,
+    pub old_clause: String,
+    pub new_clause: String,
+    pub minimal_diff: String,
+    pub reason: String,
+}
+
+impl NeedsRecheckItem {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("assertion_id", Json::str(&self.assertion_id)),
+            ("attribute", Json::str(&self.attribute)),
+            ("entity", Json::str(&self.entity)),
+            ("minimal_diff", Json::str(&self.minimal_diff)),
+            ("new_clause", Json::str(&self.new_clause)),
+            ("old_clause", Json::str(&self.old_clause)),
+            ("reason", Json::str(&self.reason)),
+        ])
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RecheckResolutionReport {
+    pub assertion_id: String,
+    pub verdict: RecheckVerdict,
+    pub status: Status,
+    pub reason: String,
+    pub cleared_downstream: Vec<String>,
+    pub updated_downstream: Vec<String>,
+}
+
+impl RecheckResolutionReport {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("assertion_id", Json::str(&self.assertion_id)),
+            (
+                "cleared_downstream",
+                Json::Array(self.cleared_downstream.iter().map(Json::str).collect()),
+            ),
+            ("reason", Json::str(&self.reason)),
+            ("status", Json::str(self.status.as_str())),
+            (
+                "updated_downstream",
+                Json::Array(self.updated_downstream.iter().map(Json::str).collect()),
+            ),
+            ("verdict", Json::str(self.verdict.as_str())),
+        ])
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WorldRippleReport {
     pub old_source_id: String,
     pub new_source_id: String,
     pub new_content_hash: ContentHash,
     pub still_backed: Vec<String>,
+    pub needs_recheck: Vec<NeedsRecheckItem>,
     pub directly_invalidated: Vec<String>,
     pub cascaded_stale: Vec<CascadedStaleNode>,
     pub watch_events: Vec<WatchEvent>,
@@ -68,6 +123,10 @@ impl WorldRippleReport {
             (
                 "directly_invalidated",
                 Json::Array(self.directly_invalidated.iter().map(Json::str).collect()),
+            ),
+            (
+                "needs_recheck",
+                Json::Array(self.needs_recheck.iter().map(|n| n.to_json()).collect()),
             ),
             ("new_content_hash", Json::str(self.new_content_hash.to_hex())),
             ("new_source_id", Json::str(&self.new_source_id)),
@@ -89,6 +148,7 @@ pub struct WorldHealthReport {
     pub active_in_effect: usize,
     pub pending_proposals: usize,
     pub disputed_assertions: Vec<String>,
+    pub needs_recheck_assertions: Vec<String>,
     pub premise_tainted_assertions: Vec<String>,
     pub stale_recheck_assertions: Vec<String>,
     pub replaced_assertions: usize,
@@ -103,6 +163,15 @@ impl WorldHealthReport {
             (
                 "disputed_assertions",
                 Json::Array(self.disputed_assertions.iter().map(Json::str).collect()),
+            ),
+            (
+                "needs_recheck_assertions",
+                Json::Array(
+                    self.needs_recheck_assertions
+                        .iter()
+                        .map(Json::str)
+                        .collect(),
+                ),
             ),
             ("open_gaps", Json::Int(self.open_gaps as i64)),
             ("pending_proposals", Json::Int(self.pending_proposals as i64)),
@@ -152,9 +221,19 @@ pub fn plan_source_supersede_ripple(
             detail: "Contributor cannot supersede canonical sources".to_string(),
         });
     }
-    let _old_src = load_source(tree, old_source_id)
+    let old_src = load_source(tree, old_source_id)
         .map_err(CommitError::Storage)?
         .ok_or_else(|| CommitError::NotFound(old_source_id.to_string()))?;
+
+    // Optional fallback text from old CAS blob for legacy assertions committed without `clause_anchor`.
+    let old_text_owned: Option<String> = if !old_src.content_hash.is_zero() && cas.has(&old_src.content_hash) {
+        cas.get(&old_src.content_hash)
+            .ok()
+            .filter(|b| !b.starts_with(b"WDB_ENV1:"))
+            .and_then(|b| String::from_utf8(b).ok())
+    } else {
+        None
+    };
 
     let new_id = new_ref.as_canonical_id();
     let new_hash = if new_body.is_empty() {
@@ -223,8 +302,10 @@ pub fn plan_source_supersede_ripple(
 
     let key_specs = load_key_specs(tree).map_err(CommitError::Storage)?;
     let mut still_backed = Vec::new();
+    let mut needs_recheck = Vec::new();
     let mut directly_invalidated = Vec::new();
     let mut touched_subjects: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut ripple_seeds: Vec<(String, String)> = Vec::new(); // (root_id, cause_summary)
 
     for aid in grounded_ids {
         let Some(mut a) = load_assertion(tree, &aid).map_err(CommitError::Storage)? else {
@@ -233,53 +314,130 @@ pub fn plan_source_supersede_ripple(
         if !matches!(a.status, Status::InEffect | Status::Proposed) {
             continue;
         }
-        let quote_still_valid = match a.grounding.quote_text() {
-            Some(q) if !q.is_empty() => {
+        let quote_opt = a.grounding.quote_text().filter(|q| !q.is_empty());
+        let quote_present = match quote_opt {
+            Some(q) => {
                 !new_text.is_empty()
                     && (new_text.contains(q)
                         || collapse_ws(new_text).contains(&collapse_ws(q)))
             }
-            _ => false, // Unquoted/axiomatic claim referencing superseded source is treated as needing re-verification
+            None => false, // Unquoted/axiomatic claim referencing superseded source is treated as needing re-verification
         };
-        if quote_still_valid {
-            // Re-anchor intact assertion onto `new_id` in the live snapshot so subsequent
-            // multi-commit supersessions (c1 -> c2 -> c3) continue tracking its quote!
-            // Historical commits retain the original `old_source_id` untouched for audits.
-            let mut updated = false;
+        if quote_present {
+            let quote = quote_opt.unwrap();
+            let old_clause_pair: Option<(String, ContentHash)> = a
+                .clause_anchor
+                .as_ref()
+                .map(|ca| (ca.clause_text.clone(), ca.clause_hash))
+                .or_else(|| {
+                    old_text_owned
+                        .as_deref()
+                        .and_then(|ot| extract_governing_clause(ot, quote, None))
+                });
+            let new_clause_pair = extract_governing_clause(
+                new_text,
+                quote,
+                old_clause_pair.as_ref().map(|(c, _)| c.as_str()),
+            );
+
+            let clause_changed = match (&old_clause_pair, &new_clause_pair) {
+                (Some((_, old_h)), Some((_, new_h))) => old_h != new_h,
+                _ => false,
+            };
+
+            // Re-anchor active source link onto `new_id` in the live snapshot so subsequent
+            // multi-commit supersessions (c1 -> c2 -> c3) keep tracking this assertion!
+            let mut updated_src = false;
             for sid in &mut a.source_ids {
                 if sid == old_source_id {
                     *sid = new_id.clone();
-                    updated = true;
+                    updated_src = true;
                 }
             }
-            if updated {
+            if updated_src {
                 a.source_ids.sort();
                 a.source_ids.dedup();
                 edits.insert(format!("idx/src/{}\0{}", old_source_id, a.id).into_bytes(), None);
-                put_assertion_with_indexes(&mut edits, &a, &key_specs);
             }
-            still_backed.push(a.id.clone());
+
+            if clause_changed {
+                let (old_c, _) = old_clause_pair.unwrap();
+                let (new_c, _) = new_clause_pair.unwrap();
+                let minimal_diff = compute_minimal_clause_diff(&old_c, &new_c);
+                let reason = format!(
+                    "governing clause changed in {} -> {} (diff: {})",
+                    old_source_id, new_id, minimal_diff
+                );
+                a.needs_recheck = Some(RecheckPending {
+                    old_source_id: old_source_id.to_string(),
+                    new_source_id: new_id.clone(),
+                    old_clause: old_c.clone(),
+                    new_clause: new_c.clone(),
+                    minimal_diff: minimal_diff.clone(),
+                    reason: reason.clone(),
+                });
+                touched_subjects.insert((a.entity.clone(), a.attribute.clone()));
+                put_assertion_with_indexes(&mut edits, &a, &key_specs);
+                ripple_seeds.push((
+                    a.id.clone(),
+                    format!(
+                        "upstream {} needs_recheck after {} -> {} (diff: {})",
+                        a.id, old_source_id, new_id, minimal_diff
+                    ),
+                ));
+                needs_recheck.push(NeedsRecheckItem {
+                    assertion_id: a.id,
+                    entity: a.entity,
+                    attribute: a.attribute,
+                    old_clause: old_c,
+                    new_clause: new_c,
+                    minimal_diff,
+                    reason,
+                });
+            } else {
+                if let Some((new_c, new_h)) = new_clause_pair {
+                    a.clause_anchor = Some(ClauseAnchor {
+                        source_id: new_id.clone(),
+                        clause_text: new_c,
+                        clause_hash: new_h,
+                    });
+                }
+                if a.needs_recheck.take().is_some() {
+                    edits.insert(format!("idx/recheck/{}", a.id).into_bytes(), None);
+                }
+                if updated_src || a.clause_anchor.is_some() {
+                    put_assertion_with_indexes(&mut edits, &a, &key_specs);
+                }
+                still_backed.push(a.id.clone());
+            }
         } else {
             let reason = format!(
                 "source {} superseded by {}: backing quote no longer verbatim",
                 old_source_id, new_id
             );
             a.premise_tainted = Some(reason);
+            if a.needs_recheck.take().is_some() {
+                edits.insert(format!("idx/recheck/{}", a.id).into_bytes(), None);
+            }
             touched_subjects.insert((a.entity.clone(), a.attribute.clone()));
             put_assertion_with_indexes(&mut edits, &a, &key_specs);
+            ripple_seeds.push((
+                a.id.clone(),
+                format!("upstream {} invalidated by {} -> {}", a.id, old_source_id, new_id),
+            ));
             directly_invalidated.push(a.id);
         }
     }
 
-    // 2. Transitive causal ripple across `idx/dep/*` from every directly invalidated assertion!
+    // 2. Transitive causal ripple across `idx/dep/*` from every directly invalidated OR needs_recheck assertion!
     let mut cascaded_stale: Vec<CascadedStaleNode> = Vec::new();
-    let mut seen_tainted: BTreeSet<String> = directly_invalidated.iter().cloned().collect();
-    let mut q: VecDeque<(String, usize, String)> = VecDeque::new();
-    for root_id in &directly_invalidated {
-        q.push_back((root_id.clone(), 0, root_id.clone()));
+    let mut seen_tainted: BTreeSet<String> = ripple_seeds.iter().map(|(id, _)| id.clone()).collect();
+    let mut q: VecDeque<(String, usize, String, String)> = VecDeque::new();
+    for (root_id, cause) in ripple_seeds {
+        q.push_back((root_id.clone(), 0, root_id, cause));
     }
 
-    while let Some((cur_id, hop, root_cause)) = q.pop_front() {
+    while let Some((cur_id, hop, root_cause, cause_msg)) = q.pop_front() {
         let dep_prefix = format!("idx/dep/{}\0", cur_id);
         for (k, _) in tree
             .scan_prefix(dep_prefix.as_bytes())
@@ -291,11 +449,7 @@ pub fn plan_source_supersede_ripple(
                     if let Some(mut child) =
                         load_assertion(tree, &child_id).map_err(CommitError::Storage)?
                     {
-                        let reason = format!(
-                            "upstream {} invalidated by {} -> {}",
-                            root_cause, old_source_id, new_id
-                        );
-                        child.premise_tainted = Some(reason.clone());
+                        child.premise_tainted = Some(cause_msg.clone());
                         touched_subjects.insert((child.entity.clone(), child.attribute.clone()));
                         put_assertion_with_indexes(&mut edits, &child, &key_specs);
                         cascaded_stale.push(CascadedStaleNode {
@@ -304,9 +458,9 @@ pub fn plan_source_supersede_ripple(
                             attribute: child.attribute,
                             hop: hop + 1,
                             root_cause_id: root_cause.clone(),
-                            reason,
+                            reason: cause_msg.clone(),
                         });
-                        q.push_back((child_id, hop + 1, root_cause.clone()));
+                        q.push_back((child_id, hop + 1, root_cause.clone(), cause_msg.clone()));
                     }
                 }
             }
@@ -339,9 +493,153 @@ pub fn plan_source_supersede_ripple(
             new_source_id: new_id,
             new_content_hash: new_hash,
             still_backed,
+            needs_recheck,
             directly_invalidated,
             cascaded_stale,
             watch_events,
+        },
+    ))
+}
+
+/// Resolve a `needs_recheck` assertion (`still_backed`, `refuted`, or `disputed`) with an
+/// audit explanation, updating its clause anchor / status and cascading resolution cleanly to
+/// downstream `idx/dep/*` dependents.
+pub fn plan_resolve_recheck(
+    tree: &ProllyTree,
+    assertion_id: &str,
+    verdict: RecheckVerdict,
+    reason: &str,
+    role: Role,
+    reviewer: &str,
+) -> Result<(BTreeMap<Vec<u8>, Option<Vec<u8>>>, RecheckResolutionReport), CommitError> {
+    if !matches!(role, Role::Reviewer | Role::Maintainer | Role::Owner | Role::System) {
+        return Err(CommitError::RoleViolation {
+            role,
+            action: "resolve recheck".to_string(),
+            detail: "Contributor cannot resolve semantic rechecks (requires Reviewer/Maintainer/Owner)"
+                .to_string(),
+        });
+    }
+    let mut a = load_assertion(tree, assertion_id)
+        .map_err(CommitError::Storage)?
+        .ok_or_else(|| CommitError::NotFound(assertion_id.to_string()))?;
+    let pending = a.needs_recheck.take().ok_or_else(|| {
+        CommitError::InvariantViolation(format!(
+            "assertion '{}' is not currently flagged needs_recheck",
+            assertion_id
+        ))
+    })?;
+
+    let key_specs = load_key_specs(tree).map_err(CommitError::Storage)?;
+    let mut edits: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    edits.insert(format!("idx/recheck/{}", a.id).into_bytes(), None);
+
+    let res_note = format!("{} by {}: {}", verdict.as_str(), reviewer, reason);
+    a.recheck_resolution = Some(res_note);
+
+    match verdict {
+        RecheckVerdict::StillBacked => {
+            a.premise_tainted = None;
+            let new_hash = ContentHash::of(collapse_ws(&pending.new_clause).as_bytes());
+            a.clause_anchor = Some(ClauseAnchor {
+                source_id: pending.new_source_id.clone(),
+                clause_text: pending.new_clause.clone(),
+                clause_hash: new_hash,
+            });
+            for sid in &mut a.source_ids {
+                if sid == &pending.old_source_id {
+                    *sid = pending.new_source_id.clone();
+                }
+            }
+            a.source_ids.sort();
+            a.source_ids.dedup();
+            edits.insert(
+                format!("idx/src/{}\0{}", pending.old_source_id, a.id).into_bytes(),
+                None,
+            );
+        }
+        RecheckVerdict::Refuted => {
+            a.status = Status::Rejected;
+            a.reject_reason = Some(reason.to_string());
+            a.premise_tainted = Some(format!("refuted on recheck: {}", reason));
+        }
+        RecheckVerdict::Disputed => {
+            a.hedged = TriState::AttestedTrue {
+                by: reviewer.to_string(),
+                at: "recheck".to_string(),
+            };
+            a.premise_tainted = Some(format!("disputed on recheck: {}", reason));
+        }
+    }
+    put_assertion_with_indexes(&mut edits, &a, &key_specs);
+
+    // Propagate resolution across downstream `idx/dep/*` dependents.
+    let mut cleared_downstream = Vec::new();
+    let mut updated_downstream = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    seen.insert(a.id.clone());
+    let mut q: VecDeque<String> = VecDeque::new();
+    q.push_back(a.id.clone());
+
+    let recheck_prefix = format!("upstream {} needs_recheck", a.id);
+    while let Some(cur_id) = q.pop_front() {
+        let dep_prefix = format!("idx/dep/{}\0", cur_id);
+        for (k, _) in tree
+            .scan_prefix(dep_prefix.as_bytes())
+            .map_err(CommitError::Storage)?
+        {
+            if let Some(child_b) = k.strip_prefix(dep_prefix.as_bytes()) {
+                let child_id = String::from_utf8_lossy(child_b).to_string();
+                if seen.insert(child_id.clone()) {
+                    if let Some(mut child) =
+                        load_assertion(tree, &child_id).map_err(CommitError::Storage)?
+                    {
+                        match verdict {
+                            RecheckVerdict::StillBacked => {
+                                if child
+                                    .premise_tainted
+                                    .as_deref()
+                                    .map(|s| s.starts_with(&recheck_prefix))
+                                    .unwrap_or(false)
+                                {
+                                    child.premise_tainted = None;
+                                    put_assertion_with_indexes(&mut edits, &child, &key_specs);
+                                    cleared_downstream.push(child.id.clone());
+                                }
+                            }
+                            RecheckVerdict::Refuted => {
+                                child.premise_tainted = Some(format!(
+                                    "upstream {} refuted on recheck: {}",
+                                    a.id, reason
+                                ));
+                                put_assertion_with_indexes(&mut edits, &child, &key_specs);
+                                updated_downstream.push(child.id.clone());
+                            }
+                            RecheckVerdict::Disputed => {
+                                child.premise_tainted = Some(format!(
+                                    "upstream {} disputed on recheck: {}",
+                                    a.id, reason
+                                ));
+                                put_assertion_with_indexes(&mut edits, &child, &key_specs);
+                                updated_downstream.push(child.id.clone());
+                            }
+                        }
+                        q.push_back(child_id);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((
+        edits,
+        RecheckResolutionReport {
+            assertion_id: a.id,
+            verdict,
+            status: a.status,
+            reason: reason.to_string(),
+            cleared_downstream,
+            updated_downstream,
         },
     ))
 }
@@ -352,6 +650,7 @@ pub fn compute_world_health(tree: &ProllyTree, today: &str) -> Result<WorldHealt
     let mut active_in_effect = 0usize;
     let mut pending_proposals = 0usize;
     let mut disputed_assertions = Vec::new();
+    let mut needs_recheck_assertions = Vec::new();
     let mut premise_tainted_assertions = Vec::new();
     let mut stale_recheck_assertions = Vec::new();
     let mut replaced_assertions = 0usize;
@@ -363,6 +662,9 @@ pub fn compute_world_health(tree: &ProllyTree, today: &str) -> Result<WorldHealt
                 active_in_effect += 1;
                 if !a.conflicts_with.is_empty() {
                     disputed_assertions.push(a.id.clone());
+                }
+                if a.needs_recheck.is_some() {
+                    needs_recheck_assertions.push(a.id.clone());
                 }
                 if a.premise_tainted.is_some() {
                     premise_tainted_assertions.push(a.id.clone());
@@ -376,7 +678,12 @@ pub fn compute_world_health(tree: &ProllyTree, today: &str) -> Result<WorldHealt
                     }
                 }
             }
-            Status::Proposed => pending_proposals += 1,
+            Status::Proposed => {
+                pending_proposals += 1;
+                if a.needs_recheck.is_some() {
+                    needs_recheck_assertions.push(a.id.clone());
+                }
+            }
             Status::Replaced => replaced_assertions += 1,
             Status::Rejected => rejected_assertions += 1,
         }
@@ -397,12 +704,195 @@ pub fn compute_world_health(tree: &ProllyTree, today: &str) -> Result<WorldHealt
         active_in_effect,
         pending_proposals,
         disputed_assertions,
+        needs_recheck_assertions,
         premise_tainted_assertions,
         stale_recheck_assertions,
         replaced_assertions,
         rejected_assertions,
         open_gaps,
     })
+}
+
+/// Extract the bounded governing sentence/clause containing `quote` inside `source_text`,
+/// returning `(clause_text, sha256(collapse_ws(clause_text)))`.
+///
+/// Boundaries respect newlines (`\n`) and sentence terminators (`.`, `!`, `?` followed by
+/// whitespace or EOF, so decimals like `99.95` and filenames like `limits.toml` stay intact),
+/// bounded to at most 256 bytes before/after the quote so huge source files never bloat assertions.
+pub fn extract_governing_clause(
+    source_text: &str,
+    quote: &str,
+    preferred_old_clause: Option<&str>,
+) -> Option<(String, ContentHash)> {
+    let q = quote.trim();
+    if source_text.is_empty() || q.is_empty() {
+        return None;
+    }
+
+    // Collect all byte spans where `quote` occurs in `source_text` (exact first, then whitespace-collapsed).
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = source_text[search_from..].find(q) {
+        let start = search_from + rel;
+        let end = start + q.len();
+        matches.push((start, end));
+        search_from = end;
+        if matches.len() >= 16 {
+            break;
+        }
+    }
+    if matches.is_empty() {
+        if let Some(span) = find_ws_collapsed_span(source_text, q) {
+            matches.push(span);
+        }
+    }
+    if matches.is_empty() {
+        return None;
+    }
+
+    let mut candidates: Vec<(String, ContentHash)> = matches
+        .into_iter()
+        .map(|(s, e)| {
+            let clause = expand_clause_span(source_text, s, e);
+            let hash = ContentHash::of(collapse_ws(&clause).as_bytes());
+            (clause, hash)
+        })
+        .collect();
+
+    if candidates.len() == 1 {
+        return candidates.pop();
+    }
+
+    if let Some(old_c) = preferred_old_clause {
+        let old_hash = ContentHash::of(collapse_ws(old_c).as_bytes());
+        if let Some(exact) = candidates.iter().find(|(_, h)| *h == old_hash) {
+            return Some(exact.clone());
+        }
+        let old_tokens: BTreeSet<&str> = old_c.split_whitespace().collect();
+        candidates.sort_by_key(|(c, _)| {
+            let overlap = c.split_whitespace().filter(|t| old_tokens.contains(t)).count();
+            std::cmp::Reverse(overlap)
+        });
+    }
+    candidates.into_iter().next()
+}
+
+/// Compute a minimal, human- and LLM-readable word-level diff between two governing clauses
+/// (e.g., `"All customers..."` vs `"Enterprise customers..."` -> `"\"All\" -> \"Enterprise\""`).
+pub fn compute_minimal_clause_diff(old_clause: &str, new_clause: &str) -> String {
+    let old_w: Vec<&str> = old_clause.split_whitespace().collect();
+    let new_w: Vec<&str> = new_clause.split_whitespace().collect();
+    let min_len = old_w.len().min(new_w.len());
+
+    let mut prefix = 0usize;
+    while prefix < min_len && old_w[prefix] == new_w[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < min_len
+        && old_w[old_w.len() - 1 - suffix] == new_w[new_w.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = old_w[prefix..old_w.len() - suffix].join(" ");
+    let new_mid = new_w[prefix..new_w.len() - suffix].join(" ");
+    match (old_mid.is_empty(), new_mid.is_empty()) {
+        (false, false) => format!("\"{}\" -> \"{}\"", old_mid, new_mid),
+        (false, true) => format!("removed \"{}\"", old_mid),
+        (true, false) => format!("added \"{}\"", new_mid),
+        (true, true) => "whitespace/formatting changed".to_string(),
+    }
+}
+
+fn expand_clause_span(text: &str, match_start: usize, match_end: usize) -> String {
+    const MAX_PAD: usize = 256;
+    let bytes = text.as_bytes();
+
+    // Scan left for newline or sentence-ending punctuation followed by whitespace.
+    let left_limit = match_start.saturating_sub(MAX_PAD);
+    let mut start = match_start;
+    let mut i = match_start;
+    while i > left_limit {
+        i -= 1;
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            start = i + 1;
+            break;
+        }
+        if matches!(b, b'.' | b'!' | b'?')
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_whitespace()
+        {
+            start = i + 1;
+            break;
+        }
+        start = i;
+    }
+    // Snap to valid UTF-8 char boundary if left_limit landed mid-character.
+    while start < match_start && !text.is_char_boundary(start) {
+        start += 1;
+    }
+
+    // Scan right for newline or sentence-ending punctuation followed by whitespace/EOF.
+    let right_limit = (match_end + MAX_PAD).min(bytes.len());
+    let mut end = match_end;
+    let mut j = match_end;
+    while j < right_limit {
+        let b = bytes[j];
+        if b == b'\n' || b == b'\r' {
+            end = j;
+            break;
+        }
+        if matches!(b, b'.' | b'!' | b'?')
+            && (j + 1 == bytes.len() || bytes[j + 1].is_ascii_whitespace())
+        {
+            end = j + 1;
+            break;
+        }
+        j += 1;
+        end = j;
+    }
+    while end > match_end && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    text[start..end].trim().to_string()
+}
+
+fn find_ws_collapsed_span(text: &str, quote: &str) -> Option<(usize, usize)> {
+    let norm_q = collapse_ws(quote);
+    if norm_q.is_empty() {
+        return None;
+    }
+    let mut norm = String::with_capacity(text.len());
+    let mut orig_idx: Vec<usize> = Vec::with_capacity(text.len());
+    let mut prev_ws = false;
+    for (byte_pos, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if !prev_ws && !norm.is_empty() {
+                norm.push(' ');
+                orig_idx.push(byte_pos);
+            }
+            prev_ws = true;
+        } else {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            norm.push_str(s);
+            for off in 0..s.len() {
+                orig_idx.push(byte_pos + off);
+            }
+            prev_ws = false;
+        }
+    }
+    let pos = norm.find(&norm_q)?;
+    let start_byte = *orig_idx.get(pos)?;
+    let last_byte = *orig_idx.get(pos + norm_q.len() - 1)?;
+    let mut end_byte = last_byte + 1;
+    while end_byte < text.len() && !text.is_char_boundary(end_byte) {
+        end_byte += 1;
+    }
+    Some((start_byte, end_byte))
 }
 
 fn collapse_ws(s: &str) -> String {

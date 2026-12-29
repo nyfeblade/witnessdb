@@ -353,6 +353,23 @@ impl Parser {
                     body,
                 })
             }
+            "RESOLVE" => {
+                self.next();
+                self.expect_kw("RECHECK")?;
+                let id = self.parse_branch_name()?;
+                self.expect_kw("AS")?;
+                let verdict = self.expect_string()?;
+                let reason = if self.eat_kw("REASON") {
+                    self.expect_string()?
+                } else {
+                    String::new()
+                };
+                Ok(SqlStmt::ResolveRecheck {
+                    id,
+                    verdict,
+                    reason,
+                })
+            }
             "WORLD" => {
                 self.next();
                 self.expect_kw("HEALTH")?;

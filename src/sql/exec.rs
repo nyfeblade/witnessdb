@@ -1000,6 +1000,11 @@ fn exec_one(
                     &session.principal,
                 )
                 .map_err(|e| SqlError::runtime(e.to_string()))?;
+            let rechecks: Vec<String> = rep
+                .needs_recheck
+                .iter()
+                .map(|n| format!("{} ({})", n.assertion_id, n.minimal_diff))
+                .collect();
             let cascaded: Vec<String> = rep
                 .cascaded_stale
                 .iter()
@@ -1009,6 +1014,7 @@ fn exec_one(
                 columns: vec![
                     "new_source_id".into(),
                     "still_backed".into(),
+                    "needs_recheck".into(),
                     "directly_invalidated".into(),
                     "cascaded_stale".into(),
                     "watch_events".into(),
@@ -1016,11 +1022,70 @@ fn exec_one(
                 rows: vec![vec![
                     Some(rep.new_source_id),
                     Some(rep.still_backed.join(", ")),
+                    Some(rechecks.join(", ")),
                     Some(rep.directly_invalidated.join(", ")),
                     Some(cascaded.join(", ")),
                     Some(rep.watch_events.len().to_string()),
                 ]],
                 command_tag: "SUPERSEDE SOURCE".into(),
+            })
+        }
+        SqlStmt::ResolveRecheck {
+            id,
+            verdict,
+            reason,
+        } => {
+            let parsed_verdict =
+                crate::model::RecheckVerdict::parse(&verdict).map_err(SqlError::syntax)?;
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            h.session_mut().principal = session.principal.clone();
+            h.session_mut().role = session.role;
+            // Support unquoted `A-0001` (which SQL lexer tokenizes as `A` `-` `1` -> `"A-1"`) cleanly.
+            let resolved_id = if h.get_assertion(&id).map_err(SqlError::runtime)?.is_some() {
+                id
+            } else if let Some(num_str) = id.strip_prefix("A-") {
+                if let Ok(num) = num_str.parse::<u64>() {
+                    let padded = format!("A-{:04}", num);
+                    if h.get_assertion(&padded).map_err(SqlError::runtime)?.is_some() {
+                        padded
+                    } else {
+                        id
+                    }
+                } else {
+                    id
+                }
+            } else {
+                id
+            };
+            let rep = h
+                .resolve_recheck(
+                    &resolved_id,
+                    parsed_verdict,
+                    &reason,
+                    session.role,
+                    &session.principal,
+                )
+                .map_err(|e| SqlError::runtime(e.to_string()))?;
+            Ok(SqlResultSet {
+                columns: vec![
+                    "assertion_id".into(),
+                    "verdict".into(),
+                    "status".into(),
+                    "reason".into(),
+                    "cleared_downstream".into(),
+                    "updated_downstream".into(),
+                ],
+                rows: vec![vec![
+                    Some(rep.assertion_id),
+                    Some(rep.verdict.as_str().into()),
+                    Some(rep.status.as_str().into()),
+                    Some(rep.reason),
+                    Some(rep.cleared_downstream.join(", ")),
+                    Some(rep.updated_downstream.join(", ")),
+                ]],
+                command_tag: "RESOLVE RECHECK".into(),
             })
         }
         SqlStmt::WorldHealth { as_of_date } => {
@@ -1034,6 +1099,7 @@ fn exec_one(
                     "active".into(),
                     "pending_proposals".into(),
                     "disputed".into(),
+                    "needs_recheck".into(),
                     "premise_tainted".into(),
                     "stale_recheck".into(),
                     "open_gaps".into(),
@@ -1042,6 +1108,7 @@ fn exec_one(
                     Some(rep.active_in_effect.to_string()),
                     Some(rep.pending_proposals.to_string()),
                     Some(rep.disputed_assertions.join(", ")),
+                    Some(rep.needs_recheck_assertions.join(", ")),
                     Some(rep.premise_tainted_assertions.join(", ")),
                     Some(rep.stale_recheck_assertions.join(", ")),
                     Some(rep.open_gaps.to_string()),

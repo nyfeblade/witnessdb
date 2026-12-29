@@ -1,29 +1,49 @@
 # WitnessDB
 
-**WitnessDB** is a clean-slate, zero-dependency Rust database engine built to rethink how general-purpose databases work—from storage physics and schema evolution to incremental computation, transactions, vectors, and epistemic truth semantics.
+**WitnessDB — A database for AI agents that remembers what they know, why they believe it, and when they need to reconsider.**
+
+When a policy doc, code file, or upstream assumption changes, WitnessDB doesn't just keep stale facts around—it verifies every citing belief's quote and governing sentence, surfaces the exact minimal diff when a qualifier shifts, and ripples staleness through downstream conclusions automatically.
+
+### The "All → Enterprise" Causal Ripple
+
+```sql
+-- 1. Ground a belief chain in a policy document (captures quote + SHA-256 governing clause hash)
+REGISTER SOURCE 'adr:refund-v1' BODY 'All customers are eligible for a refund within 30 days.';
+PROPOSE policy.refund_scope = 'all_customers' SOURCE 'adr:refund-v1' QUOTE 'eligible for a refund within 30 days' LANE 1; -- A-0001
+PROPOSE customer_x.qualifies_30d_refund = true DERIVED_FROM 'A-0001' LANE 0;                                             -- A-0002
+
+-- 2. Reality changes: the quote substring still matches, but the governing qualifier flipped!
+SUPERSEDE SOURCE 'adr:refund-v1' WITH 'adr:refund-v2' BODY 'Enterprise customers are eligible for a refund within 30 days.';
+-- => needs_recheck: A-0001 ("All" -> "Enterprise") | cascaded_stale: A-0002@hop1
+
+-- 3. Evaluate ONLY the minimal diff and record the semantic verdict + explanation
+RESOLVE RECHECK A-0001 AS refuted REASON 'Policy narrowed from All to Enterprise; Customer X is on Free tier.';
+```
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full systems specification.
 
 ---
 
-## Three Strategic Pillars (v4)
+## Three Strategic Pillars
 
 1. **"Git for Truth" (Agent Memory Layer):**
    - **Hierarchical Slash Branches & 100% Atomic Full-Keyspace 3-Way Merges (`src/storage/repo.rs`, `src/relational/engine.rs`, `src/engine/merge.rs`):** Supports `/` branch names (`agent/hotl-run-1`, `team/eval-7`) with Git-style prefix-collision guards. `MERGE BRANCH` merges **both** relational rows/schemas/indexes/vectors/DBSP views (`rel/*`) **and** epistemic assertions/sources/causal edges/BM25 postings (`a/*`, `src/*`, `idx/*`, `tok/*`, `meta/seq`) atomically in a single Prolly Tree commit.
-   - **Lane 2 Governed Proposals, Cross-Process Locking & Multi-Agent Write Coalescing (`src/storage/lock.rs`, `src/unified.rs`, `src/relational/concurrent.rs`, `src/mcp.rs`):** Agents safely branch memory, propose facts in Lane 2 (`PROPOSE ... LANE 2`), and await Reviewer acceptance (`SHOW PROPOSALS`, `ACCEPT PROPOSAL`, `REJECT PROPOSAL`). Independent OS processes opening the same `.witnessdb` directory (concurrent stdio `witness mcp` sessions, `witness sync` Git hooks, and CLI commands) coordinate cleanly via POSIX `flock(2)` on `<db_dir>/LOCK` + incremental CAS tail/ref reload-on-access so zero facts are lost. `witness mcp` enforces server-side `--role` / `WITNESS_ROLE` pinning (defaulting to least-privilege `Contributor`, rejecting self-declared `"role": "Owner"`). Under heavy in-process agent fleets (10–16+ writers), `GroupCommitHandle` (`spawn_group_commit_writer`) coalesces concurrent writes into single atomic WAL batches with jittered `commit_with_retry`.
-2. **Live Self-Consistent World Model (`src/engine/world.rs`):**
-   - **Source-Change Causal Ripple (`SUPERSEDE SOURCE` / `supersede_source`):** Reverse source index (`idx/src/*`) finds every active assertion citing an updated source, re-verifies verbatim quotes against the new body, re-anchors intact assertions (`still_backed`) for multi-commit chains, marks broken assertions `premise_tainted`, cascades transitive taint across `idx/dep/*` with hop depth, and triggers standing `WatchSpec` rules atomically.
-   - **Read-Only Git Listener (`witness sync` & Opt-In Git Hooks, `src/git_sync.rs`):** Listens to Git without managing Git (never wraps `git commit`, never duplicates code history, never touches branches/PRs). Reads changed files via `git diff-tree` / `git show`, matches active tracked `repo:<path>@<commit>` sources in WitnessDB, and fires `SUPERSEDE SOURCE` automatically (`witness install-git-hook` adds non-blocking `post-commit` and `post-merge` listeners that stay silent unless beliefs actually break).
-   - **Live World Health (`WORLD HEALTH` / `world_health`):** Reports active beliefs, pending proposals, disputed conflicts, premise-tainted beliefs, stale recheck-due beliefs, and open knowledge gaps.
+   - **Lane 2 Governed Proposals, Cross-Process Locking & Multi-Agent Write Coalescing (`src/storage/lock.rs`, `src/unified.rs`, `src/relational/concurrent.rs`, `src/mcp.rs`):** Agents safely branch memory, propose facts in Lane 2 (`PROPOSE ... LANE 2`), and await Reviewer acceptance (`SHOW PROPOSALS`, `ACCEPT PROPOSAL`, `REJECT PROPOSAL`). Independent OS processes opening the same `.witness` / `.witnessdb` directory (concurrent stdio `witness mcp` sessions, `witness sync-git` Git hooks, and CLI commands) coordinate cleanly via POSIX `flock(2)` on `<db_dir>/LOCK` + incremental CAS tail/ref reload-on-access so zero facts are lost. `witness mcp` enforces server-side `--role` / `WITNESS_ROLE` pinning (defaulting to least-privilege `Contributor`, rejecting self-declared `"role": "Owner"`). Under heavy in-process agent fleets (10–16+ writers), `GroupCommitHandle` (`spawn_group_commit_writer`) coalesces concurrent writes into single atomic WAL batches with jittered `commit_with_retry`.
+2. **Live Self-Consistent World Model (`src/engine/world.rs`, `src/git_sync.rs`):**
+   - **Clause-Level Context Hashing & Causal Ripple (`SUPERSEDE SOURCE`, `RESOLVE RECHECK`):** Reverse source index (`idx/src/*`) locates every active assertion citing an updated source. Exact governing clause unchanged → `still_backed` (re-anchored for multi-commit chains). Quote substring intact but governing sentence/qualifier changed → `needs_recheck` with minimal `old_clause` vs `new_clause` diff + transitive `cascaded_stale` across `idx/dep/*` with hop depth. Quote removed → `directly_invalidated` / `premise_tainted`. External agents or humans resolve only the minimal diff via `RESOLVE RECHECK <id> AS still_backed|refuted|disputed REASON "..."`.
+   - **Read-Only Git Staleness Listener (`witness sync-git`):** Listens to Git without managing Git (never wraps `git commit`, never duplicates code history in WitnessDB, keeps `.witness/` gitignored). Diffs changed files via read-only `git diff-tree` / `git show`, matches tracked `repo:<path>@<commit>` sources in WitnessDB, and fires `SUPERSEDE SOURCE` automatically.
+   - **Live World Health (`WORLD HEALTH` / `world_health`):** Reports active beliefs, pending proposals, disputed conflicts, pending `needs_recheck` diffs, premise-tainted beliefs, stale recheck-due beliefs, and open knowledge gaps.
 3. **Auditable AI System of Record (`src/crypto.rs`, `src/engine/audit.rs`, `src/enterprise.rs`, `src/backup.rs`, `sdks/`):**
    - **Cryptographic Forensic Audit Certificates (`AUDIT BELIEF ... AS OF COMMIT ... AT VALID ...`):** Answers *"what did the AI believe on Tuesday, and which exact quote backed it?"* with live byte-level CAS quote re-verification and a tamper-evident SHA-256 `certificate_hash` (`verify_seal()`).
-   - **GDPR Right-to-be-Forgotten Crypto-Shredding (`REGISTER SOURCE ... ENCRYPT SUBJECT`, `SHRED SUBJECT`):** Pure-Rust RFC 2104 HMAC-SHA256 + SHA-256 CTR per-subject envelope encryption (`WDB_ENV1:...`) backed by un-Merkle'd `keystore.json` (excluded from backups by default; omitted from BM25 postings). Shredding destroys a subject's 256-bit DEK in `O(1)` across all historical snapshots while preserving 100% of historical Merkle Commit hashes. *(Note: `WDB_ENV1` is a zero-dependency proof-of-architecture; regulated production deployments handling live PII should replace the cipher/keystore backend with an audited AEAD such as AES-256-GCM or ChaCha20-Poly1305 plus an external KMS/HSM.)*
+   - **GDPR Right-to-be-Forgotten Crypto-Shredding (`REGISTER SOURCE ... ENCRYPT SUBJECT`, `SHRED SUBJECT`):** Per-subject envelope encryption (`WDB_ENV1:...`) backed by un-Merkle'd `keystore.json` (excluded from backups by default; omitted from BM25 postings). Shredding destroys a subject's 256-bit DEK in `O(1)` across all historical snapshots while preserving 100% of historical Merkle Commit hashes. *(Note: `WDB_ENV1` is a proof-of-architecture; regulated production deployments handling live PII should replace the cipher/keystore backend with an audited AEAD such as AES-256-GCM or ChaCha20-Poly1305 plus an external KMS/HSM.)*
    - **Enterprise IAM, Audit Log, Metrics, PITR Backups & Portable `.wdb`:** Default-deny `ClaimMapper` (`role`, `teams`, `private`, `secret` over Postgres startup options), structured `audit.jsonl`, lock-free `EngineMetrics` (`SHOW METRICS`), incremental S3-layout PITR mirrors (`witness backup` / `restore`), and single-file SHA-256-sealed `.wdb` archives (`witness export-wdb` / `import-wdb`).
-   - **Zero-Dependency Client SDKs:** Pure stdlib Python ([sdks/python/witnessdb.py](./sdks/python/witnessdb.py)) and Node/TypeScript ([sdks/typescript/witnessdb.ts](./sdks/typescript/witnessdb.ts)) clients over `witness serve --pg`.
+   - **Client SDKs:** Pure stdlib Python ([sdks/python/witnessdb.py](./sdks/python/witnessdb.py)) and Node/TypeScript ([sdks/typescript/witnessdb.ts](./sdks/typescript/witnessdb.ts)) clients over `witness serve --pg`.
 
 ---
 
-## Core Capabilities (v3 SQL + PgWire + v2 General-Purpose Engine + v1 Epistemic Kernel)
+## Core Architecture & Engineering Traits
+
+- **Zero-Dependency Pure Rust Engine:** Compiles offline with `std` only—no external Rust crates, no native C bindings, single static binary covering storage, SQL, PgWire, MCP, vectors, BM25, and epistemic resolution.
 
 - **PostgreSQL v3.0 Wire Protocol TCP Server & Full SQL Engine (`src/pgwire.rs`, `src/sql/`):**
   - Speaks real PostgreSQL Frontend/Backend Protocol v3.0 (`SSLRequest`, `StartupMessage`, Simple `'Q'` and Extended `'P'/'B'/'D'/'E'/'C'/'S'` with `$1..$N` parameter binding, SQLSTATE error codes `40001`/`23514`/`42601`/`25P02`, per-connection `SessionState`).
@@ -67,14 +87,14 @@ Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at
 # Build release binary (zero external crates, compiles offline)
 cargo build --release
 
-# Run all 55 unit, integration, pgwire TCP, unified harness, v4 pillars/enterprise, real Git sync/hooks,
+# Run all 58 unit, integration, pgwire TCP, unified harness, clause-recheck, real Git sync/hooks,
 # multi-process MCP flock/role-pinning, CanonBench, Prolly & DBSP fuzz, SIGKILL crash, 40-seed DST, and OCC tests
 cargo test --release
 
-# Read-only Git listener: auto-supersede tracked `repo:<path>@<commit>` sources when files change
-cargo run --release -- --db ./.witnessdb sync --repo .
-cargo run --release -- --db ./.witnessdb install-git-hook --repo .     # opt-in non-blocking post-commit & post-merge hooks
-cargo run --release -- uninstall-git-hook --repo .                      # cleanly removes hook blocks
+# Read-only Git staleness sync: auto-fires SUPERSEDE SOURCE on changed tracked `repo:<path>@<commit>` files
+cargo run --release -- --db ./.witness sync-git --repo . --from HEAD~1 --to HEAD
+cargo run --release -- --db ./.witness install-git-hook --repo .   # opt-in non-blocking post-commit & post-merge hooks
+cargo run --release -- uninstall-git-hook --repo .                  # cleanly removes hook blocks
 
 # Launch the PostgreSQL v3.0 wire protocol TCP server (connect with psql, Python/TS SDK, or any Postgres driver)
 cargo run --release -- --db ./my.witnessdb serve --pg 127.0.0.1:5432
@@ -106,6 +126,16 @@ cargo run --release -- demo
 cargo run --release -- bench
 cargo run --release -- --db ./my.witnessdb repl
 cargo run --release -- --db ./my.witnessdb --role contributor mcp   # default least-privilege agent role (use --role reviewer/owner to promote)
+```
+
+## Opt-In Read-Only Git `post-commit` Hook
+
+WitnessDB listens to Git strictly read-only—never wrap `git commit`, never copy code history into WitnessDB, and keep `.witness/` in `.gitignore`. Drop this into `.git/hooks/post-commit` (or run `witness install-git-hook`):
+
+```sh
+#!/bin/sh
+# Silent unless a tracked repo:<path>@<commit> belief went stale; never blocks git commit
+witness --db .witness sync-git --repo . --from HEAD~1 --to HEAD --quiet || true
 ```
 
 ## Example Python SDK Session (`sdks/python/witnessdb.py`)
