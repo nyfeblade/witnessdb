@@ -567,10 +567,23 @@ pub fn resolve(
                 && (!ai.value.equals_loose(&aj.value) || ai.polarity != aj.polarity);
             if explicit_conflict {
                 clash_pairs.push((i, j, "explicit_conflict_link".to_string()));
-            } else if polarity_clash {
-                clash_pairs.push((i, j, "polarity_contradiction".to_string()));
-            } else if key_collision {
-                clash_pairs.push((i, j, "functional_key_collision".to_string()));
+            } else if polarity_clash || key_collision {
+                let cclass = crate::model::classify_conflict(ai, aj);
+                if cclass == crate::model::ConflictClass::Contradiction {
+                    let kind = if polarity_clash {
+                        "polarity_contradiction"
+                    } else {
+                        "functional_key_collision"
+                    };
+                    clash_pairs.push((i, j, kind.to_string()));
+                } else {
+                    trace.push(format!(
+                        "stage2: non-contradictory {} between {} and {} (no false dispute)",
+                        cclass.as_str(),
+                        ai.id,
+                        aj.id
+                    ));
+                }
             }
         }
     }

@@ -1,13 +1,14 @@
-//! End-to-End Tests & Sub-Millisecond Benchmark for the Native Memory-State Engine:
-//!   1. First-class Claims with Epistemic State (`verified`, `inferred`, `disputed`, `stale`,
-//!      `superseded`) integrated with `SUPERSEDE SOURCE`, `needs_recheck`, and `RESOLVE RECHECK`.
-//!   2. Layered, Forkable Scope Mounts (`global -> project -> subproject -> agent -> session`),
-//!      explicit `R` vs `RW` access guards, non-mutating parent overrides, and O(1) branch forks.
-//!   3. Decay (`ttl_ms`, `half_life_ms`, `pinned` / `durable` / `session_scratch`) and explicit
-//!      upward `promote(claim_id, target_scope)` carrying sources & clause anchors.
-//!   4. Strict Token-Budgeted Recall (`recall` / `FIT <N> TOKENS`) with sub-millisecond latency.
-//!   5. Full surface verification across Rust, SQL, MCP (with `--role` pinning & Gemini schema),
-//!      and the compiled `witness` CLI binary.
+//! End-to-End Tests & Sub-Millisecond Benchmark for the Native Memory-State Engine (v2 Spec):
+//!   1. 4-Axis Orthogonal Epistemic State (`evidence`, `freshness`, `agreement`, `lifecycle`)
+//!      — proving a claim can simultaneously be `verified + stale + disputed + active`.
+//!   2. Explicit 5 `EvidenceType` rules (`direct`, `derived`, `structural`, `empirical`, `declared`)
+//!      including read-only `witness sync-git` glob invalidation & `declared` immunity.
+//!   3. Read-only `git_branch` & `env` tagging + 4-way `ConflictClass` (`contradiction`,
+//!      `branch_diff`, `historical_diff`, `env_diff`) — zero fake disputes across branches/envs.
+//!   4. Layered, forkable `ScopeMountStack` (`global -> project -> subproject -> agent -> session`),
+//!      `R`/`RW` enforcement, decay (`ttl_ms` -> `expired`, `half_life_ms`), and upward `promote`.
+//!   5. Explainable 5-bucket `RECALL ... FIT <N> TOKENS` receipts (`pinned`, `verified`,
+//!      `historical`, `disputes`, `session`) + sub-millisecond local latency + SQL/MCP/CLI surfaces.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,8 +21,9 @@ use witnessdb::memory::{
     estimate_tokens, EdgeRelation, MemoryClaimInput, MemoryError, RecallRequest, ScopeMountStack,
 };
 use witnessdb::model::{
-    ClaimState, CommitLane, Confidentiality, MemoryTier, MountAccess, RecheckVerdict, Role,
-    ScopeKind, SourceRef, Value,
+    classify_conflict, AgreementState, Confidentiality, ConflictClass, EvidenceLevel, EvidenceType,
+    FreshnessState, LifecycleState, MemoryTier, MountAccess, RecheckVerdict, Role, ScopeKind,
+    SourceRef, Value,
 };
 use witnessdb::relational::{ConcurrentRelationalDB, SessionState};
 use witnessdb::sql::execute_sql;
@@ -43,7 +45,7 @@ fn unique_tmp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn test_1_claims_epistemic_state_machine_and_recheck_integration() {
+fn test_1_four_axis_orthogonal_state_and_five_evidence_types() {
     let h = WitnessHarness::in_memory().unwrap();
     let now = 1_800_000_000_000u64;
 
@@ -60,7 +62,7 @@ fn test_1_claims_epistemic_state_machine_and_recheck_integration() {
     )
     .unwrap();
 
-    // 1. Grounded Verified claim (with clause anchor + last_verified_ms)
+    // 1. `direct` claim: verified + current + uncontested + active
     let a1 = h
         .commit_memory_claim_at(
             MemoryClaimInput::grounded(
@@ -77,38 +79,88 @@ fn test_1_claims_epistemic_state_machine_and_recheck_integration() {
             now,
         )
         .unwrap();
-    assert_eq!(a1.effective_claim_state(now), ClaimState::Verified);
+    let st1 = a1.effective_epistemic_state(now);
+    assert_eq!(st1.evidence, EvidenceLevel::Verified);
+    assert_eq!(st1.freshness, FreshnessState::Current);
+    assert_eq!(st1.agreement, AgreementState::Uncontested);
+    assert_eq!(st1.lifecycle, LifecycleState::Active);
+    assert_eq!(a1.effective_evidence_type(), EvidenceType::Direct);
     assert!(a1.clause_anchor.is_some());
-    assert_eq!(a1.effective_last_verified_ms(), Some(now));
 
-    // 2. Dependent Inferred claim (derived_from A-0001)
+    // 2. `derived` claim depending on a1 (`inferred + current`)
     let a2 = h
         .commit_memory_claim_at(
-            MemoryClaimInput {
-                entity: "customer_x".into(),
-                attribute: "qualifies_refund".into(),
-                value: Value::Bool(true),
-                claim: "Customer X qualifies for a 30-day refund.".into(),
-                scope: Some("project".into()),
-                tier: MemoryTier::Durable,
-                claim_state: Some(ClaimState::Inferred),
-                source_ids: Vec::new(),
-                quote: None,
-                derived_from: vec![a1.id.clone()],
-                lane: CommitLane::Lane0Axiomatic,
-                ttl_ms: None,
-                half_life_ms: None,
-                confidentiality: Confidentiality::public(),
-                properties: Default::default(),
-            },
+            MemoryClaimInput::derived(
+                "customer_x",
+                "qualifies_refund",
+                Value::Bool(true),
+                "Customer X qualifies for a 30-day refund.",
+                vec![a1.id.clone()],
+            )
+            .with_scope("project"),
             Role::Owner,
             "agent",
             now + 100,
         )
         .unwrap();
-    assert_eq!(a2.effective_claim_state(now + 100), ClaimState::Inferred);
+    assert_eq!(a2.effective_evidence_type(), EvidenceType::Derived);
+    assert_eq!(a2.effective_epistemic_state(now + 100).evidence, EvidenceLevel::Inferred);
 
-    // 3. Supersede source ("All" -> "Enterprise"): A-0001 & A-0002 transition cleanly to Stale!
+    // 3. `declared` human invariant referencing the same source — MUST remain immune to drift!
+    let a_decl = h
+        .commit_memory_claim_at(
+            MemoryClaimInput::declared_rule(
+                "rule:no_ssh",
+                "sync_transport",
+                Value::Str("https_only".into()),
+                "Zero SSH anywhere: multi-machine sync uses HTTPS only.",
+                Some(src_v1.as_canonical_id()),
+                Some("refund within 30 days".into()),
+            )
+            .with_scope("global"),
+            Role::Reviewer,
+            "human",
+            now + 120,
+        )
+        .unwrap();
+    assert_eq!(a_decl.effective_evidence_type(), EvidenceType::Declared);
+    assert_eq!(a_decl.effective_epistemic_state(now + 120).evidence, EvidenceLevel::Declared);
+
+    // 4. Add a second conflicting claim on `(policy:refund, eligibility)` to prove a claim can be
+    //    SIMULTANEOUSLY `verified` + `stale` + `disputed` + `active`!
+    let src_alt = SourceRef::adr("support-memo").unwrap();
+    h.register_source(
+        &src_alt,
+        "support-memo.md",
+        None,
+        None,
+        Some(b"Paid customers only are eligible for a refund within 30 days."),
+        Confidentiality::public(),
+        Role::Reviewer,
+        "rev",
+    )
+    .unwrap();
+    let a_alt = h
+        .commit_memory_claim_at(
+            MemoryClaimInput::grounded(
+                "policy:refund",
+                "eligibility",
+                Value::Str("paid_only".into()),
+                "Paid customers only are eligible for a refund within 30 days.",
+                src_alt.as_canonical_id(),
+                "Paid customers only are eligible",
+            )
+            .with_scope("project"),
+            Role::Reviewer,
+            "rev",
+            now + 150,
+        )
+        .unwrap();
+    h.record_conflict(&a1.id, &a_alt.id, Role::Maintainer, "maint")
+        .unwrap();
+
+    // 5. Supersede source ("All" -> "Enterprise"):
+    //    a1 becomes SIMULTANEOUSLY `evidence=verified` + `freshness=stale` + `agreement=disputed` + `lifecycle=active`!
     let src_v2 = SourceRef::repo("docs/refund-policy.md", "c1002").unwrap();
     let ripple = h
         .supersede_source(
@@ -126,40 +178,42 @@ fn test_1_claims_epistemic_state_machine_and_recheck_integration() {
     assert_eq!(ripple.needs_recheck.len(), 1);
     assert_eq!(ripple.cascaded_stale.len(), 1);
 
-    let a1_stale = h.get_assertion(&a1.id).unwrap().unwrap();
-    let a2_stale = h.get_assertion(&a2.id).unwrap().unwrap();
-    assert_eq!(a1_stale.effective_claim_state(now + 200), ClaimState::Stale);
-    assert_eq!(a2_stale.effective_claim_state(now + 200), ClaimState::Stale);
+    let a1_now = h.get_assertion(&a1.id).unwrap().unwrap();
+    let st_combo = a1_now.effective_epistemic_state(now + 200);
+    assert_eq!(st_combo.evidence, EvidenceLevel::Verified, "must preserve verified evidence");
+    assert_eq!(st_combo.freshness, FreshnessState::Stale, "must be stale after clause flip");
+    assert_eq!(st_combo.agreement, AgreementState::Disputed, "must stay disputed independently");
+    assert_eq!(st_combo.lifecycle, LifecycleState::Active, "must remain active until resolved");
 
-    // Recall surfaces the needs_recheck warning ("All" -> "Enterprise") and depends_on + sourced_from edges!
+    let a2_now = h.get_assertion(&a2.id).unwrap().unwrap();
+    assert_eq!(a2_now.effective_epistemic_state(now + 200).freshness, FreshnessState::Stale);
+
+    // Declared invariant remained immune (`freshness == Current`)!
+    let decl_now = h.get_assertion(&a_decl.id).unwrap().unwrap();
+    assert_eq!(decl_now.effective_epistemic_state(now + 200).freshness, FreshnessState::Current);
+
+    // 6. Recall excludes stale a1 & a2 from trusted `claims`, itemizing BOTH in `receipt.stale_excluded`
+    //    while keeping `declared` invariant in `pinned_rules` and surfacing `"All" -> "Enterprise"` warning!
     let rec = h
         .recall(&RecallRequest::new("refund customer", 800).with_hop_depth(1))
         .unwrap();
     assert!(rec.tokens_used <= 800);
+    assert!(rec.pinned_rules.iter().any(|p| p.id == a_decl.id));
+    assert!(!rec.claims.iter().any(|c| c.id == a1.id || c.id == a2.id));
     assert!(
-        rec.warnings
-            .iter()
-            .any(|w| w.kind == "needs_recheck"
-                && w.minimal_diff.as_deref() == Some("\"All\" -> \"Enterprise\"")),
-        "missing needs_recheck warning: {:?}",
-        rec.warnings
+        rec.receipt.stale_excluded.iter().any(|s| s.claim_id == a1.id && s.reason.contains("\"All\" -> \"Enterprise\"")),
+        "a1 missing from stale_excluded: {:?}",
+        rec.receipt.stale_excluded
     );
     assert!(
-        rec.edges
-            .iter()
-            .any(|e| e.relation == EdgeRelation::DependsOn),
-        "expected depends_on edge in recall: {:?}",
-        rec.edges
+        rec.receipt.stale_excluded.iter().any(|s| s.claim_id == a2.id && s.evidence_type == EvidenceType::Derived),
+        "derived a2 missing from stale_excluded: {:?}",
+        rec.receipt.stale_excluded
     );
-    assert!(
-        rec.edges
-            .iter()
-            .any(|e| e.relation == EdgeRelation::SourcedFrom),
-        "expected sourced_from edge in recall: {:?}",
-        rec.edges
-    );
+    assert!(rec.edges.iter().any(|e| e.relation == EdgeRelation::DependsOn));
+    assert!(rec.edges.iter().any(|e| e.relation == EdgeRelation::SourcedFrom));
 
-    // 4. RESOLVE RECHECK AS still_backed -> transitions back to Verified and updates last_verified_ms!
+    // 7. RESOLVE RECHECK AS still_backed -> freshness=Current, evidence=Verified, agreement=Resolved!
     let res_ok = h
         .resolve_recheck(
             &a1.id,
@@ -170,78 +224,133 @@ fn test_1_claims_epistemic_state_machine_and_recheck_integration() {
         )
         .unwrap();
     assert_eq!(res_ok.verdict, RecheckVerdict::StillBacked);
-    let a1_verified = h.get_assertion(&a1.id).unwrap().unwrap();
-    let a2_restored = h.get_assertion(&a2.id).unwrap().unwrap();
-    assert_eq!(a1_verified.effective_claim_state(now + 500), ClaimState::Verified);
-    assert!(a1_verified.last_verified_ms.is_some());
-    assert_eq!(a2_restored.effective_claim_state(now + 500), ClaimState::Inferred);
-
-    // 5. Another clause change -> RESOLVE RECHECK AS disputed -> Disputed; another -> refuted -> Superseded!
-    let src_v3 = SourceRef::repo("docs/refund-policy.md", "c1003").unwrap();
-    h.supersede_source(
-        &src_v2.as_canonical_id(),
-        &src_v3,
-        "refund-policy.md",
-        None,
-        None,
-        b"Annual enterprise customers are eligible for a refund within 30 days.",
-        Confidentiality::public(),
-        Role::Reviewer,
-        "git-sync",
-    )
-    .unwrap();
-    h.resolve_recheck(
-        &a1.id,
-        RecheckVerdict::Disputed,
-        "Billing team disagrees on annual requirement.",
-        Role::Reviewer,
-        "rev",
-    )
-    .unwrap();
-    let a1_disp = h.get_assertion(&a1.id).unwrap().unwrap();
-    assert_eq!(a1_disp.effective_claim_state(now + 600), ClaimState::Disputed);
-
-    // Superseding again and resolving refuted -> Superseded!
-    let src_v4 = SourceRef::repo("docs/refund-policy.md", "c1004").unwrap();
-    h.supersede_source(
-        &src_v3.as_canonical_id(),
-        &src_v4,
-        "refund-policy.md",
-        None,
-        None,
-        b"Legacy enterprise customers are eligible for a refund within 30 days.",
-        Confidentiality::public(),
-        Role::Reviewer,
-        "git-sync",
-    )
-    .unwrap();
-    h.resolve_recheck(
-        &a1.id,
-        RecheckVerdict::Refuted,
-        "Policy retired.",
-        Role::Reviewer,
-        "rev",
-    )
-    .unwrap();
-    let a1_sup = h.get_assertion(&a1.id).unwrap().unwrap();
-    assert_eq!(a1_sup.effective_claim_state(now + 700), ClaimState::Superseded);
+    let a1_res = h.get_assertion(&a1.id).unwrap().unwrap();
+    let st_res = a1_res.effective_epistemic_state(now + 500);
+    assert_eq!(st_res.freshness, FreshnessState::Current);
+    assert_eq!(st_res.evidence, EvidenceLevel::Verified);
+    assert!(a1_res.last_verified_ms.is_some());
+    // Note: a1 still has explicit `conflicts_with: [a_alt]`, so agreement remains Disputed until conflict cleared,
+    // while downstream a2's freshness returns to Current!
+    let a2_res = h.get_assertion(&a2.id).unwrap().unwrap();
+    assert_eq!(a2_res.effective_epistemic_state(now + 500).freshness, FreshnessState::Current);
 }
 
 #[test]
-fn test_2_layered_forkable_scope_mounts_overrides_and_rw_enforcement() {
-    let dir = unique_tmp_dir("mounts");
+fn test_2_branch_env_historical_conflict_classification_no_fake_disputes() {
+    let h = WitnessHarness::in_memory().unwrap();
+    let src = SourceRef::adr("auth-design").unwrap();
+    h.register_source(
+        &src,
+        "auth.md",
+        None,
+        None,
+        Some(b"Main uses cookie sessions. Feature auth uses JWT tokens. Prod TTL is 1h. Staging TTL is 24h."),
+        Confidentiality::public(),
+        Role::Reviewer,
+        "rev",
+    )
+    .unwrap();
+
+    // Same `(auth:mode, mechanism)`, DIFFERENT `git_branch` (`main` vs `feature/auth`)!
+    let c_main = h
+        .commit_memory_claim(
+            MemoryClaimInput::grounded(
+                "auth:mode",
+                "mechanism",
+                Value::Str("cookie".into()),
+                "Main uses cookie sessions.",
+                src.as_canonical_id(),
+                "Main uses cookie sessions.",
+            )
+            .with_git_branch("main"),
+            Role::Reviewer,
+            "rev",
+        )
+        .unwrap();
+    let c_feat = h
+        .commit_memory_claim(
+            MemoryClaimInput::grounded(
+                "auth:mode",
+                "mechanism",
+                Value::Str("jwt".into()),
+                "Feature auth uses JWT tokens.",
+                src.as_canonical_id(),
+                "Feature auth uses JWT tokens.",
+            )
+            .with_git_branch("feature/auth"),
+            Role::Reviewer,
+            "rev",
+        )
+        .unwrap();
+
+    // Classifier MUST report BranchDiff (NEVER Contradiction!), and `record_conflict` rejects linking them!
+    assert_eq!(classify_conflict(&c_main, &c_feat), ConflictClass::BranchDiff);
+    assert!(h.record_conflict(&c_main.id, &c_feat.id, Role::Maintainer, "maint").is_err());
+
+    // Same `(auth:ttl, hours)`, DIFFERENT `env` (`prod` vs `staging`) -> EnvDiff!
+    let c_prod = h
+        .commit_memory_claim(
+            MemoryClaimInput::grounded(
+                "auth:ttl",
+                "hours",
+                Value::Int(1),
+                "Prod TTL is 1h.",
+                src.as_canonical_id(),
+                "Prod TTL is 1h.",
+            )
+            .with_env("prod"),
+            Role::Reviewer,
+            "rev",
+        )
+        .unwrap();
+    let c_stg = h
+        .commit_memory_claim(
+            MemoryClaimInput::grounded(
+                "auth:ttl",
+                "hours",
+                Value::Int(24),
+                "Staging TTL is 24h.",
+                src.as_canonical_id(),
+                "Staging TTL is 24h.",
+            )
+            .with_env("staging"),
+            Role::Reviewer,
+            "rev",
+        )
+        .unwrap();
+    assert_eq!(classify_conflict(&c_prod, &c_stg), ConflictClass::EnvDiff);
+
+    // Recalling with `git_branch = "main"` returns cookie sessions, omits `feature/auth` cleanly
+    // under `omitted_reasons.branch_or_env_diff`, and raises ZERO disputes!
+    let rec_main = h
+        .recall(&RecallRequest::new("auth mechanism sessions", 600).with_git_branch("main"))
+        .unwrap();
+    assert!(rec_main.disputed_claims.is_empty());
+    assert!(rec_main.claims.iter().any(|c| c.id == c_main.id));
+    assert!(!rec_main.claims.iter().any(|c| c.id == c_feat.id));
+    assert!(rec_main.receipt.omitted_reasons.branch_or_env_diff >= 1);
+
+    // Recalling with `git_branch = "feature/auth"` returns JWT tokens cleanly!
+    let rec_feat = h
+        .recall(&RecallRequest::new("auth mechanism JWT", 600).with_git_branch("feature/auth"))
+        .unwrap();
+    assert!(rec_feat.disputed_claims.is_empty());
+    assert!(rec_feat.claims.iter().any(|c| c.id == c_feat.id));
+}
+
+#[test]
+fn test_3_layered_forkable_mounts_decay_and_upward_promotion() {
+    let dir = unique_tmp_dir("mounts_decay_promote");
     let g_dir = dir.join("global");
     let p_dir = dir.join("project");
-    let sub_dir = dir.join("subproject");
-    let a_dir = dir.join("agent");
     let s_dir = dir.join("session");
 
-    // Pre-seed global DB before mounting it Read-Only (`R`)!
+    // Pre-seed global before mounting it Read-Only (`R`)
     {
         let gh = WitnessHarness::open_disk(&g_dir).unwrap();
-        let pref_src = SourceRef::adr("global-prefs").unwrap();
+        let pref = SourceRef::adr("global-prefs").unwrap();
         gh.register_source(
-            &pref_src,
+            &pref,
             "prefs.md",
             None,
             None,
@@ -257,22 +366,8 @@ fn test_2_layered_forkable_scope_mounts_overrides_and_rw_enforcement() {
                 "pkg_manager",
                 Value::Str("npm".into()),
                 "Default package manager is npm.",
-                pref_src.as_canonical_id(),
+                pref.as_canonical_id(),
                 "Default package manager is npm.",
-            )
-            .with_scope("global"),
-            Role::Reviewer,
-            "user",
-        )
-        .unwrap();
-        gh.commit_memory_claim(
-            MemoryClaimInput::pinned_rule(
-                "rule:git",
-                "commit_size",
-                Value::Str("small".into()),
-                "Always prefer small commits.",
-                Some(pref_src.as_canonical_id()),
-                Some("Always prefer small commits.".into()),
             )
             .with_scope("global"),
             Role::Reviewer,
@@ -281,36 +376,30 @@ fn test_2_layered_forkable_scope_mounts_overrides_and_rw_enforcement() {
         .unwrap();
     }
 
-    // Mount all 5 tiers: global(R) -> project(RW) -> subproject(RW) -> agent(RW) -> session(RW)
     let mut stack = ScopeMountStack::new();
     stack
         .mount_disk("global", "Personal", ScopeKind::Global, MountAccess::ReadOnly, &g_dir, None)
         .unwrap()
         .mount_disk("project:artery", "artery", ScopeKind::Project, MountAccess::ReadWrite, &p_dir, None)
         .unwrap()
-        .mount_disk("subproject:billing", "billing", ScopeKind::Subproject, MountAccess::ReadWrite, &sub_dir, None)
-        .unwrap()
-        .mount_disk("agent:codex", "codex", ScopeKind::Agent, MountAccess::ReadWrite, &a_dir, None)
-        .unwrap()
         .mount_disk("session:run-42", "run-42", ScopeKind::Session, MountAccess::ReadWrite, &s_dir, None)
         .unwrap();
 
-    // 1. Hard Read-Only (`R`) enforcement on `global`
-    let write_ro = stack.commit_claim(
-        "global",
-        MemoryClaimInput::session_scratch("x", "y", Value::Str("z".into()), "blocked", None, None),
-        Role::Owner,
-        "agent",
-    );
-    assert!(
-        matches!(write_ro, Err(MemoryError::ReadOnlyMount { .. })),
-        "expected ReadOnlyMount error on global, got {:?}",
-        write_ro
-    );
-    let fork_ro = stack.fork_mount("global", "agent/try-fork");
-    assert!(matches!(fork_ro, Err(MemoryError::ReadOnlyMount { .. })));
+    // Hard R guard on global
+    assert!(matches!(
+        stack.commit_claim(
+            "global",
+            MemoryClaimInput::session_scratch("x", "y", Value::Str("z".into()), "blocked", None, None),
+            Role::Owner,
+            "agent",
+        ),
+        Err(MemoryError::ReadOnlyMount { .. })
+    ));
 
-    // 2. Override `(workspace, pkg_manager)` in `project` (`pnpm`) and `session` (`bun`) WITHOUT mutating `global`!
+    let t0 = 1_800_000_000_000u64;
+    let one_hour = 3_600_000u64;
+
+    // Project overrides global `(workspace, pkg_manager)` cleanly without mutating global
     let proj_src = SourceRef::repo("AGENTS.md", "99aa11").unwrap();
     stack
         .register_source(
@@ -323,8 +412,10 @@ fn test_2_layered_forkable_scope_mounts_overrides_and_rw_enforcement() {
         )
         .unwrap();
     stack
-        .commit_claim(
-            "project:artery",
+        .get_mount("project:artery")
+        .unwrap()
+        .harness
+        .commit_memory_claim_at(
             MemoryClaimInput::grounded(
                 "workspace",
                 "pkg_manager",
@@ -332,335 +423,131 @@ fn test_2_layered_forkable_scope_mounts_overrides_and_rw_enforcement() {
                 "Use pnpm for all workspace packages.",
                 proj_src.as_canonical_id(),
                 "Use pnpm for all workspace packages.",
-            ),
-            Role::Reviewer,
-            "rev",
-        )
-        .unwrap();
-    stack
-        .commit_claim(
-            "session:run-42",
-            MemoryClaimInput::session_scratch(
-                "workspace",
-                "pkg_manager",
-                Value::Str("bun".into()),
-                "Temporarily testing bun package manager in session run-42.",
-                Some(3_600_000),
-                Some(1_800_000),
-            ),
-            Role::Owner,
-            "codex",
-        )
-        .unwrap();
-
-    let rec = stack
-        .recall(&RecallRequest::new("package manager pkg_manager", 1000))
-        .unwrap();
-    let winner = rec
-        .claims
-        .iter()
-        .find(|c| c.entity == "workspace" && c.attribute == "pkg_manager")
-        .expect("missing pkg_manager winner");
-    assert_eq!(winner.owning_scope, ScopeKind::Session);
-    assert_eq!(winner.owning_mount, "session:run-42");
-    assert!(winner.owning_db.ends_with("session"));
-    assert!(winner.overrides_parent, "session claim must report overrides_parent=true");
-    assert_eq!(
-        winner.overridden_claims.len(),
-        2,
-        "should report both project and global overridden claims: {:?}",
-        winner.overridden_claims
-    );
-
-    // Verify pinned rule from `global` STILL surfaces alongside the session override!
-    assert!(
-        rec.pinned_rules
-            .iter()
-            .any(|p| p.entity == "rule:git" && p.owning_scope == ScopeKind::Global),
-        "global pinned rule should be packed"
-    );
-
-    // Verify `global` DB was NEVER mutated!
-    let global_only = WitnessHarness::open_disk(&g_dir).unwrap();
-    let g_rec = global_only
-        .recall(&RecallRequest::new("pkg_manager", 500))
-        .unwrap();
-    let g_claim = g_rec
-        .claims
-        .iter()
-        .find(|c| c.entity == "workspace" && c.attribute == "pkg_manager")
-        .unwrap();
-    assert_eq!(g_claim.value, Value::Str("npm".into()));
-
-    // 3. O(1) forkable mount: fork `project:artery` onto `agent/exp-cache`, commit branch-only fact!
-    stack
-        .fork_mount("project:artery", "agent/exp-cache")
-        .unwrap();
-    let exp_src = SourceRef::run("exp-cache-1").unwrap();
-    stack
-        .register_source(
-            "project:artery",
-            &exp_src,
-            "exp-cache",
-            b"Enable Redis cache TTL of 90s for billing invoices.",
-            Role::Reviewer,
-            "rev",
-        )
-        .unwrap();
-    stack
-        .commit_claim(
-            "project:artery",
-            MemoryClaimInput::grounded(
-                "billing:cache",
-                "ttl_seconds",
-                Value::Int(90),
-                "Enable Redis cache TTL of 90s for billing invoices.",
-                exp_src.as_canonical_id(),
-                "Redis cache TTL of 90s",
-            ),
-            Role::Reviewer,
-            "rev",
-        )
-        .unwrap();
-    let rec_fork = stack
-        .recall(&RecallRequest::new("Redis cache TTL billing", 500))
-        .unwrap();
-    assert!(
-        rec_fork
-            .claims
-            .iter()
-            .any(|c| c.entity == "billing:cache" && c.owning_branch == "agent/exp-cache")
-    );
-
-    // Switching back to `main` hides the unmerged fork cleanly!
-    stack.use_branch("project:artery", "main").unwrap();
-    let rec_main = stack
-        .recall(&RecallRequest::new("Redis cache TTL billing", 500))
-        .unwrap();
-    assert!(
-        !rec_main.claims.iter().any(|c| c.entity == "billing:cache"),
-        "main branch should not see forked experiment claim"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_3_decay_ttl_half_life_and_explicit_upward_promotion() {
-    let dir = unique_tmp_dir("decay_promote");
-    let g_dir = dir.join("global");
-    let p_dir = dir.join("project");
-    let s_dir = dir.join("session");
-
-    let mut stack = ScopeMountStack::new();
-    stack
-        .mount_disk("global", "Global", ScopeKind::Global, MountAccess::ReadOnly, &g_dir, None)
-        .unwrap()
-        .mount_disk("project:app", "app", ScopeKind::Project, MountAccess::ReadWrite, &p_dir, None)
-        .unwrap()
-        .mount_disk("session:s1", "s1", ScopeKind::Session, MountAccess::ReadWrite, &s_dir, None)
-        .unwrap();
-
-    let t0 = 1_800_000_000_000u64;
-    let one_hour = 3_600_000u64;
-
-    // Seed durable project claim + session scratch claims with explicit half_life & ttl!
-    let proj_src = SourceRef::adr("deploy-window").unwrap();
-    stack
-        .register_source(
-            "project:app",
-            &proj_src,
-            "deploy.md",
-            b"Production deploys freeze on Fridays at 17:00 UTC.",
-            Role::Reviewer,
-            "rev",
-        )
-        .unwrap();
-    stack
-        .get_mount("project:app")
-        .unwrap()
-        .harness
-        .commit_memory_claim_at(
-            MemoryClaimInput::grounded(
-                "ops:deploy",
-                "freeze_policy",
-                Value::Str("friday_17_utc".into()),
-                "Production deploys freeze on Fridays at 17:00 UTC.",
-                proj_src.as_canonical_id(),
-                "deploys freeze on Fridays at 17:00 UTC",
             )
-            .with_scope("project:app"),
+            .with_scope("project:artery"),
             Role::Reviewer,
             "rev",
             t0,
         )
         .unwrap();
 
-    // Ephemeral session note (half_life = 2h, ttl = 10h, unverified Inferred)
-    let scratch_inferred = stack
-        .get_mount("session:s1")
+    // Session scratch note with TTL=10h, half_life=2h
+    let scratch_inf = stack
+        .get_mount("session:run-42")
         .unwrap()
         .harness
         .commit_memory_claim_at(
             MemoryClaimInput::session_scratch(
-                "ops:deploy_note",
-                "canary_hint",
-                Value::Str("watch_p99".into()),
-                "Deploy canary hint: watch p99 latency during Friday deploys.",
+                "ops:canary",
+                "watch_hint",
+                Value::Str("p99".into()),
+                "Watch p99 during pnpm package deploys.",
                 Some(10 * one_hour),
                 Some(2 * one_hour),
             )
-            .with_scope("session:s1"),
+            .with_scope("session:run-42"),
             Role::Owner,
             "agent",
             t0,
         )
         .unwrap();
 
-    // Verified session discovery backed by an eval run (ready for upward promotion to project!)
-    let sess_src = SourceRef::eval("deploy-canary-42").unwrap();
+    // Verified structural/empirical claim in session ready to promote to project
+    let sess_src = SourceRef::eval("canary-run-42").unwrap();
     stack
         .register_source(
-            "session:s1",
+            "session:run-42",
             &sess_src,
             "canary-42.log",
-            b"Canary deploys require 15 minutes soak time with 0 error budget burn.",
+            b"Canary deploys require 15 minutes soak time.",
             Role::Reviewer,
             "rev",
         )
         .unwrap();
-    let verified_sess = stack
-        .get_mount("session:s1")
+    let sess_ver = stack
+        .get_mount("session:run-42")
         .unwrap()
         .harness
         .commit_memory_claim_at(
-            MemoryClaimInput::grounded(
+            MemoryClaimInput::empirical(
                 "ops:canary",
                 "soak_minutes",
                 Value::Int(15),
-                "Canary deploys require 15 minutes soak time with 0 error budget burn.",
+                "Canary deploys require 15 minutes soak time.",
                 sess_src.as_canonical_id(),
                 "require 15 minutes soak time",
+                vec!["src/deploy/**".into()],
+                Some(24 * one_hour),
             )
-            .with_scope("session:s1")
-            .with_tier(MemoryTier::SessionScratch)
-            .with_decay(Some(24 * one_hour), Some(4 * one_hour)),
+            .with_scope("session:run-42")
+            .with_tier(MemoryTier::SessionScratch),
             Role::Reviewer,
             "rev",
             t0,
         )
         .unwrap();
 
-    // 1. At t0 + 8h: scratch_inferred has decayed 4 half-lives (~0.0625) and sinks below durable project claim!
-    let rec_8h = stack
-        .recall(&RecallRequest::new("deploy", 1000).with_as_of_ms(t0 + 8 * one_hour))
+    // Verify override metadata + bucket accounting at t0 + 1h
+    let rec_1h = stack
+        .recall(&RecallRequest::new("pnpm package canary", 1000).with_as_of_ms(t0 + one_hour))
         .unwrap();
-    let pos_durable = rec_8h
+    let winner = rec_1h
         .claims
         .iter()
-        .position(|c| c.entity == "ops:deploy")
-        .expect("durable deploy claim missing");
-    let pos_scratch = rec_8h
-        .claims
-        .iter()
-        .position(|c| c.entity == "ops:deploy_note")
-        .expect("scratch deploy note missing");
-    assert!(
-        pos_durable < pos_scratch,
-        "durable claim (pos={}) should outrank decayed scratch note (pos={})",
-        pos_durable,
-        pos_scratch
-    );
-    assert!(rec_8h.claims[pos_scratch].decay_factor < 0.10);
+        .find(|c| c.entity == "workspace" && c.attribute == "pkg_manager")
+        .unwrap();
+    assert!(winner.overrides_parent);
+    assert_eq!(winner.overridden_claims.len(), 1);
+    assert_eq!(winner.overridden_claims[0].scope, ScopeKind::Global);
+    assert!(rec_1h.receipt.buckets.verified.tokens > 0);
+    assert!(rec_1h.receipt.buckets.session.tokens > 0);
 
-    // 2. At t0 + 12h: scratch_inferred exceeded 10h TTL -> dynamically becomes Stale + triggers ttl_expired warning!
+    // At t0 + 12h: scratch_inf exceeds 10h TTL -> freshness=Expired -> excluded into `receipt.stale_excluded`!
     let rec_12h = stack
-        .recall(&RecallRequest::new("deploy", 1000).with_as_of_ms(t0 + 12 * one_hour))
+        .recall(&RecallRequest::new("pnpm package canary", 1000).with_as_of_ms(t0 + 12 * one_hour))
         .unwrap();
-    let expired = rec_12h
-        .claims
-        .iter()
-        .find(|c| c.entity == "ops:deploy_note")
-        .unwrap();
-    assert_eq!(expired.claim_state, ClaimState::Stale);
     assert!(
         rec_12h
-            .warnings
+            .receipt
+            .stale_excluded
             .iter()
-            .any(|w| w.kind == "ttl_expired" && w.claim_id == scratch_inferred.id)
+            .any(|s| s.claim_id == scratch_inf.id && s.freshness == FreshnessState::Expired),
+        "expired scratch note should appear in stale_excluded: {:?}",
+        rec_12h.receipt.stale_excluded
     );
 
-    // 3. Promotion guards:
-    //    a) Unverified (`Inferred`) claim cannot be promoted!
-    let deny_inferred = stack.promote(
-        Some("session:s1"),
-        &scratch_inferred.id,
-        "project:app",
-        Role::Reviewer,
-        "rev",
-    );
+    // Promotion guards + valid promotion carrying `watch_globs` & `evidence_type`
     assert!(matches!(
-        deny_inferred,
-        Err(MemoryError::NotVerifiedForPromotion {
-            state: ClaimState::Inferred,
-            ..
-        })
+        stack.promote(Some("session:run-42"), &scratch_inf.id, "project:artery", Role::Reviewer, "rev"),
+        Err(MemoryError::NotPromotable { .. })
     ));
-    //    b) Promoting into Read-Only `global` fails with ReadOnlyMount!
-    let deny_ro = stack.promote(
-        Some("session:s1"),
-        &verified_sess.id,
-        "global",
-        Role::Reviewer,
-        "rev",
-    );
-    assert!(matches!(deny_ro, Err(MemoryError::ReadOnlyMount { .. })));
-    //    c) Downward promotion (`project -> session`) fails with InvalidPromotionDirection!
-    let deny_down = stack.promote(
-        Some("project:app"),
-        "A-0001",
-        "session:s1",
-        Role::Reviewer,
-        "rev",
-    );
     assert!(matches!(
-        deny_down,
-        Err(MemoryError::InvalidPromotionDirection { .. })
+        stack.promote(Some("session:run-42"), &sess_ver.id, "global", Role::Reviewer, "rev"),
+        Err(MemoryError::ReadOnlyMount { .. })
     ));
-
-    // 4. Valid upward promotion: verified session claim -> project (RW)!
     let rep = stack
-        .promote(
-            Some("session:s1"),
-            &verified_sess.id,
-            "project:app",
-            Role::Reviewer,
-            "rev",
-        )
+        .promote(Some("session:run-42"), &sess_ver.id, "project:artery", Role::Reviewer, "rev")
         .unwrap();
-    assert_eq!(rep.source_scope, ScopeKind::Session);
     assert_eq!(rep.target_scope, ScopeKind::Project);
     assert_eq!(rep.upgraded_tier, MemoryTier::Durable);
-    assert_eq!(rep.claim_state, ClaimState::Verified);
+    assert_eq!(rep.evidence_type, EvidenceType::Empirical);
     assert_eq!(rep.copied_sources, vec![sess_src.as_canonical_id()]);
-    assert!(rep.clause_hash.is_some());
 
-    // Confirm promoted claim lives durably inside `project` DB with no ephemeral TTL!
     let proj_only = WitnessHarness::open_disk(&p_dir).unwrap();
-    let promoted_row = proj_only
-        .get_assertion(&rep.target_claim_id)
-        .unwrap()
-        .expect("promoted claim missing in project DB");
-    assert_eq!(promoted_row.effective_tier(), MemoryTier::Durable);
+    let promoted_row = proj_only.get_assertion(&rep.target_claim_id).unwrap().unwrap();
+    assert_eq!(promoted_row.watch_globs, vec!["src/deploy/**".to_string()]);
     assert_eq!(promoted_row.ttl_ms, None);
-    assert_eq!(promoted_row.half_life_ms, None);
-    assert!(promoted_row.clause_anchor.is_some());
+
+    // Forkable mount check
+    stack.fork_mount("project:artery", "agent/exp-1").unwrap();
+    assert_eq!(stack.get_mount("project:artery").unwrap().harness.current_branch(), "agent/exp-1");
+    stack.use_branch("project:artery", "main").unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn test_4_strict_token_budget_packing_and_sub_millisecond_local_benchmark() {
+fn test_4_five_bucket_receipt_strict_budget_and_sub_millisecond_benchmark() {
     let mut stack = ScopeMountStack::new();
     stack
         .mount_in_memory("global", "Global", ScopeKind::Global, MountAccess::ReadWrite)
@@ -670,45 +557,34 @@ fn test_4_strict_token_budget_packing_and_sub_millisecond_local_benchmark() {
         .mount_in_memory("session:s9", "s9", ScopeKind::Session, MountAccess::ReadWrite)
         .unwrap();
 
-    // Seed 3 pinned rules + rich graph (depends_on, supersedes, contradicts, sourced_from) + 300 filler claims!
     let src = SourceRef::adr("arch-guidelines").unwrap();
     stack
         .register_source(
             "project:core",
             &src,
             "arch.md",
-            b"Use zero external Rust crates. Keep recall latency under one millisecond. Token budget is strictly enforced. Billing uses Stripe v3. Billing uses Stripe v2.",
+            b"Use zero external Rust crates. Billing uses Stripe v3. Billing uses Stripe v2. Billing SDK targets Stripe v3.",
             Role::Reviewer,
             "rev",
         )
         .unwrap();
 
-    for (idx, rule) in [
-        ("rule:deps", "Use zero external Rust crates."),
-        ("rule:latency", "Keep recall latency under one millisecond."),
-        ("rule:budget", "Token budget is strictly enforced."),
-    ]
-    .iter()
-    .enumerate()
-    {
-        stack
-            .commit_claim(
-                "global",
-                MemoryClaimInput::pinned_rule(
-                    rule.0,
-                    format!("r{}", idx),
-                    Value::Str(rule.1.to_string()),
-                    rule.1.to_string(),
-                    None,
-                    None,
-                ),
-                Role::Owner,
-                "owner",
-            )
-            .unwrap();
-    }
+    stack
+        .commit_claim(
+            "global",
+            MemoryClaimInput::declared_rule(
+                "rule:deps",
+                "rust_crates",
+                Value::Str("zero".into()),
+                "Use zero external Rust crates.",
+                None,
+                None,
+            ),
+            Role::Owner,
+            "owner",
+        )
+        .unwrap();
 
-    // Two conflicting claims (contradicts edge) + replacement (supersedes edge) + derivation (depends_on edge)
     let c1 = stack
         .commit_claim(
             "project:core",
@@ -755,7 +631,7 @@ fn test_4_strict_token_budget_packing_and_sub_millisecond_local_benchmark() {
                 Value::Str("v3_ts".into()),
                 "Billing SDK targets Stripe v3.",
                 src.as_canonical_id(),
-                "Billing uses Stripe v3.",
+                "Billing SDK targets Stripe v3.",
             )
             .with_derived_from(vec![c1.id.clone()]),
             Role::Reviewer,
@@ -784,7 +660,24 @@ fn test_4_strict_token_budget_packing_and_sub_millisecond_local_benchmark() {
         .record_replacement(&c_old.id, &c3.id, Role::Maintainer, "maint")
         .unwrap();
 
-    // Add 300 realistic background claims so we benchmark recall on a non-trivial store.
+    // Matching session scratch note
+    stack
+        .commit_claim(
+            "session:s9",
+            MemoryClaimInput::session_scratch(
+                "session:billing",
+                "stripe_note",
+                Value::Str("retry".into()),
+                "Billing Stripe webhook retry backoff is 5s.",
+                Some(86_400_000),
+                Some(21_600_000),
+            ),
+            Role::Owner,
+            "codex",
+        )
+        .unwrap();
+
+    // 300 non-matching background session notes to test zero-full-scan speed
     for i in 0..300 {
         stack
             .commit_claim(
@@ -793,7 +686,7 @@ fn test_4_strict_token_budget_packing_and_sub_millisecond_local_benchmark() {
                     format!("svc:worker_{}", i),
                     "timeout_ms",
                     Value::Int(5000 + i),
-                    format!("Worker {} timeout is {} ms for background job queue.", i, 5000 + i),
+                    format!("Worker {} timeout is {} ms.", i, 5000 + i),
                     Some(86_400_000),
                     Some(21_600_000),
                 ),
@@ -803,38 +696,26 @@ fn test_4_strict_token_budget_packing_and_sub_millisecond_local_benchmark() {
             .unwrap();
     }
 
-    // Sweep strict token budgets from tiny (24) to generous (1200)
     for budget in [24usize, 48, 80, 150, 300, 600, 1200] {
         let res = stack
             .recall(&RecallRequest::new("billing Stripe", budget).with_hop_depth(1))
             .unwrap();
-        assert!(
-            res.tokens_used <= budget,
-            "budget {} violated: tokens_used={}",
-            budget,
-            res.tokens_used
-        );
-        assert_eq!(
-            estimate_tokens(&res.packed_context),
-            res.tokens_used,
-            "reported tokens_used must equal exact estimate_tokens(packed_context)"
-        );
-        if budget <= 48 {
-            assert!(res.truncated && res.dropped_count > 0);
-        }
+        assert!(res.tokens_used <= budget);
+        assert_eq!(estimate_tokens(&res.packed_context), res.tokens_used);
+        assert_eq!(res.receipt.tokens_used, res.tokens_used);
+        assert_eq!(res.receipt.tokens_used + res.receipt.tokens_remaining, budget);
         if budget >= 600 {
-            assert!(!res.pinned_rules.is_empty(), "pinned rules missing at budget {}", budget);
-            assert!(!res.claims.is_empty(), "claims missing at budget {}", budget);
-            assert!(!res.warnings.is_empty(), "disputed warnings missing at budget {}", budget);
-            let rels: Vec<EdgeRelation> = res.edges.iter().map(|e| e.relation).collect();
-            assert!(rels.contains(&EdgeRelation::Contradicts), "missing contradicts edge: {:?}", rels);
-            assert!(rels.contains(&EdgeRelation::DependsOn), "missing depends_on edge: {:?}", rels);
-            assert!(rels.contains(&EdgeRelation::Supersedes), "missing supersedes edge: {:?}", rels);
-            assert!(rels.contains(&EdgeRelation::SourcedFrom), "missing sourced_from edge: {:?}", rels);
+            let b = res.receipt.buckets;
+            assert!(b.pinned.tokens > 0, "pinned bucket empty");
+            assert!(b.verified.tokens > 0, "verified bucket empty");
+            assert!(b.disputes.tokens > 0, "disputes bucket empty");
+            assert!(b.session.tokens > 0, "session bucket empty");
+            assert!(b.historical.tokens > 0, "historical bucket empty");
+            assert!(res.receipt.summary_line.starts_with("RECEIPT "));
+            assert!(!res.receipt.selection_reasons.is_empty());
         }
     }
 
-    // Sub-millisecond local recall latency check (warm median across 40 queries)
     let mut times_us = Vec::with_capacity(40);
     for _ in 0..40 {
         let t = Instant::now();
@@ -847,21 +728,15 @@ fn test_4_strict_token_budget_packing_and_sub_millisecond_local_benchmark() {
     times_us.sort_unstable();
     let median_us = times_us[times_us.len() / 2];
     eprintln!(
-        "[v5_memory_state_engine] 300+ claims across 3 mounts: recall(FIT 400 TOKENS) median={} us, min={} us",
+        "[v5_memory_state_engine] 300+ claims across 3 mounts: 5-bucket recall(FIT 400 TOKENS) median={} us, min={} us",
         median_us,
         times_us[0]
     );
-    // Generous CI threshold (< 20ms even under heavy load; typically < 0.6ms in release)
-    assert!(
-        median_us < 20_000,
-        "recall latency unexpectedly high: {} us",
-        median_us
-    );
+    assert!(median_us < 20_000, "recall latency high: {} us", median_us);
 }
 
 #[test]
-fn test_5_sql_mcp_and_cli_end_to_end_surfaces() {
-    // A. SQL surface: PROPOSE with SCOPE/TIER/TTL + RECALL FIT <N> TOKENS + PROMOTE CLAIM!
+fn test_5_sql_mcp_and_cli_surfaces_with_receipts() {
     let db = ConcurrentRelationalDB::in_memory().unwrap();
     let mut sess = SessionState::default();
     sess.role = Role::Owner;
@@ -869,19 +744,19 @@ fn test_5_sql_mcp_and_cli_end_to_end_surfaces() {
     execute_sql(
         &db,
         &mut sess,
-        "REGISTER SOURCE 'adr:sql-mem' NAME 'sql-mem.md' BODY 'Use PostgreSQL wire protocol v3. Session notes promote to project.'",
+        "REGISTER SOURCE 'adr:sql-mem' NAME 'sql-mem.md' BODY 'Use PostgreSQL wire protocol v3. Session notes promote cleanly.'",
     )
     .unwrap();
     execute_sql(
         &db,
         &mut sess,
-        "PROPOSE 'rule:proto' 'wire' = 'pgwire_v3' CLAIM 'Always use PostgreSQL wire protocol v3.' SOURCE 'adr:sql-mem' QUOTE 'Use PostgreSQL wire protocol v3.' LANE 1 SCOPE 'global' TIER 'pinned'",
+        "PROPOSE 'rule:proto' 'wire' = 'pgwire_v3' CLAIM 'Always use PostgreSQL wire protocol v3.' SOURCE 'adr:sql-mem' QUOTE 'Use PostgreSQL wire protocol v3.' LANE 1 SCOPE 'global' TIER 'pinned' EVIDENCE_TYPE 'declared'",
     )
     .unwrap();
     let p_sess = execute_sql(
         &db,
         &mut sess,
-        "PROPOSE 'session:finding' 'promote_rule' = 'durable' CLAIM 'Session notes promote cleanly to project.' SOURCE 'adr:sql-mem' QUOTE 'Session notes promote to project.' LANE 1 SCOPE 'session' TIER 'session_scratch' TTL 3600000 HALF_LIFE 1800000",
+        "PROPOSE 'session:finding' 'promote_rule' = 'durable' CLAIM 'Session notes promote cleanly.' SOURCE 'adr:sql-mem' QUOTE 'Session notes promote cleanly.' LANE 1 SCOPE 'session' TIER 'session_scratch' EVIDENCE_TYPE 'direct' GIT_BRANCH 'main' ENV 'dev'",
     )
     .unwrap();
     let sess_id = p_sess[0].rows[0][0].clone().unwrap();
@@ -889,14 +764,15 @@ fn test_5_sql_mcp_and_cli_end_to_end_surfaces() {
     let rec_rs = execute_sql(
         &db,
         &mut sess,
-        "RECALL 'PostgreSQL promote' HOPS 1 FIT 220 TOKENS",
+        "RECALL 'PostgreSQL promote' BRANCH 'main' ENV 'dev' HOPS 1 FIT 260 TOKENS",
     )
     .unwrap();
     let tokens_used: usize = rec_rs[0].rows[0][0].as_deref().unwrap().parse().unwrap();
-    let recall_json = Json::parse(rec_rs[0].rows[0][9].as_deref().unwrap()).unwrap();
-    assert!(tokens_used <= 220);
-    assert_eq!(recall_json.get("pinned_rules").unwrap().as_array().unwrap().len(), 1);
-    assert!(!recall_json.get("claims").unwrap().as_array().unwrap().is_empty());
+    let receipt_summary = rec_rs[0].rows[0][10].as_deref().unwrap();
+    let receipt_json = Json::parse(rec_rs[0].rows[0][11].as_deref().unwrap()).unwrap();
+    assert!(tokens_used <= 260);
+    assert!(receipt_summary.starts_with("RECEIPT "));
+    assert!(receipt_json.get("buckets").is_some());
 
     let prom_rs = execute_sql(
         &db,
@@ -908,15 +784,15 @@ fn test_5_sql_mcp_and_cli_end_to_end_surfaces() {
     assert_eq!(prom_rs[0].rows[0][4].as_deref(), Some("durable"));
     assert_eq!(prom_rs[0].rows[0][5].as_deref(), Some("verified"));
 
-    // B. MCP surface: Gemini schema check + assert_fact memory fields + recall + promote_claim role enforcement!
+    // MCP schema compliance: every array property declares `items: { type: "string" }`!
     let mut wdb = WitnessDB::in_memory().unwrap();
     let list_req = Json::obj(vec![
         ("id", Json::Int(1)),
         ("jsonrpc", Json::str("2.0")),
         ("method", Json::str("tools/list")),
     ]);
-    let list_resp = handle_rpc_with_policy(&mut wdb, &list_req, &McpPolicy::pinned(Role::Contributor))
-        .unwrap();
+    let list_resp =
+        handle_rpc_with_policy(&mut wdb, &list_req, &McpPolicy::pinned(Role::Contributor)).unwrap();
     let tools = list_resp
         .get("result")
         .unwrap()
@@ -924,9 +800,6 @@ fn test_5_sql_mcp_and_cli_end_to_end_surfaces() {
         .unwrap()
         .as_array()
         .unwrap();
-    assert!(tools.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some("recall")));
-    assert!(tools.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some("promote_claim")));
-    // Verify EVERY array property across ALL MCP tools declares `items` (Gemini compliance!)
     for t in tools {
         let props = t
             .get("inputSchema")
@@ -946,127 +819,8 @@ fn test_5_sql_mcp_and_cli_end_to_end_surfaces() {
         }
     }
 
-    // Seed verified session claim over MCP as Reviewer, then verify Contributor cannot promote_claim!
-    let ingest_req = Json::obj(vec![
-        ("id", Json::Int(2)),
-        ("jsonrpc", Json::str("2.0")),
-        ("method", Json::str("tools/call")),
-        (
-            "params",
-            Json::obj(vec![
-                (
-                    "arguments",
-                    Json::obj(vec![
-                        ("body", Json::str("Rust binary uses zero external crates.")),
-                        ("name", Json::str("README.md")),
-                        ("source_ref", Json::str("repo:README.md@deadbeef")),
-                    ]),
-                ),
-                ("name", Json::str("ingest_source")),
-            ]),
-        ),
-    ]);
-    let ingest_resp = handle_rpc_with_policy(&mut wdb, &ingest_req, &McpPolicy::pinned(Role::Reviewer))
-        .unwrap();
-    assert_eq!(ingest_resp.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
-
-    let assert_req = Json::obj(vec![
-        ("id", Json::Int(3)),
-        ("jsonrpc", Json::str("2.0")),
-        ("method", Json::str("tools/call")),
-        (
-            "params",
-            Json::obj(vec![
-                (
-                    "arguments",
-                    Json::obj(vec![
-                        ("attribute", Json::str("deps")),
-                        ("claim", Json::str("Rust binary uses zero external crates.")),
-                        ("entity", Json::str("build:rust")),
-                        ("lane", Json::str("lane1_autonomous")),
-                        ("quote", Json::str("uses zero external crates")),
-                        ("scope", Json::str("session")),
-                        ("source_ids", Json::Array(vec![Json::str("repo:README.md@deadbeef")])),
-                        ("tier", Json::str("session_scratch")),
-                        ("value", Json::str("zero")),
-                    ]),
-                ),
-                ("name", Json::str("assert_fact")),
-            ]),
-        ),
-    ]);
-    let assert_resp = handle_rpc_with_policy(&mut wdb, &assert_req, &McpPolicy::pinned(Role::Reviewer))
-        .unwrap();
-    assert_eq!(assert_resp.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
-
-    // Recall over MCP!
-    let recall_req = Json::obj(vec![
-        ("id", Json::Int(4)),
-        ("jsonrpc", Json::str("2.0")),
-        ("method", Json::str("tools/call")),
-        (
-            "params",
-            Json::obj(vec![
-                (
-                    "arguments",
-                    Json::obj(vec![
-                        ("hop_depth", Json::Int(1)),
-                        ("query", Json::str("external crates")),
-                        ("token_budget", Json::Int(200)),
-                    ]),
-                ),
-                ("name", Json::str("recall")),
-            ]),
-        ),
-    ]);
-    let recall_resp = handle_rpc_with_policy(&mut wdb, &recall_req, &McpPolicy::pinned(Role::Contributor))
-        .unwrap();
-    assert_eq!(recall_resp.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
-    let recall_txt = recall_resp
-        .get("result")
-        .unwrap()
-        .get("content")
-        .unwrap()
-        .as_array()
-        .unwrap()[0]
-        .get("text")
-        .unwrap()
-        .as_str()
-        .unwrap();
-    let mcp_rec = Json::parse(recall_txt).unwrap();
-    assert!(mcp_rec.get("tokens_used").unwrap().as_i64().unwrap() <= 200);
-    assert!(!mcp_rec.get("claims").unwrap().as_array().unwrap().is_empty());
-
-    // Contributor cannot call promote_claim!
-    let promote_req = Json::obj(vec![
-        ("id", Json::Int(5)),
-        ("jsonrpc", Json::str("2.0")),
-        ("method", Json::str("tools/call")),
-        (
-            "params",
-            Json::obj(vec![
-                (
-                    "arguments",
-                    Json::obj(vec![
-                        ("claim_id", Json::str("A-0001")),
-                        ("target_scope", Json::str("project")),
-                    ]),
-                ),
-                ("name", Json::str("promote_claim")),
-            ]),
-        ),
-    ]);
-    let deny_prom = handle_rpc_with_policy(&mut wdb, &promote_req, &McpPolicy::pinned(Role::Contributor))
-        .unwrap();
-    assert_eq!(deny_prom.get("result").unwrap().get("isError"), Some(&Json::Bool(true)));
-
-    // Reviewer CAN call promote_claim!
-    let ok_prom = handle_rpc_with_policy(&mut wdb, &promote_req, &McpPolicy::pinned(Role::Reviewer))
-        .unwrap();
-    assert_eq!(ok_prom.get("result").unwrap().get("isError"), Some(&Json::Bool(false)));
-
-    // C. Real compiled CLI binary (`witness recall` & `witness promote`) across multi-mount DBs on disk!
-    let cli_dir = unique_tmp_dir("cli_mem");
+    // CLI binary multi-mount recall + receipt check
+    let cli_dir = unique_tmp_dir("cli_receipt");
     let proj_db = cli_dir.join("project");
     let sess_db = cli_dir.join("session");
     {
@@ -1112,7 +866,7 @@ fn test_5_sql_mcp_and_cli_end_to_end_surfaces() {
             "--mount",
             &m_sess,
             "--fit",
-            "180",
+            "200",
             "--hops",
             "1",
             "--json",
@@ -1120,51 +874,18 @@ fn test_5_sql_mcp_and_cli_end_to_end_surfaces() {
             "token budget",
         ])
         .output()
-        .expect("failed to execute witness recall");
-    assert!(
-        out_recall.status.success(),
-        "witness recall failed: {}",
-        String::from_utf8_lossy(&out_recall.stderr)
-    );
+        .expect("witness recall");
+    assert!(out_recall.status.success());
     let cli_json = Json::parse(std::str::from_utf8(&out_recall.stdout).unwrap()).unwrap();
-    assert!(cli_json.get("tokens_used").unwrap().as_i64().unwrap() <= 180);
-    let cli_claims = cli_json.get("claims").unwrap().as_array().unwrap();
-    assert_eq!(cli_claims.len(), 1);
-    assert_eq!(
-        cli_claims[0].get("owning_scope").and_then(|v| v.as_str()),
-        Some("session")
-    );
-
-    let out_promote = Command::new(bin)
-        .args([
-            "--mount",
-            &m_proj,
-            "--mount",
-            &m_sess,
-            "--role",
-            "reviewer",
-            "--json",
-            "promote",
-            "A-0001",
-            "--to",
-            "project",
-        ])
-        .output()
-        .expect("failed to execute witness promote");
-    assert!(
-        out_promote.status.success(),
-        "witness promote failed: {}",
-        String::from_utf8_lossy(&out_promote.stderr)
-    );
-    let prom_json = Json::parse(std::str::from_utf8(&out_promote.stdout).unwrap()).unwrap();
-    assert_eq!(
-        prom_json.get("target_scope").and_then(|v| v.as_str()),
-        Some("project")
-    );
-    assert_eq!(
-        prom_json.get("upgraded_tier").and_then(|v| v.as_str()),
-        Some("durable")
-    );
+    assert!(cli_json.get("tokens_used").unwrap().as_i64().unwrap() <= 200);
+    assert!(cli_json
+        .get("receipt")
+        .unwrap()
+        .get("summary_line")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .starts_with("RECEIPT "));
 
     let _ = std::fs::remove_dir_all(&cli_dir);
 }

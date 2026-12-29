@@ -1,24 +1,36 @@
 # WitnessDB
 
-**WitnessDB — A database for AI agents that remembers what they know, why they believe it, and when they need to reconsider.**
+**WitnessDB — Persistent memory for AI agents that knows when it's wrong.**
 
-When a policy doc, code file, or upstream assumption changes, WitnessDB doesn't just keep stale facts around—it verifies every citing belief's quote and governing sentence, surfaces the exact minimal diff when a qualifier shifts, and ripples staleness through downstream conclusions automatically.
+When a policy doc, code file, watched directory, test run, or upstream assumption changes, WitnessDB doesn't silently serve stale facts—it tracks every claim across four orthogonal axes (`evidence`, `freshness`, `agreement`, `lifecycle`) and five explicit evidence types (`direct`, `derived`, `structural`, `empirical`, `declared`), excludes stale claims from trusted recall with explainable token-budget receipts, and ripples staleness through downstream conclusions automatically.
 
-### The "All → Enterprise" Causal Ripple
+### The "All → Enterprise" Causal Ripple & Token-Budgeted Recall
 
 ```sql
 -- 1. Ground a belief chain in a policy document (captures quote + SHA-256 governing clause hash)
 REGISTER SOURCE 'adr:refund-v1' BODY 'All customers are eligible for a refund within 30 days.';
-PROPOSE policy.refund_scope = 'all_customers' SOURCE 'adr:refund-v1' QUOTE 'eligible for a refund within 30 days' LANE 1; -- A-0001
-PROPOSE customer_x.qualifies_30d_refund = true DERIVED_FROM 'A-0001' LANE 0;                                             -- A-0002
+PROPOSE policy.refund_scope = 'all_customers' SOURCE 'adr:refund-v1' QUOTE 'eligible for a refund within 30 days' LANE 1 EVIDENCE_TYPE 'direct'; -- A-0001
+PROPOSE customer_x.qualifies_30d_refund = true DERIVED_FROM 'A-0001' LANE 0 EVIDENCE_TYPE 'derived';                                             -- A-0002
 
 -- 2. Reality changes: the quote substring still matches, but the governing qualifier flipped!
 SUPERSEDE SOURCE 'adr:refund-v1' WITH 'adr:refund-v2' BODY 'Enterprise customers are eligible for a refund within 30 days.';
--- => needs_recheck: A-0001 ("All" -> "Enterprise") | cascaded_stale: A-0002@hop1
+-- => A-0001: evidence=verified, freshness=stale ("All" -> "Enterprise") | A-0002: freshness=stale@hop1
 
--- 3. Evaluate ONLY the minimal diff and record the semantic verdict + explanation
+-- 3. Any agent recalls strictly within budget and gets an explainable receipt excluding stale truth
+RECALL 'refund policy' FIT 1200 TOKENS;
+-- => RECEIPT .../1200 tok | pinned=... verified=... historical=... disputes=... session=... | omitted=... | stale_excluded=2 [A-0001,A-0002]
+
+-- 4. Evaluate ONLY the minimal diff and record the semantic verdict + explanation
 RESOLVE RECHECK A-0001 AS refuted REASON 'Policy narrowed from All to Enterprise; Customer X is on Free tier.';
 ```
+
+### Memory-State Engine (P0 / P1 / P2)
+
+- **4-Axis Orthogonal Epistemic State:** `evidence` (`inferred | verified | declared`) × `freshness` (`current | stale | expired`) × `agreement` (`uncontested | disputed | resolved`) × `lifecycle` (`active | superseded | archived`) — so a claim can be simultaneously `verified`, `stale`, `disputed`, and `active`.
+- **5 Evidence Types with Distinct Invalidation Rules:** `direct` (clause hash), `derived` (parent cascade), `structural` (watched file/dir globs via read-only `witness sync-git`), `empirical` (test/run + watched code paths / TTL), and `declared` (human invariant immune to automated drift).
+- **Read-Only Git-Branch & Context Tagging:** Optional `git_branch` and `env` tags classify differences into `contradiction`, `branch_diff`, `historical_diff`, or `env_diff` so `feature/auth` vs. `main` never raises fake disputes.
+- **Explainable `RECALL ... FIT <N> TOKENS` Receipts:** Sub-millisecond deterministic 5-bucket packing (`pinned`, `verified`, `historical`, `disputes`, `session`) across composable scope mounts (`global -> project -> subproject -> agent -> session`, `R` / `RW`) with per-bucket token accounting, omitted counts, stale exclusions, and selection reasons.
+- **Roadmap:** **P0** local MCP + composable mounts + 4-axis claims/evidence types + `RECALL` receipts + read-only `witness sync-git` → **P1** upward promotion (`session -> project`), Memory Explorer UI, lifecycle hooks → **P2** **HTTPS-only** `DeltaBundle` sync (zero SSH anywhere).
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full systems specification.
 

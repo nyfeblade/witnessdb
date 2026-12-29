@@ -32,17 +32,20 @@ pub use engine::{
 };
 pub use enterprise::{AuditEntry, AuditLog, AuthClaims, AuthPrincipal, ClaimMapper};
 pub use git_sync::{
-    install_git_hooks, sync_from_git, uninstall_git_hooks, GitSyncOptions, GitSyncReport,
-    GitSyncedSource, HookInstallReport,
+    install_git_hooks, sync_from_git, uninstall_git_hooks, GitGlobInvalidation, GitSyncOptions,
+    GitSyncReport, GitSyncedSource, HookInstallReport,
 };
 pub use memory::{
-    estimate_tokens, EdgeRelation, MemoryClaimInput, MemoryError, MemoryMeta, MountInfo,
-    OverriddenClaimRef, PromoteReport, RecallRequest, RecallResult, RecalledClaim, RecalledEdge,
-    RecalledWarning, ScopeMount, ScopeMountSpec, ScopeMountStack,
+    estimate_tokens, glob_match, matches_any_glob, BucketStats, EdgeRelation, MemoryClaimInput,
+    MemoryError, MemoryMeta, MountInfo, OmittedReasons, OverriddenClaimRef, PromoteReport,
+    RecallBuckets, RecallReceipt, RecallRequest, RecallResult, RecalledClaim, RecalledEdge,
+    RecalledWarning, ScopeMount, ScopeMountSpec, ScopeMountStack, SelectionReason,
+    StaleExcludedEntry,
 };
 pub use model::{
-    ClaimState, ClauseAnchor, MemoryTier, MountAccess, RecheckPending, RecheckVerdict,
-    ResolvedSourceRef, ScopeKind, SourceRef,
+    classify_conflict, AgreementState, ClauseAnchor, ConflictClass, EpistemicState, EvidenceLevel,
+    EvidenceType, FreshnessState, LifecycleState, MemoryTier, MountAccess, RecheckPending,
+    RecheckVerdict, ResolvedSourceRef, ScopeKind, SourceRef,
 };
 pub use pgwire::{PgWireClient, PgWireServer};
 pub use query::{execute_wql, parse_wql, QueryOutput};

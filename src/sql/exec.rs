@@ -850,7 +850,11 @@ fn exec_one(
             tier,
             ttl_ms,
             half_life_ms,
-            claim_state,
+            evidence,
+            evidence_type,
+            watch_globs,
+            git_branch,
+            env,
         } => {
             let mut h = crate::unified::WitnessHarness::from_db(db.clone());
             h.session_mut().branch = session.branch.clone();
@@ -900,13 +904,25 @@ fn exec_one(
                 .map(crate::model::MemoryTier::parse)
                 .transpose()
                 .map_err(SqlError::syntax)?;
-            let parsed_state = claim_state
+            let parsed_evidence = evidence
                 .as_deref()
-                .map(crate::model::ClaimState::parse)
+                .map(crate::model::EvidenceLevel::parse)
+                .transpose()
+                .map_err(SqlError::syntax)?;
+            let parsed_ev_type = evidence_type
+                .as_deref()
+                .map(crate::model::EvidenceType::parse)
                 .transpose()
                 .map_err(SqlError::syntax)?;
             let mem_meta = crate::memory::MemoryMeta {
-                claim_state: parsed_state,
+                evidence: parsed_evidence,
+                freshness: None,
+                agreement: None,
+                lifecycle: None,
+                evidence_type: parsed_ev_type,
+                watch_globs,
+                git_branch,
+                env,
                 scope,
                 tier: parsed_tier,
                 ttl_ms,
@@ -958,6 +974,8 @@ fn exec_one(
             query,
             scopes,
             mounts,
+            git_branch,
+            env,
             hop_depth,
             token_budget,
             as_of_ms,
@@ -973,6 +991,8 @@ fn exec_one(
                 .with_clearance(session.clearance.clone());
             req.include_shadowed = include_shadowed;
             req.as_of_ms = as_of_ms;
+            req.git_branch = git_branch;
+            req.env = env;
 
             let res = if !mounts.is_empty() {
                 let mut stack = crate::memory::ScopeMountStack::new();
@@ -995,6 +1015,7 @@ fn exec_one(
             };
 
             let json_str = res.to_json().to_compact_string();
+            let receipt_json = res.receipt.to_json().to_compact_string();
             Ok(SqlResultSet {
                 columns: vec![
                     "tokens_used".into(),
@@ -1007,18 +1028,22 @@ fn exec_one(
                     "elapsed_us".into(),
                     "packed_context".into(),
                     "recall_json".into(),
+                    "receipt_summary".into(),
+                    "receipt_json".into(),
                 ],
                 rows: vec![vec![
                     Some(res.tokens_used.to_string()),
                     Some(res.token_budget.to_string()),
                     Some(res.truncated.to_string()),
                     Some(res.pinned_rules.len().to_string()),
-                    Some(res.claims.len().to_string()),
+                    Some((res.claims.len() + res.session_claims.len()).to_string()),
                     Some(res.edges.len().to_string()),
                     Some(res.warnings.len().to_string()),
                     Some(res.elapsed_us.to_string()),
                     Some(res.packed_context),
                     Some(json_str),
+                    Some(res.receipt.summary_line),
+                    Some(receipt_json),
                 ]],
                 command_tag: "RECALL 1".into(),
             })
@@ -1065,7 +1090,9 @@ fn exec_one(
                     "target_claim_id".into(),
                     "target_scope".into(),
                     "upgraded_tier".into(),
-                    "claim_state".into(),
+                    "evidence".into(),
+                    "freshness".into(),
+                    "evidence_type".into(),
                     "clause_hash".into(),
                     "copied_sources".into(),
                 ],
@@ -1075,7 +1102,9 @@ fn exec_one(
                     Some(rep.target_claim_id),
                     Some(rep.target_scope.as_str().into()),
                     Some(rep.upgraded_tier.as_str().into()),
-                    Some(rep.claim_state.as_str().into()),
+                    Some(rep.epistemic_state.evidence.as_str().into()),
+                    Some(rep.epistemic_state.freshness.as_str().into()),
+                    Some(rep.evidence_type.as_str().into()),
                     rep.clause_hash,
                     Some(rep.copied_sources.join(",")),
                 ]],

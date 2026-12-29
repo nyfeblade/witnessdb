@@ -1,27 +1,19 @@
 //! Explicit Upward Claim Promotion (`promote(claim_id, target_scope)`).
 //!
-//! Moves a verified claim cleanly upward to a broader durable scope (e.g. `session -> project`,
-//! `agent -> project`, `project -> global`), enforcing:
-//! - Target mount MUST be writable (`RW`); Read-Only (`R`) mounts reject promotion.
-//! - Source claim MUST have effective state `ClaimState::Verified` (never promotes stale,
-//!   disputed, superseded, or unverified scratch claims).
-//! - Direction MUST move upward (`target_scope.priority() < source_scope.priority()`).
-//! - Copies all linked `SourceArtifact`s + raw CAS content blobs cleanly into the target DB,
-//!   upgrades `SessionScratch -> Durable` (preserving `Pinned`), clears ephemeral TTL/half-life
-//!   decay, updates `last_verified_ms`, and preserves verbatim quote + clause anchor!
+//! Moves a verified/declared, current, uncontested, active claim cleanly upward to a broader
+//! writable scope (e.g. `session -> project`, `agent -> project`, `project -> global`),
+//! preserving `evidence_type`, `watch_globs`, `git_branch`, `env`, `clause_anchor`, and linked
+//! `SourceArtifact`s while upgrading `session_scratch -> durable` and clearing ephemeral TTLs.
 
 use std::collections::BTreeMap;
 
 use crate::engine::commit::{load_source, CommitError};
 use crate::memory::types::{MemoryClaimInput, MemoryError, PromoteReport};
-use crate::model::{
-    ClaimState, CommitLane, MemoryTier, Role, ScopeKind, SourceRef, Value,
-};
+use crate::model::{CommitLane, MemoryTier, Role, ScopeKind, SourceRef, Value};
 use crate::storage::repo::now_ms;
 use crate::unified::WitnessHarness;
 
-/// Promote a verified claim from `src_harness` (`src_mount_id`, `src_scope`) upward into
-/// `dst_harness` (`dst_mount_id`, `dst_scope`) across two separate mounted WitnessDB stores!
+/// Promote a verified/declared current claim from `src_harness` upward into `dst_harness`!
 pub fn promote_between_harnesses(
     src_harness: &WitnessHarness,
     src_mount_id: &str,
@@ -60,13 +52,14 @@ pub fn promote_between_harnesses(
             ))
         })?;
 
-    let state = src_assertion.effective_claim_state(ts);
-    if state != ClaimState::Verified {
-        return Err(MemoryError::NotVerifiedForPromotion {
+    let state = src_assertion.effective_epistemic_state(ts);
+    if !state.is_promotable() {
+        return Err(MemoryError::NotPromotable {
             claim_id: claim_id.to_string(),
             state,
         });
     }
+    let ev_type = src_assertion.effective_evidence_type();
 
     // 1. Copy every linked SourceArtifact + raw CAS blob into the destination DB.
     let mut copied_sources = Vec::new();
@@ -105,7 +98,7 @@ pub fn promote_between_harnesses(
         mapped_source_ids.push(dest_sid);
     }
 
-    // 2. Upgrade retention tier (`SessionScratch` -> `Durable`; preserve `Pinned`) & clear TTL decay.
+    // 2. Upgrade tier (`SessionScratch -> Durable`; preserve `Pinned`) & clear ephemeral TTL decay.
     let upgraded_tier = match src_assertion.effective_tier() {
         MemoryTier::Pinned => MemoryTier::Pinned,
         MemoryTier::Durable | MemoryTier::SessionScratch => MemoryTier::Durable,
@@ -152,7 +145,11 @@ pub fn promote_between_harnesses(
         claim: src_assertion.claim.clone(),
         scope: Some(dst_mount_id.to_string()),
         tier: upgraded_tier,
-        claim_state: Some(ClaimState::Verified),
+        evidence: Some(state.evidence),
+        evidence_type: ev_type,
+        watch_globs: src_assertion.watch_globs.clone(),
+        git_branch: src_assertion.git_branch.clone(),
+        env: src_assertion.env.clone(),
         source_ids: mapped_source_ids,
         quote,
         derived_from: Vec::new(),
@@ -175,18 +172,17 @@ pub fn promote_between_harnesses(
         source_claim_id: src_assertion.id,
         target_mount: dst_mount_id.to_string(),
         target_scope: dst_scope,
-        target_claim_id: promoted.id,
+        target_claim_id: promoted.id.clone(),
         copied_sources,
         upgraded_tier,
-        claim_state: ClaimState::Verified,
+        epistemic_state: promoted.effective_epistemic_state(ts),
+        evidence_type: ev_type,
         clause_hash,
         last_verified_ms: promoted.last_verified_ms.unwrap_or(ts),
     })
 }
 
-/// Promote a verified claim upward inside a single WitnessDB store (`session -> project`, etc.),
-/// committing an upgraded durable claim in `target_scope` and superseding the narrow scratch claim
-/// cleanly via `record_replacement` while preserving full source anchors and audit history!
+/// Promote a verified/declared current claim upward inside a single WitnessDB store.
 pub fn promote_in_single_harness(
     harness: &WitnessHarness,
     claim_id: &str,
@@ -222,15 +218,15 @@ pub fn promote_in_single_harness(
         });
     }
 
-    let state = src_assertion.effective_claim_state(ts);
-    if state != ClaimState::Verified {
-        return Err(MemoryError::NotVerifiedForPromotion {
+    let state = src_assertion.effective_epistemic_state(ts);
+    if !state.is_promotable() {
+        return Err(MemoryError::NotPromotable {
             claim_id: claim_id.to_string(),
             state,
         });
     }
+    let ev_type = src_assertion.effective_evidence_type();
 
-    // Verify any referenced sources still exist in this tree.
     {
         let mut guard = harness.db().write().map_err(MemoryError::Storage)?;
         let tree = guard
@@ -288,7 +284,11 @@ pub fn promote_in_single_harness(
         claim: src_assertion.claim.clone(),
         scope: Some(target_scope.as_str().to_string()),
         tier: upgraded_tier,
-        claim_state: Some(ClaimState::Verified),
+        evidence: Some(state.evidence),
+        evidence_type: ev_type,
+        watch_globs: src_assertion.watch_globs.clone(),
+        git_branch: src_assertion.git_branch.clone(),
+        env: src_assertion.env.clone(),
         source_ids: src_assertion.source_ids.clone(),
         quote,
         derived_from: src_assertion.derived_from.clone(),
@@ -313,10 +313,11 @@ pub fn promote_in_single_harness(
         source_claim_id: src_assertion.id,
         target_mount: target_scope.as_str().to_string(),
         target_scope,
-        target_claim_id: promoted.id,
+        target_claim_id: promoted.id.clone(),
         copied_sources: Vec::new(),
         upgraded_tier,
-        claim_state: ClaimState::Verified,
+        epistemic_state: promoted.effective_epistemic_state(ts),
+        evidence_type: ev_type,
         clause_hash,
         last_verified_ms: promoted.last_verified_ms.unwrap_or(ts),
     })

@@ -20,9 +20,21 @@ export interface QueryResult {
 
 export type RowDict = Record<string, string | null>;
 
-export type ClaimState = "verified" | "inferred" | "disputed" | "stale" | "superseded";
+export type EvidenceLevel = "inferred" | "verified" | "declared";
+export type FreshnessState = "current" | "stale" | "expired";
+export type AgreementState = "uncontested" | "disputed" | "resolved";
+export type LifecycleState = "active" | "superseded" | "archived";
+export type EvidenceType = "direct" | "derived" | "structural" | "empirical" | "declared";
+export type ConflictClass = "contradiction" | "branch_diff" | "historical_diff" | "env_diff";
 export type MemoryTier = "pinned" | "durable" | "session_scratch";
 export type ScopeKind = "global" | "project" | "subproject" | "agent" | "session";
+
+export interface EpistemicState {
+  evidence: EvidenceLevel;
+  freshness: FreshnessState;
+  agreement: AgreementState;
+  lifecycle: LifecycleState;
+}
 
 export interface MountInfo {
   id: string;
@@ -40,7 +52,7 @@ export interface OverriddenClaimRef {
   scope: ScopeKind;
   owning_db: string;
   claim_id: string;
-  claim_state: ClaimState;
+  epistemic_state: EpistemicState;
   claim: string;
 }
 
@@ -50,7 +62,16 @@ export interface RecalledClaim {
   attribute: string;
   value: unknown;
   claim: string;
-  claim_state: ClaimState;
+  evidence: EvidenceLevel;
+  freshness: FreshnessState;
+  agreement: AgreementState;
+  lifecycle: LifecycleState;
+  evidence_type: EvidenceType;
+  watch_globs: string[];
+  git_branch: string | null;
+  env: string | null;
+  bucket: "pinned" | "verified" | "disputes" | "session";
+  selection_reason: string;
   tier: MemoryTier;
   owning_mount: string;
   owning_scope: ScopeKind;
@@ -101,12 +122,55 @@ export interface RecalledWarning {
   tokens: number;
 }
 
+export interface BucketStats {
+  count: number;
+  tokens: number;
+}
+
+export interface RecallReceipt {
+  token_budget: number;
+  tokens_used: number;
+  tokens_remaining: number;
+  buckets: {
+    pinned: BucketStats;
+    verified: BucketStats;
+    historical: BucketStats;
+    disputes: BucketStats;
+    session: BucketStats;
+  };
+  claims_considered: number;
+  claims_included: number;
+  claims_omitted: number;
+  omitted_reasons: {
+    over_budget: number;
+    shadowed_by_scope: number;
+    branch_or_env_diff: number;
+  };
+  stale_excluded_count: number;
+  stale_excluded: Array<{
+    claim_id: string;
+    owning_mount: string;
+    owning_scope: ScopeKind;
+    evidence_type: EvidenceType;
+    freshness: FreshnessState;
+    reason: string;
+  }>;
+  selection_reasons: Array<{
+    claim_id: string;
+    bucket: string;
+    why: string;
+  }>;
+  summary_line: string;
+}
+
 export interface RecallOptions {
   tokenBudget?: number;
   hopDepth?: number;
   scopes?: ScopeKind[];
   /** Optional multi-DB layered mount specs (`<scope>:<R|RW>:<label>:<dbPath>[:<branch>]`). */
   mounts?: string[];
+  gitBranch?: string;
+  env?: string;
   asOfMs?: number;
   includeShadowed?: boolean;
 }
@@ -121,8 +185,11 @@ export interface RecallResult {
   mounts: MountInfo[];
   pinned_rules: RecalledClaim[];
   claims: RecalledClaim[];
+  disputed_claims: RecalledClaim[];
+  session_claims: RecalledClaim[];
   edges: RecalledEdge[];
   warnings: RecalledWarning[];
+  receipt: RecallReceipt;
   packed_context: string;
 }
 
@@ -363,7 +430,11 @@ export class WitnessClient {
       tier?: MemoryTier;
       ttlMs?: number;
       halfLifeMs?: number;
-      claimState?: ClaimState;
+      evidence?: EvidenceLevel;
+      evidenceType?: EvidenceType;
+      watchGlobs?: string[];
+      gitBranch?: string;
+      env?: string;
     }
   ): Promise<QueryResult> {
     let q = `PROPOSE ${sqlQuote(entity)} ${sqlQuote(attribute)} = ${sqlLit(value)}`;
@@ -378,19 +449,24 @@ export class WitnessClient {
     if (opts?.halfLifeMs !== undefined) {
       q += ` HALF_LIFE ${Math.max(0, Math.floor(opts.halfLifeMs))}`;
     }
-    if (opts?.claimState) q += ` STATE ${sqlQuote(opts.claimState)}`;
+    if (opts?.evidence) q += ` EVIDENCE ${sqlQuote(opts.evidence)}`;
+    if (opts?.evidenceType) q += ` EVIDENCE_TYPE ${sqlQuote(opts.evidenceType)}`;
+    if (opts?.watchGlobs?.length) q += ` WATCH_GLOB ${sqlQuote(opts.watchGlobs.join(","))}`;
+    if (opts?.gitBranch) q += ` GIT_BRANCH ${sqlQuote(opts.gitBranch)}`;
+    if (opts?.env) q += ` ENV ${sqlQuote(opts.env)}`;
     return (await this.query(q))[0];
   }
 
   /**
-   * Native Memory-State Engine token-budgeted recall (`RECALL ... FIT <N> TOKENS`).
-   * Packs pinned rules, active matching claims with scope override info, 1-hop edges,
-   * and stale/disputed warnings strictly within `tokenBudget`.
+   * Native Memory-State Engine 5-bucket token-budgeted recall (`RECALL ... FIT <N> TOKENS`)
+   * with full explainable `RecallReceipt`.
    */
   async recall(query: string, opts?: RecallOptions): Promise<RecallResult> {
     let q = `RECALL ${sqlQuote(query)}`;
     if (opts?.scopes?.length) q += ` SCOPES ${sqlQuote(opts.scopes.join(","))}`;
     if (opts?.mounts?.length) q += ` MOUNTS ${sqlQuote(opts.mounts.join(","))}`;
+    if (opts?.gitBranch) q += ` BRANCH ${sqlQuote(opts.gitBranch)}`;
+    if (opts?.env) q += ` ENV ${sqlQuote(opts.env)}`;
     if (opts?.hopDepth !== undefined) q += ` HOPS ${Math.max(0, Math.floor(opts.hopDepth))}`;
     q += ` FIT ${Math.max(1, Math.floor(opts?.tokenBudget ?? 1200))} TOKENS`;
     if (opts?.asOfMs !== undefined) q += ` AS_OF_MS ${Math.max(0, Math.floor(opts.asOfMs))}`;

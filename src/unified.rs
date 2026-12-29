@@ -40,9 +40,9 @@ use crate::memory::{
     MemoryError, MemoryMeta, MountInfo, PromoteReport, RecallRequest, RecallResult,
 };
 use crate::model::{
-    Assertion, ClaimState, Clearance, CommitLane, Confidentiality, Label, MountAccess,
-    RecheckVerdict, ResolvedSourceRef, Role, ScopeKind, SourceArtifact, SourceRef, SourceType,
-    Status, TriState, Value, WatchSpec,
+    AgreementState, Assertion, Clearance, CommitLane, Confidentiality, EvidenceLevel, EvidenceType,
+    FreshnessState, Label, LifecycleState, MountAccess, RecheckVerdict, ResolvedSourceRef, Role,
+    ScopeKind, SourceArtifact, SourceRef, SourceType, Status, TriState, Value, WatchSpec,
 };
 use crate::relational::{
     ConcurrentRelationalDB, GroupCommitHandle, MetricsSnapshot, OccError, RelationalDB,
@@ -391,8 +391,15 @@ impl WitnessHarness {
         assertion.clause_anchor =
             compute_clause_anchor_for_assertion(&tree, guard.store().repo().cas(), &assertion);
 
-        // Apply first-class Memory-State Engine metadata cleanly when supplied.
-        let has_mem_meta = meta.claim_state.is_some()
+        // Apply first-class Memory-State Engine 4-axis metadata cleanly when supplied.
+        let has_mem_meta = meta.evidence.is_some()
+            || meta.freshness.is_some()
+            || meta.agreement.is_some()
+            || meta.lifecycle.is_some()
+            || meta.evidence_type.is_some()
+            || !meta.watch_globs.is_empty()
+            || meta.git_branch.is_some()
+            || meta.env.is_some()
             || meta.scope.is_some()
             || meta.tier.is_some()
             || meta.ttl_ms.is_some()
@@ -402,21 +409,35 @@ impl WitnessHarness {
             assertion.memory_tier = meta.tier;
             assertion.ttl_ms = meta.ttl_ms;
             assertion.half_life_ms = meta.half_life_ms;
-            let resolved_state = match meta.claim_state {
-                Some(cs) => cs,
+            assertion.watch_globs = meta.watch_globs;
+            assertion.git_branch = meta.git_branch;
+            assertion.env = meta.env;
+            assertion.evidence_type = meta.evidence_type;
+
+            let ev_type = assertion.effective_evidence_type();
+            let resolved_evidence = match meta.evidence {
+                Some(ev) => ev,
+                None if ev_type == EvidenceType::Declared => EvidenceLevel::Declared,
                 None => {
                     if status == Status::Proposed
                         || (!assertion.derived_from.is_empty()
                             && assertion.grounding.quote_text().is_none())
                     {
-                        ClaimState::Inferred
+                        EvidenceLevel::Inferred
                     } else {
-                        ClaimState::Verified
+                        EvidenceLevel::Verified
                     }
                 }
             };
-            assertion.claim_state = Some(resolved_state);
-            if resolved_state == ClaimState::Verified && status == Status::InEffect {
+            assertion.evidence_level = Some(resolved_evidence);
+            assertion.freshness = Some(meta.freshness.unwrap_or(FreshnessState::Current));
+            assertion.agreement = Some(meta.agreement.unwrap_or(AgreementState::Uncontested));
+            assertion.lifecycle = Some(meta.lifecycle.unwrap_or(LifecycleState::Active));
+            if matches!(
+                resolved_evidence,
+                EvidenceLevel::Verified | EvidenceLevel::Declared
+            ) && status == Status::InEffect
+            {
                 assertion.last_verified_ms = Some(tx_time_ms);
             }
         }
@@ -535,8 +556,8 @@ impl WitnessHarness {
         if !b.conflicts_with.contains(&a.id) {
             b.conflicts_with.push(a.id.clone());
         }
-        a.claim_state = Some(ClaimState::Disputed);
-        b.claim_state = Some(ClaimState::Disputed);
+        a.agreement = Some(AgreementState::Disputed);
+        b.agreement = Some(AgreementState::Disputed);
 
         let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
         let mut edits = BTreeMap::new();
@@ -592,7 +613,7 @@ impl WitnessHarness {
             .ok_or_else(|| CommitError::NotFound(new_id.to_string()))?;
         validate_maintainer_replacement(&old, &new, role)?;
         old.status = Status::Replaced;
-        old.claim_state = Some(ClaimState::Superseded);
+        old.lifecycle = Some(LifecycleState::Superseded);
         let cleared_recheck = old.needs_recheck.take().is_some();
         if !old.replaced_by.contains(&new.id) {
             old.replaced_by.push(new.id.clone());
@@ -789,13 +810,16 @@ impl WitnessHarness {
         a.status = Status::InEffect;
         let accepted_now = now_ms();
         a.last_verified_ms = Some(accepted_now);
-        a.claim_state = Some(
-            if a.grounding.quote_text().is_some() || a.lane == CommitLane::Lane0Axiomatic {
-                ClaimState::Verified
-            } else {
-                ClaimState::Inferred
-            },
-        );
+        if a.evidence_level != Some(EvidenceLevel::Declared) {
+            a.evidence_level = Some(
+                if a.grounding.quote_text().is_some() || a.lane == CommitLane::Lane0Axiomatic {
+                    EvidenceLevel::Verified
+                } else {
+                    EvidenceLevel::Inferred
+                },
+            );
+        }
+        a.lifecycle = Some(LifecycleState::Active);
         let today = "2026-12-28".to_string();
         a.hedged = if hedged {
             TriState::AttestedTrue {
@@ -880,7 +904,7 @@ impl WitnessHarness {
             .map_err(CommitError::Storage)?
             .ok_or_else(|| CommitError::NotFound(assertion_id.to_string()))?;
         a.status = Status::Rejected;
-        a.claim_state = Some(ClaimState::Superseded);
+        a.lifecycle = Some(LifecycleState::Archived);
         let cleared_recheck = a.needs_recheck.take().is_some();
         a.reject_reason = Some(reason.to_string());
 

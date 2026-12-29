@@ -19,8 +19,9 @@ use crate::engine::resolver::{load_all_assertions, load_assertion, load_key_spec
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::{
-    add_days_ymd, ClaimState, ClauseAnchor, Confidentiality, GapEvent, RecheckPending,
-    RecheckVerdict, Role, SourceArtifact, SourceRef, SourceType, Status, TriState, WatchEvent,
+    add_days_ymd, AgreementState, ClauseAnchor, Confidentiality, EvidenceLevel, EvidenceType,
+    FreshnessState, GapEvent, LifecycleState, RecheckPending, RecheckVerdict, Role,
+    SourceArtifact, SourceRef, SourceType, Status, TriState, WatchEvent,
 };
 use crate::storage::repo::now_ms;
 use crate::storage::{CasStore, ProllyTree};
@@ -315,6 +316,13 @@ pub fn plan_source_supersede_ripple(
         if !matches!(a.status, Status::InEffect | Status::Proposed) {
             continue;
         }
+        // `declared` human invariants are immune to automated source supersession drift.
+        if a.effective_evidence_type() == EvidenceType::Declared
+            || a.evidence_level == Some(EvidenceLevel::Declared)
+        {
+            still_backed.push(a.id.clone());
+            continue;
+        }
         let quote_opt = a.grounding.quote_text().filter(|q| !q.is_empty());
         let quote_present = match quote_opt {
             Some(q) => {
@@ -377,7 +385,7 @@ pub fn plan_source_supersede_ripple(
                     minimal_diff: minimal_diff.clone(),
                     reason: reason.clone(),
                 });
-                a.claim_state = Some(ClaimState::Stale);
+                a.freshness = Some(FreshnessState::Stale);
                 touched_subjects.insert((a.entity.clone(), a.attribute.clone()));
                 put_assertion_with_indexes(&mut edits, &a, &key_specs);
                 ripple_seeds.push((
@@ -408,7 +416,8 @@ pub fn plan_source_supersede_ripple(
                     edits.insert(format!("idx/recheck/{}", a.id).into_bytes(), None);
                 }
                 if a.status == Status::InEffect {
-                    a.claim_state = Some(ClaimState::Verified);
+                    a.freshness = Some(FreshnessState::Current);
+                    a.evidence_level.get_or_insert(EvidenceLevel::Verified);
                     a.last_verified_ms = Some(now_ms());
                 }
                 if updated_src || a.clause_anchor.is_some() {
@@ -422,7 +431,7 @@ pub fn plan_source_supersede_ripple(
                 old_source_id, new_id
             );
             a.premise_tainted = Some(reason);
-            a.claim_state = Some(ClaimState::Stale);
+            a.freshness = Some(FreshnessState::Stale);
             if a.needs_recheck.take().is_some() {
                 edits.insert(format!("idx/recheck/{}", a.id).into_bytes(), None);
             }
@@ -456,8 +465,14 @@ pub fn plan_source_supersede_ripple(
                     if let Some(mut child) =
                         load_assertion(tree, &child_id).map_err(CommitError::Storage)?
                     {
+                        // Declared human invariants are never auto-invalidated by upstream drift.
+                        if child.effective_evidence_type() == EvidenceType::Declared
+                            || child.evidence_level == Some(EvidenceLevel::Declared)
+                        {
+                            continue;
+                        }
                         child.premise_tainted = Some(cause_msg.clone());
-                        child.claim_state = Some(ClaimState::Stale);
+                        child.freshness = Some(FreshnessState::Stale);
                         touched_subjects.insert((child.entity.clone(), child.attribute.clone()));
                         put_assertion_with_indexes(&mut edits, &child, &key_specs);
                         cascaded_stale.push(CascadedStaleNode {
@@ -549,34 +564,42 @@ pub fn plan_resolve_recheck(
     match verdict {
         RecheckVerdict::StillBacked => {
             a.premise_tainted = None;
-            a.claim_state = Some(ClaimState::Verified);
-            a.last_verified_ms = Some(verified_now);
-            let new_hash = ContentHash::of(collapse_ws(&pending.new_clause).as_bytes());
-            a.clause_anchor = Some(ClauseAnchor {
-                source_id: pending.new_source_id.clone(),
-                clause_text: pending.new_clause.clone(),
-                clause_hash: new_hash,
-            });
-            for sid in &mut a.source_ids {
-                if sid == &pending.old_source_id {
-                    *sid = pending.new_source_id.clone();
-                }
+            a.freshness = Some(FreshnessState::Current);
+            if a.evidence_level != Some(EvidenceLevel::Declared) {
+                a.evidence_level = Some(EvidenceLevel::Verified);
             }
-            a.source_ids.sort();
-            a.source_ids.dedup();
-            edits.insert(
-                format!("idx/src/{}\0{}", pending.old_source_id, a.id).into_bytes(),
-                None,
-            );
+            if a.agreement == Some(AgreementState::Disputed) {
+                a.agreement = Some(AgreementState::Resolved);
+            }
+            a.last_verified_ms = Some(verified_now);
+            if !pending.old_source_id.starts_with("glob:") {
+                let new_hash = ContentHash::of(collapse_ws(&pending.new_clause).as_bytes());
+                a.clause_anchor = Some(ClauseAnchor {
+                    source_id: pending.new_source_id.clone(),
+                    clause_text: pending.new_clause.clone(),
+                    clause_hash: new_hash,
+                });
+                for sid in &mut a.source_ids {
+                    if sid == &pending.old_source_id {
+                        *sid = pending.new_source_id.clone();
+                    }
+                }
+                a.source_ids.sort();
+                a.source_ids.dedup();
+                edits.insert(
+                    format!("idx/src/{}\0{}", pending.old_source_id, a.id).into_bytes(),
+                    None,
+                );
+            }
         }
         RecheckVerdict::Refuted => {
             a.status = Status::Rejected;
-            a.claim_state = Some(ClaimState::Superseded);
+            a.lifecycle = Some(LifecycleState::Superseded);
             a.reject_reason = Some(reason.to_string());
             a.premise_tainted = Some(format!("refuted on recheck: {}", reason));
         }
         RecheckVerdict::Disputed => {
-            a.claim_state = Some(ClaimState::Disputed);
+            a.agreement = Some(AgreementState::Disputed);
             a.hedged = TriState::AttestedTrue {
                 by: reviewer.to_string(),
                 at: "recheck".to_string(),
@@ -616,37 +639,33 @@ pub fn plan_resolve_recheck(
                                     .unwrap_or(false)
                                 {
                                     child.premise_tainted = None;
-                                    child.claim_state = Some(
-                                        if !child.derived_from.is_empty()
-                                            && child.grounding.quote_text().is_none()
-                                        {
-                                            ClaimState::Inferred
-                                        } else {
-                                            ClaimState::Verified
-                                        },
-                                    );
+                                    child.freshness = Some(FreshnessState::Current);
                                     child.last_verified_ms = Some(verified_now);
                                     put_assertion_with_indexes(&mut edits, &child, &key_specs);
                                     cleared_downstream.push(child.id.clone());
                                 }
                             }
                             RecheckVerdict::Refuted => {
-                                child.premise_tainted = Some(format!(
-                                    "upstream {} refuted on recheck: {}",
-                                    a.id, reason
-                                ));
-                                child.claim_state = Some(ClaimState::Stale);
-                                put_assertion_with_indexes(&mut edits, &child, &key_specs);
-                                updated_downstream.push(child.id.clone());
+                                if child.effective_evidence_type() != EvidenceType::Declared {
+                                    child.premise_tainted = Some(format!(
+                                        "upstream {} refuted on recheck: {}",
+                                        a.id, reason
+                                    ));
+                                    child.freshness = Some(FreshnessState::Stale);
+                                    put_assertion_with_indexes(&mut edits, &child, &key_specs);
+                                    updated_downstream.push(child.id.clone());
+                                }
                             }
                             RecheckVerdict::Disputed => {
-                                child.premise_tainted = Some(format!(
-                                    "upstream {} disputed on recheck: {}",
-                                    a.id, reason
-                                ));
-                                child.claim_state = Some(ClaimState::Stale);
-                                put_assertion_with_indexes(&mut edits, &child, &key_specs);
-                                updated_downstream.push(child.id.clone());
+                                if child.effective_evidence_type() != EvidenceType::Declared {
+                                    child.premise_tainted = Some(format!(
+                                        "upstream {} disputed on recheck: {}",
+                                        a.id, reason
+                                    ));
+                                    child.freshness = Some(FreshnessState::Stale);
+                                    put_assertion_with_indexes(&mut edits, &child, &key_specs);
+                                    updated_downstream.push(child.id.clone());
+                                }
                             }
                         }
                         q.push_back(child_id);

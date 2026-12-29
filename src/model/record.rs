@@ -6,7 +6,8 @@ use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::lattice::Confidentiality;
 use crate::model::types::{
-    ClaimState, Clock4, CommitLane, EvidenceGrounding, MemoryTier, MergePolicy, Polarity,
+    AgreementState, Clock4, CommitLane, ConflictClass, EpistemicState, EvidenceGrounding,
+    EvidenceLevel, EvidenceType, FreshnessState, LifecycleState, MemoryTier, MergePolicy, Polarity,
     Provenance, SourceType, Status, TriState, Value, Verdict,
 };
 
@@ -133,16 +134,29 @@ pub struct Assertion {
     pub needs_recheck: Option<RecheckPending>,
     /// Audit note recording how a `needs_recheck` flag was resolved via `RESOLVE RECHECK`.
     pub recheck_resolution: Option<String>,
-    /// Native Memory-State Engine: explicit epistemic state (`verified`, `inferred`, `disputed`,
-    /// `stale`, `superseded`), kept synchronized with `needs_recheck`, `RESOLVE RECHECK`, and TTLs.
-    pub claim_state: Option<ClaimState>,
+    /// Native Memory-State Engine (Axis 1): `inferred | verified | declared`.
+    pub evidence_level: Option<EvidenceLevel>,
+    /// Native Memory-State Engine (Axis 2): `current | stale | expired`.
+    pub freshness: Option<FreshnessState>,
+    /// Native Memory-State Engine (Axis 3): `uncontested | disputed | resolved`.
+    pub agreement: Option<AgreementState>,
+    /// Native Memory-State Engine (Axis 4): `active | superseded | archived`.
+    pub lifecycle: Option<LifecycleState>,
+    /// Native Memory-State Engine: explicit invalidation class (`direct | derived | structural | empirical | declared`).
+    pub evidence_type: Option<EvidenceType>,
+    /// Native Memory-State Engine: watched file/directory globs (used by `structural` and `empirical` claims).
+    pub watch_globs: Vec<String>,
+    /// Read-only Git branch tag (e.g. `main`, `feature/auth`) for branch-aware conflict classification.
+    pub git_branch: Option<String>,
+    /// Read-only runtime/environment tag (e.g. `prod`, `staging`, `dev`, `ci`).
+    pub env: Option<String>,
     /// Native Memory-State Engine: owning scope identifier (e.g. `global`, `project:artery`, `session:run-1`).
     pub memory_scope: Option<String>,
     /// Native Memory-State Engine: retention/ranking tier (`pinned`, `durable`, `session_scratch`).
     pub memory_tier: Option<MemoryTier>,
     /// Native Memory-State Engine: epoch-ms timestamp when this claim was last verified against its source.
     pub last_verified_ms: Option<u64>,
-    /// Native Memory-State Engine: optional TTL in milliseconds after which the claim transitions to `stale`.
+    /// Native Memory-State Engine: optional TTL in milliseconds after which non-declared claims expire.
     pub ttl_ms: Option<u64>,
     /// Native Memory-State Engine: optional exponential ranking half-life in milliseconds.
     pub half_life_ms: Option<u64>,
@@ -268,8 +282,32 @@ impl Assertion {
         if let Some(ref rr) = self.recheck_resolution {
             fields.push(("recheck_resolution", Json::str(rr)));
         }
-        if let Some(cs) = self.claim_state {
-            fields.push(("claim_state", cs.to_json()));
+        if let Some(ev) = self.evidence_level {
+            fields.push(("evidence_level", ev.to_json()));
+        }
+        if let Some(fr) = self.freshness {
+            fields.push(("freshness", fr.to_json()));
+        }
+        if let Some(ag) = self.agreement {
+            fields.push(("agreement", ag.to_json()));
+        }
+        if let Some(lc) = self.lifecycle {
+            fields.push(("lifecycle", lc.to_json()));
+        }
+        if let Some(et) = self.evidence_type {
+            fields.push(("evidence_type", et.to_json()));
+        }
+        if !self.watch_globs.is_empty() {
+            fields.push((
+                "watch_globs",
+                Json::Array(self.watch_globs.iter().map(Json::str).collect()),
+            ));
+        }
+        if let Some(ref gb) = self.git_branch {
+            fields.push(("git_branch", Json::str(gb)));
+        }
+        if let Some(ref env) = self.env {
+            fields.push(("env", Json::str(env)));
         }
         if let Some(ref ms) = self.memory_scope {
             fields.push(("memory_scope", Json::str(ms)));
@@ -294,6 +332,48 @@ impl Assertion {
         if let Some(obj) = j.get("properties").and_then(|v| v.as_object()) {
             for (k, v) in obj {
                 properties.insert(k.clone(), Value::from_json(v)?);
+            }
+        }
+        // Backward compatibility with legacy flat `claim_state` JSON from earlier snapshots.
+        let legacy_cs = j.get("claim_state").and_then(|v| v.as_str());
+        let mut evidence_level = j
+            .get("evidence_level")
+            .and_then(|v| v.as_str())
+            .map(EvidenceLevel::parse)
+            .transpose()?;
+        let mut freshness = j
+            .get("freshness")
+            .and_then(|v| v.as_str())
+            .map(FreshnessState::parse)
+            .transpose()?;
+        let mut agreement = j
+            .get("agreement")
+            .and_then(|v| v.as_str())
+            .map(AgreementState::parse)
+            .transpose()?;
+        let mut lifecycle = j
+            .get("lifecycle")
+            .and_then(|v| v.as_str())
+            .map(LifecycleState::parse)
+            .transpose()?;
+        if let Some(lcs) = legacy_cs {
+            match lcs {
+                "verified" => {
+                    evidence_level.get_or_insert(EvidenceLevel::Verified);
+                }
+                "inferred" => {
+                    evidence_level.get_or_insert(EvidenceLevel::Inferred);
+                }
+                "stale" => {
+                    freshness.get_or_insert(FreshnessState::Stale);
+                }
+                "disputed" => {
+                    agreement.get_or_insert(AgreementState::Disputed);
+                }
+                "superseded" => {
+                    lifecycle.get_or_insert(LifecycleState::Superseded);
+                }
+                _ => {}
             }
         }
         Ok(Self {
@@ -344,11 +424,18 @@ impl Assertion {
                 .map(RecheckPending::from_json)
                 .transpose()?,
             recheck_resolution: opt_str(j, "recheck_resolution"),
-            claim_state: j
-                .get("claim_state")
+            evidence_level,
+            freshness,
+            agreement,
+            lifecycle,
+            evidence_type: j
+                .get("evidence_type")
                 .and_then(|v| v.as_str())
-                .map(ClaimState::parse)
+                .map(EvidenceType::parse)
                 .transpose()?,
+            watch_globs: str_vec(j, "watch_globs"),
+            git_branch: opt_str(j, "git_branch"),
+            env: opt_str(j, "env"),
             memory_scope: opt_str(j, "memory_scope"),
             memory_tier: j
                 .get("memory_tier")
@@ -405,8 +492,51 @@ impl Assertion {
         )
     }
 
+    /// Effective evidence grounding class (`direct | derived | structural | empirical | declared`).
+    pub fn effective_evidence_type(&self) -> EvidenceType {
+        if let Some(et) = self.evidence_type {
+            return et;
+        }
+        if self.evidence_level == Some(EvidenceLevel::Declared) {
+            return EvidenceType::Declared;
+        }
+        if !self.watch_globs.is_empty() {
+            if self
+                .source_ids
+                .iter()
+                .any(|s| s.starts_with("run:") || s.starts_with("eval:"))
+            {
+                return EvidenceType::Empirical;
+            }
+            return EvidenceType::Structural;
+        }
+        if self
+            .source_ids
+            .iter()
+            .any(|s| s.starts_with("run:") || s.starts_with("eval:"))
+        {
+            return EvidenceType::Empirical;
+        }
+        if !self.derived_from.is_empty() && self.grounding.quote_text().is_none() {
+            return EvidenceType::Derived;
+        }
+        if self.grounding.quote_text().is_some() || !self.source_ids.is_empty() {
+            return EvidenceType::Direct;
+        }
+        if self.lane == CommitLane::Lane0Axiomatic && self.memory_tier == Some(MemoryTier::Pinned) {
+            return EvidenceType::Declared;
+        }
+        EvidenceType::Direct
+    }
+
     /// True if this claim has an explicit `ttl_ms` that has elapsed at `now_ms`.
+    /// Declared human invariants (`EvidenceType::Declared` / `EvidenceLevel::Declared`) NEVER expire!
     pub fn is_ttl_expired(&self, now_ms: u64) -> bool {
+        if self.effective_evidence_type() == EvidenceType::Declared
+            || self.evidence_level == Some(EvidenceLevel::Declared)
+        {
+            return false;
+        }
         let Some(ttl) = self.ttl_ms else {
             return false;
         };
@@ -414,38 +544,98 @@ impl Assertion {
         now_ms.saturating_sub(anchor) > ttl
     }
 
-    /// First-class effective epistemic state machine at `now_ms`:
-    /// integrates `needs_recheck`, `premise_tainted`, `RESOLVE RECHECK`, conflicts, replacements,
-    /// and TTL expiration seamlessly across both new and legacy assertions.
-    pub fn effective_claim_state(&self, now_ms: u64) -> ClaimState {
-        if matches!(self.status, Status::Replaced | Status::Rejected) || !self.replaced_by.is_empty()
-        {
-            return ClaimState::Superseded;
-        }
-        if self.needs_recheck.is_some() || self.is_ttl_expired(now_ms) {
-            return ClaimState::Stale;
-        }
-        if !self.conflicts_with.is_empty() || self.claim_state == Some(ClaimState::Disputed) {
-            return ClaimState::Disputed;
-        }
-        if self.premise_tainted.is_some() {
-            return ClaimState::Stale;
-        }
-        if let Some(explicit) = self.claim_state {
-            return explicit;
-        }
-        if self.status == Status::Proposed
+    /// First-class 4-axis orthogonal epistemic state machine at `now_ms`.
+    /// Every axis evaluates independently so a claim can simultaneously be
+    /// `verified` + `stale` + `disputed` + `active` without losing signal!
+    pub fn effective_epistemic_state(&self, now_ms: u64) -> EpistemicState {
+        let ev_type = self.effective_evidence_type();
+
+        // Axis 1: evidence (`inferred | verified | declared`)
+        let evidence = if let Some(ev) = self.evidence_level {
+            ev
+        } else if ev_type == EvidenceType::Declared {
+            EvidenceLevel::Declared
+        } else if self.status == Status::Proposed
             || (!self.derived_from.is_empty() && self.grounding.quote_text().is_none())
+            || matches!(self.grounding, EvidenceGrounding::NoQuoteYet)
         {
-            return ClaimState::Inferred;
+            EvidenceLevel::Inferred
+        } else {
+            EvidenceLevel::Verified
+        };
+
+        // Axis 2: freshness (`current | stale | expired`)
+        // Declared human invariants remain `current` unless explicitly archived/superseded.
+        let freshness = if ev_type == EvidenceType::Declared || evidence == EvidenceLevel::Declared
+        {
+            FreshnessState::Current
+        } else if self.is_ttl_expired(now_ms) || self.freshness == Some(FreshnessState::Expired) {
+            FreshnessState::Expired
+        } else if self.needs_recheck.is_some()
+            || self.freshness == Some(FreshnessState::Stale)
+            || (self.premise_tainted.is_some()
+                && !self
+                    .premise_tainted
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("disputed on recheck"))
+        {
+            FreshnessState::Stale
+        } else {
+            FreshnessState::Current
+        };
+
+        // Axis 3: agreement (`uncontested | disputed | resolved`)
+        let agreement = if !self.conflicts_with.is_empty()
+            || self.agreement == Some(AgreementState::Disputed)
+        {
+            AgreementState::Disputed
+        } else if let Some(ag) = self.agreement {
+            ag
+        } else if self.recheck_resolution.is_some() {
+            AgreementState::Resolved
+        } else {
+            AgreementState::Uncontested
+        };
+
+        // Axis 4: lifecycle (`active | superseded | archived`)
+        let lifecycle = if let Some(lc) = self.lifecycle {
+            lc
+        } else if self.status == Status::Replaced || !self.replaced_by.is_empty() {
+            LifecycleState::Superseded
+        } else if self.status == Status::Rejected {
+            // Refuted on recheck -> superseded; explicit deletion -> archived.
+            if self
+                .recheck_resolution
+                .as_deref()
+                .map(|r| r.starts_with("refuted"))
+                .unwrap_or(false)
+            {
+                LifecycleState::Superseded
+            } else {
+                LifecycleState::Archived
+            }
+        } else {
+            LifecycleState::Active
+        };
+
+        EpistemicState {
+            evidence,
+            freshness,
+            agreement,
+            lifecycle,
         }
-        ClaimState::Verified
     }
 
     /// Effective retention tier (`Pinned`, `Durable`, or `SessionScratch`).
     pub fn effective_tier(&self) -> MemoryTier {
         if let Some(tier) = self.memory_tier {
             return tier;
+        }
+        if self.effective_evidence_type() == EvidenceType::Declared
+            || self.evidence_level == Some(EvidenceLevel::Declared)
+        {
+            return MemoryTier::Pinned;
         }
         if let Some(ref scope) = self.memory_scope {
             if scope.to_ascii_lowercase().starts_with("session") {
@@ -469,12 +659,17 @@ impl Assertion {
     }
 
     /// Deterministic exponential ranking decay factor in `(0.0, 1.0]` at `now_ms`.
-    /// - `Pinned` rules never decay (`1.0`).
+    /// - `Pinned` rules and `Declared` invariants NEVER decay (`1.0`).
     /// - `SessionScratch` decays with `half_life_ms` (default 6h = `21_600_000 ms`).
     /// - `Durable` decays only when an explicit `half_life_ms` is configured.
     /// - Expired TTL claims drop to `0.15`.
     pub fn decay_factor(&self, now_ms: u64) -> f64 {
         const DEFAULT_SESSION_HALF_LIFE_MS: f64 = 6.0 * 3600.0 * 1000.0;
+        if self.effective_evidence_type() == EvidenceType::Declared
+            || self.evidence_level == Some(EvidenceLevel::Declared)
+        {
+            return 1.0;
+        }
         let tier = self.effective_tier();
         if tier == MemoryTier::Pinned {
             return 1.0;
@@ -497,6 +692,64 @@ impl Assertion {
         }
         0.5_f64.powf(age_ms / half_life).clamp(0.05, 1.0)
     }
+}
+
+/// 4-way conflict classification between two assertions on the same logical subject:
+/// - `HistoricalDiff`: explicit replacement/supersession OR disjoint validity windows
+/// - `BranchDiff`: distinct non-empty `git_branch` tags (e.g. `feature/auth` vs `main`)
+/// - `EnvDiff`: distinct non-empty `env` tags (e.g. `staging` vs `prod`)
+/// - `Contradiction`: true epistemic conflict in overlapping branch, env, and time context
+pub fn classify_conflict(a: &Assertion, b: &Assertion) -> ConflictClass {
+    // 1. Historical difference (supersession chain or disjoint validity windows)
+    if a.replaces.contains(&b.id)
+        || b.replaces.contains(&a.id)
+        || a.replaced_by.contains(&b.id)
+        || b.replaced_by.contains(&a.id)
+        || a.status == Status::Replaced
+        || b.status == Status::Replaced
+        || valid_windows_disjoint(&a.clocks.valid_window, &b.clocks.valid_window)
+    {
+        return ConflictClass::HistoricalDiff;
+    }
+
+    // 2. Branch difference (`feature/auth` vs `main` -> never a fake dispute!)
+    if let (Some(ba), Some(bb)) = (
+        a.git_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        b.git_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if ba != bb {
+            return ConflictClass::BranchDiff;
+        }
+    }
+
+    // 3. Environment difference (`staging` vs `prod` -> never a fake dispute!)
+    if let (Some(ea), Some(eb)) = (
+        a.env.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        b.env.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if !ea.eq_ignore_ascii_case(eb) {
+            return ConflictClass::EnvDiff;
+        }
+    }
+
+    ConflictClass::Contradiction
+}
+
+fn valid_windows_disjoint(
+    a: &crate::model::types::ValidWindow,
+    b: &crate::model::types::ValidWindow,
+) -> bool {
+    if let (Some(a_to), Some(b_from)) = (a.end.as_deref(), b.start.as_deref()) {
+        if a_to < b_from {
+            return true;
+        }
+    }
+    if let (Some(b_to), Some(a_from)) = (b.end.as_deref(), a.start.as_deref()) {
+        if b_to < a_from {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

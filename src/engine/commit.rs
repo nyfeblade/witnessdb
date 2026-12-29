@@ -522,6 +522,19 @@ pub fn validate_maintainer_conflict(
             "conflict links apply only between two InEffect rows".to_string(),
         ));
     }
+    // Reject false conflict links when claims belong to distinct Git branches, environments,
+    // or non-overlapping validity windows (`branch_diff`, `env_diff`, `historical_diff`)!
+    let conflict_class = crate::model::classify_conflict(row_a, row_b);
+    if conflict_class != crate::model::ConflictClass::Contradiction {
+        return Err(CommitError::FalseConflict {
+            reason: format!(
+                "rows {} and {} are classified as '{}' (not a true contradiction)",
+                row_a.id,
+                row_b.id,
+                conflict_class.as_str()
+            ),
+        });
+    }
     // Check Canonbase false-conflict rule: if two rows agree on value & polarity and one source
     // strictly outranks the other, it's a loose paraphrase (wording fix for Reviewer), NOT a conflict!
     let rank_a = max_source_rank(tree, &row_a.source_ids)?;
@@ -672,7 +685,14 @@ pub fn build_assertion(
         clause_anchor: None,
         needs_recheck: None,
         recheck_resolution: None,
-        claim_state: None,
+        evidence_level: None,
+        freshness: None,
+        agreement: None,
+        lifecycle: None,
+        evidence_type: None,
+        watch_globs: Vec::new(),
+        git_branch: None,
+        env: None,
         memory_scope: None,
         memory_tier: None,
         last_verified_ms: None,

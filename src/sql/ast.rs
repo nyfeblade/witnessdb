@@ -115,13 +115,19 @@ pub enum SqlStmt {
         tier: Option<String>,
         ttl_ms: Option<u64>,
         half_life_ms: Option<u64>,
-        claim_state: Option<String>,
+        evidence: Option<String>,
+        evidence_type: Option<String>,
+        watch_globs: Vec<String>,
+        git_branch: Option<String>,
+        env: Option<String>,
     },
-    /// Native Memory-State Engine: token-budgeted recall (`RECALL '...' [SCOPES ...] [MOUNTS ...] [HOPS n] FIT <N> TOKENS`).
+    /// Native Memory-State Engine: token-budgeted recall (`RECALL '...' [SCOPES ...] [MOUNTS ...] [BRANCH ...] [ENV ...] [HOPS n] FIT <N> TOKENS`).
     Recall {
         query: String,
         scopes: Vec<String>,
         mounts: Vec<String>,
+        git_branch: Option<String>,
+        env: Option<String>,
         hop_depth: usize,
         token_budget: usize,
         as_of_ms: Option<u64>,

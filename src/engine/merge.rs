@@ -482,12 +482,37 @@ pub fn put_assertion_with_indexes(
             Some(Vec::new()),
         );
     }
-    if a.memory_tier == Some(crate::model::MemoryTier::Pinned) {
-        if a.status == Status::InEffect && a.replaced_by.is_empty() {
+    let is_live = a.status == Status::InEffect
+        && a.replaced_by.is_empty()
+        && !matches!(
+            a.lifecycle,
+            Some(crate::model::LifecycleState::Superseded | crate::model::LifecycleState::Archived)
+        );
+    if a.memory_tier == Some(crate::model::MemoryTier::Pinned)
+        || a.evidence_level == Some(crate::model::EvidenceLevel::Declared)
+        || a.evidence_type == Some(crate::model::EvidenceType::Declared)
+    {
+        if is_live {
             edits.insert(format!("idx/pin/{}", a.id).into_bytes(), Some(Vec::new()));
         } else {
             edits.insert(format!("idx/pin/{}", a.id).into_bytes(), None);
         }
+    }
+    if !a.watch_globs.is_empty() {
+        if is_live {
+            edits.insert(
+                format!("idx/watch_glob/{}", a.id).into_bytes(),
+                Some(Vec::new()),
+            );
+        } else {
+            edits.insert(format!("idx/watch_glob/{}", a.id).into_bytes(), None);
+        }
+    }
+    if let Some(et) = a.evidence_type {
+        edits.insert(
+            format!("idx/evtype/{}\0{}", et.as_str(), a.id).into_bytes(),
+            Some(Vec::new()),
+        );
     }
     if let Some(ref scope) = a.memory_scope {
         edits.insert(

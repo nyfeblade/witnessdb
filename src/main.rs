@@ -53,6 +53,8 @@ fn run() -> Result<(), String> {
     let mut fit_tokens: usize = 1200;
     let mut hop_depth: usize = 1;
     let mut scope_filters: Vec<String> = Vec::new();
+    let mut git_branch_filter: Option<String> = None;
+    let mut env_filter: Option<String> = None;
     let mut as_of_ms: Option<u64> = None;
     let mut include_shadowed = false;
     let mut dry_run = false;
@@ -131,6 +133,16 @@ fn run() -> Result<(), String> {
                 for s in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
                     scope_filters.push(s.to_string());
                 }
+            }
+            "--git-branch" => {
+                i += 1;
+                let b = args.get(i).ok_or("--git-branch requires a branch tag")?;
+                git_branch_filter = Some(b.to_string());
+            }
+            "--env" => {
+                i += 1;
+                let e = args.get(i).ok_or("--env requires an environment tag")?;
+                env_filter = Some(e.to_string());
             }
             "--as-of-ms" => {
                 i += 1;
@@ -264,6 +276,8 @@ fn run() -> Result<(), String> {
                 .with_scopes(filter_scopes);
             req.include_shadowed = include_shadowed;
             req.as_of_ms = as_of_ms;
+            req.git_branch = git_branch_filter;
+            req.env = env_filter;
 
             let res = if !mount_specs.is_empty() {
                 let mut stack = ScopeMountStack::new();
@@ -283,18 +297,7 @@ fn run() -> Result<(), String> {
             if json_mode {
                 println!("{}", res.to_json().to_pretty_string());
             } else {
-                println!(
-                    "RECALL query={:?} tokens={}/{} truncated={} pinned={} claims={} edges={} warnings={} ({} us)",
-                    res.query,
-                    res.tokens_used,
-                    res.token_budget,
-                    res.truncated,
-                    res.pinned_rules.len(),
-                    res.claims.len(),
-                    res.edges.len(),
-                    res.warnings.len(),
-                    res.elapsed_us
-                );
+                println!("{} ({} us)", res.receipt.summary_line, res.elapsed_us);
                 if !res.packed_context.is_empty() {
                     println!("{}", res.packed_context);
                 }
@@ -336,7 +339,7 @@ fn run() -> Result<(), String> {
                 println!("{}", rep.to_json().to_pretty_string());
             } else {
                 println!(
-                    "PROMOTED {}:{} ({}) -> {}:{} ({}) [tier={}, state={}, copied_sources={}]",
+                    "PROMOTED {}:{} ({}) -> {}:{} ({}) [tier={}, evidence={}, freshness={}, type={}, copied_sources={}]",
                     rep.source_mount,
                     rep.source_claim_id,
                     rep.source_scope.as_str(),
@@ -344,7 +347,9 @@ fn run() -> Result<(), String> {
                     rep.target_claim_id,
                     rep.target_scope.as_str(),
                     rep.upgraded_tier.as_str(),
-                    rep.claim_state.as_str(),
+                    rep.epistemic_state.evidence.as_str(),
+                    rep.epistemic_state.freshness.as_str(),
+                    rep.evidence_type.as_str(),
                     rep.copied_sources.len()
                 );
             }
@@ -687,7 +692,7 @@ fn split_statements(s: &str) -> Vec<String> {
 }
 
 fn print_usage() {
-    println!("WitnessDB — Causal, Epistemic, Content-Addressed Database Engine");
+    println!("WitnessDB — Persistent memory for AI agents that knows when it's wrong.");
     println!();
     println!("USAGE:");
     println!("  witness demo                          Run end-to-end showcase of all 7 breakthroughs");

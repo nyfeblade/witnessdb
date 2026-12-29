@@ -11,8 +11,8 @@ use crate::engine::{AggOp, ProposalInput, QueryContext, WitnessDB};
 use crate::json::Json;
 use crate::memory::{MemoryMeta, RecallRequest, ScopeMountSpec, ScopeMountStack};
 use crate::model::{
-    ClaimState, CommitLane, Confidentiality, EvidenceGrounding, Label, MemoryTier, Polarity,
-    Provenance, Role, ScopeKind, SourceRef, SourceType, TriState, ValidWindow, Value,
+    CommitLane, Confidentiality, EvidenceGrounding, EvidenceLevel, EvidenceType, Label, MemoryTier,
+    Polarity, Provenance, Role, ScopeKind, SourceRef, SourceType, TriState, ValidWindow, Value,
 };
 use crate::query::execute_wql_with_role;
 
@@ -319,12 +319,40 @@ fn dispatch_tool(
                 hedged: TriState::Unattested,
                 approval_id: None,
             };
+            let watch_globs: Vec<String> = args
+                .get("watch_globs")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let evidence_type = args
+                .get("evidence_type")
+                .and_then(|v| v.as_str())
+                .map(EvidenceType::parse)
+                .transpose()?;
+            let evidence = args
+                .get("evidence")
+                .and_then(|v| v.as_str())
+                .map(EvidenceLevel::parse)
+                .transpose()?;
             let mem_meta = MemoryMeta {
-                claim_state: args
-                    .get("claim_state")
+                evidence,
+                freshness: None,
+                agreement: None,
+                lifecycle: None,
+                evidence_type,
+                watch_globs,
+                git_branch: args
+                    .get("git_branch")
                     .and_then(|v| v.as_str())
-                    .map(ClaimState::parse)
-                    .transpose()?,
+                    .map(|s| s.to_string()),
+                env: args
+                    .get("env")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 scope: args
                     .get("scope")
                     .and_then(|v| v.as_str())
@@ -345,8 +373,21 @@ fn dispatch_tool(
                     .filter(|&n| n >= 0)
                     .map(|n| n as u64),
             };
+            // Allow Lane 0 axiomatic commits when explicitly recording `declared` or `structural`
+            // evidence_type claims under Reviewer+ role (without needing a fake quote).
+            let effective_role = if input.lane == CommitLane::Lane0Axiomatic
+                && matches!(role, Role::Reviewer | Role::Maintainer)
+                && matches!(
+                    mem_meta.evidence_type,
+                    Some(EvidenceType::Declared | EvidenceType::Structural | EvidenceType::Derived)
+                )
+            {
+                Role::Owner
+            } else {
+                role
+            };
             let a = db
-                .commit_assertion_with_memory(input, mem_meta, role, author)
+                .commit_assertion_with_memory(input, mem_meta, effective_role, author)
                 .map_err(|e| e.to_string())?;
             Ok(a.to_json())
         }
@@ -532,6 +573,14 @@ fn dispatch_tool(
                 .with_scopes(filter_scopes);
             req.include_shadowed = include_shadowed;
             req.as_of_ms = as_of_ms;
+            req.git_branch = args
+                .get("git_branch")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            req.env = args
+                .get("env")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
 
             let mount_specs: Vec<String> = args
                 .get("mounts")
@@ -676,7 +725,7 @@ fn tool_catalog() -> Json {
         ),
         tool(
             "assert_fact",
-            "Commit an assertion on Lane 0/1/2 with role separation, quote verification, confidentiality lattice checks, and optional Memory-State Engine fields (scope, tier, ttl_ms, half_life_ms, claim_state).",
+            "Commit an assertion with role separation, quote verification, 4-axis epistemic state (evidence, freshness, agreement, lifecycle), evidence_type (direct|derived|structural|empirical|declared), watch_globs, git_branch, env, scope, tier, and TTL/half-life decay.",
             vec![
                 ("entity", "string"),
                 ("attribute", "string"),
@@ -690,7 +739,11 @@ fn tool_catalog() -> Json {
                 ("label", "string"),
                 ("scope", "string"),
                 ("tier", "string"),
-                ("claim_state", "string"),
+                ("evidence", "string"),
+                ("evidence_type", "string"),
+                ("watch_globs", "array"),
+                ("git_branch", "string"),
+                ("env", "string"),
                 ("ttl_ms", "integer"),
                 ("half_life_ms", "integer"),
             ],
@@ -740,13 +793,15 @@ fn tool_catalog() -> Json {
         ),
         tool(
             "recall",
-            "Token-budgeted Memory-State Engine recall (FIT <N> TOKENS): ranks and packs pinned rules, active claims with scope override metadata, 1-hop edges (depends_on, supersedes, contradicts, sourced_from), and stale/disputed warnings strictly within token_budget.",
+            "Explainable 5-bucket token-budgeted recall (RECALL ... FIT <N> TOKENS): returns pinned, verified, historical, disputes, and session buckets + compact RecallReceipt (tokens per bucket, omitted counts, stale_excluded explanations, selection_reasons) strictly within token_budget.",
             vec![
                 ("query", "string"),
                 ("token_budget", "integer"),
                 ("hop_depth", "integer"),
                 ("scopes", "array"),
                 ("mounts", "array"),
+                ("git_branch", "string"),
+                ("env", "string"),
                 ("include_shadowed", "boolean"),
                 ("as_of_ms", "integer"),
             ],

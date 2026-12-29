@@ -8,15 +8,21 @@
 //!   the changed file bytes at the target commit, and fires `SUPERSEDE SOURCE` so stale or
 //!   broken downstream beliefs ripple automatically and silently.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::engine::merge::put_assertion_with_indexes;
+use crate::engine::resolver::{load_assertion, load_key_specs};
 use crate::engine::world::{CascadedStaleNode, NeedsRecheckItem};
 use crate::hash::ContentHash;
 use crate::json::Json;
-use crate::model::{Role, SourceArtifact, SourceRef, SourceType};
+use crate::memory::glob::matches_any_glob;
+use crate::model::{
+    EvidenceLevel, EvidenceType, FreshnessState, LifecycleState, RecheckPending, Role,
+    SourceArtifact, SourceRef, SourceType, Status,
+};
 use crate::unified::WitnessHarness;
 
 const HOOK_START_MARKER: &str = "# >>> witnessdb-sync (opt-in read-only listener)";
@@ -91,6 +97,36 @@ impl GitSyncedSource {
 }
 
 #[derive(Clone, Debug)]
+pub struct GitGlobInvalidation {
+    pub assertion_id: String,
+    pub evidence_type: EvidenceType,
+    pub matched_globs: Vec<String>,
+    pub changed_files: Vec<String>,
+    pub cascaded_stale: Vec<CascadedStaleNode>,
+}
+
+impl GitGlobInvalidation {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("assertion_id", Json::str(&self.assertion_id)),
+            (
+                "cascaded_stale",
+                Json::Array(self.cascaded_stale.iter().map(|c| c.to_json()).collect()),
+            ),
+            (
+                "changed_files",
+                Json::Array(self.changed_files.iter().map(Json::str).collect()),
+            ),
+            ("evidence_type", self.evidence_type.to_json()),
+            (
+                "matched_globs",
+                Json::Array(self.matched_globs.iter().map(Json::str).collect()),
+            ),
+        ])
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct GitSyncReport {
     pub repo_root: String,
     pub from_commit: Option<String>,
@@ -98,6 +134,7 @@ pub struct GitSyncReport {
     pub tracked_sources_checked: usize,
     pub changed_files_scanned: usize,
     pub superseded: Vec<GitSyncedSource>,
+    pub glob_invalidated: Vec<GitGlobInvalidation>,
     pub skipped_unchanged: usize,
     pub dry_run: bool,
 }
@@ -111,11 +148,23 @@ impl GitSyncReport {
     }
 
     pub fn total_needs_recheck(&self) -> usize {
-        self.superseded.iter().map(|s| s.needs_recheck.len()).sum()
+        self.superseded
+            .iter()
+            .map(|s| s.needs_recheck.len())
+            .sum::<usize>()
+            + self.glob_invalidated.len()
     }
 
     pub fn total_cascaded_stale(&self) -> usize {
-        self.superseded.iter().map(|s| s.cascaded_stale.len()).sum()
+        self.superseded
+            .iter()
+            .map(|s| s.cascaded_stale.len())
+            .sum::<usize>()
+            + self
+                .glob_invalidated
+                .iter()
+                .map(|g| g.cascaded_stale.len())
+                .sum::<usize>()
     }
 
     pub fn to_json(&self) -> Json {
@@ -131,6 +180,10 @@ impl GitSyncReport {
                     Some(c) => Json::str(c),
                     None => Json::Null,
                 },
+            ),
+            (
+                "glob_invalidated",
+                Json::Array(self.glob_invalidated.iter().map(|g| g.to_json()).collect()),
             ),
             ("repo_root", Json::str(&self.repo_root)),
             ("skipped_unchanged", Json::Int(self.skipped_unchanged as i64)),
@@ -166,7 +219,7 @@ impl GitSyncReport {
         } else {
             "[witnessdb]"
         };
-        if self.superseded.is_empty() {
+        if self.superseded.is_empty() && self.glob_invalidated.is_empty() {
             return format!(
                 "{} sync @{}: up to date (tracked_sources={}, changed_files={}, skipped={})",
                 prefix,
@@ -221,6 +274,24 @@ impl GitSyncReport {
             }
             lines.push(detail);
         }
+        for g in &self.glob_invalidated {
+            let mut detail = format!(
+                "  - [{}] {} matched [{}] via {}",
+                g.evidence_type.as_str(),
+                g.assertion_id,
+                g.matched_globs.join(", "),
+                g.changed_files.join(", ")
+            );
+            if !g.cascaded_stale.is_empty() {
+                let cids: Vec<String> = g
+                    .cascaded_stale
+                    .iter()
+                    .map(|c| format!("{}@hop{}", c.assertion_id, c.hop))
+                    .collect();
+                detail.push_str(&format!(" | cascaded=[{}]", cids.join(", ")));
+            }
+            lines.push(detail);
+        }
         lines.join("\n")
     }
 }
@@ -250,11 +321,13 @@ pub fn sync_from_git(
         harness.use_branch(br)?;
     }
 
-    // 1. Collect all active (non-superseded) `repo:<path>@<commit>` sources currently tracked in WitnessDB.
+    // 1. Collect all active (non-superseded) `repo:<path>@<commit>` sources AND watched-glob
+    //    claims (`structural` / `empirical`) currently tracked in WitnessDB.
     let (active_by_path, encrypted_ids) = load_active_repo_sources(harness)?;
     let tracked_sources_checked: usize = active_by_path.values().map(|v| v.len()).sum();
+    let has_watch_globs = has_any_watch_glob_claims(harness)?;
 
-    if tracked_sources_checked == 0 {
+    if tracked_sources_checked == 0 && !has_watch_globs {
         return Ok(GitSyncReport {
             repo_root,
             from_commit: None,
@@ -262,6 +335,7 @@ pub fn sync_from_git(
             tracked_sources_checked: 0,
             changed_files_scanned: 0,
             superseded: Vec::new(),
+            glob_invalidated: Vec::new(),
             skipped_unchanged: 0,
             dry_run: opts.dry_run,
         });
@@ -269,7 +343,8 @@ pub fn sync_from_git(
 
     // 2. Narrow candidate paths via read-only `git diff-tree` when `from_rev` is provided,
     //    or check every tracked active `repo:` path against `to_full` when running full sync.
-    let (resolved_from, candidate_paths, changed_files_scanned) = match &opts.from_rev {
+    //    Also capture the full `all_changed_files` set for `structural` / `empirical` glob matching!
+    let (resolved_from, candidate_paths, all_changed_files, changed_files_scanned) = match &opts.from_rev {
         Some(from_rev) => {
             if let Ok(from_full) = git_stdout(
                 &repo_root_path,
@@ -278,33 +353,48 @@ pub fn sync_from_git(
                 let changed = git_diff_paths(&repo_root_path, Some(&from_full), &to_full)?;
                 let scanned = changed.len();
                 let filtered: Vec<String> = changed
-                    .into_iter()
-                    .filter(|p| active_by_path.contains_key(p))
+                    .iter()
+                    .filter(|p| active_by_path.contains_key(p.as_str()))
+                    .cloned()
                     .collect();
                 let from_short =
                     git_stdout(&repo_root_path, &["rev-parse", "--short=12", &from_full])
                         .unwrap_or(from_full);
-                (Some(from_short), filtered, scanned)
+                (Some(from_short), filtered, changed, scanned)
             } else if from_rev == "HEAD~1" {
-                // Initial / root commit has no parent: scan files introduced in root commit.
                 let changed = git_diff_paths(&repo_root_path, None, &to_full)?;
                 let scanned = changed.len();
                 let filtered: Vec<String> = changed
-                    .into_iter()
-                    .filter(|p| active_by_path.contains_key(p))
+                    .iter()
+                    .filter(|p| active_by_path.contains_key(p.as_str()))
+                    .cloned()
                     .collect();
-                (None, filtered, scanned)
+                (None, filtered, changed, scanned)
             } else {
-                // e.g. ORIG_HEAD unavailable: fall back gracefully to checking all tracked repo sources.
                 let all_paths: Vec<String> = active_by_path.keys().cloned().collect();
                 let n = all_paths.len();
-                (None, all_paths, n)
+                (None, all_paths, Vec::new(), n)
             }
         }
         None => {
             let all_paths: Vec<String> = active_by_path.keys().cloned().collect();
-            let n = all_paths.len();
-            (None, all_paths, n)
+            let prev_commit = read_last_sync_commit(harness).ok().flatten();
+            let glob_changed = if let Some(ref prev) = prev_commit {
+                if prev == &to_full {
+                    Vec::new()
+                } else {
+                    git_diff_paths(&repo_root_path, Some(prev), &to_full).unwrap_or_default()
+                }
+            } else if let Ok(parent_full) = git_stdout(
+                &repo_root_path,
+                &["rev-parse", "--verify", &format!("{}~1^{{commit}}", to_full)],
+            ) {
+                git_diff_paths(&repo_root_path, Some(&parent_full), &to_full).unwrap_or_default()
+            } else {
+                git_diff_paths(&repo_root_path, None, &to_full).unwrap_or_default()
+            };
+            let n = all_paths.len().max(glob_changed.len());
+            (None, all_paths, glob_changed, n)
         }
     };
 
@@ -387,6 +477,23 @@ pub fn sync_from_git(
         }
     }
 
+    // 3. Evaluate `structural` and `empirical` claims with watched globs against ALL changed files
+    //    (including files superseded above), cascading `derived` dependents and skipping `declared`!
+    let mut combined_changed: BTreeSet<String> = all_changed_files.into_iter().collect();
+    for s in &superseded {
+        combined_changed.insert(s.path.clone());
+    }
+    let changed_list: Vec<String> = combined_changed.into_iter().collect();
+    let glob_invalidated = if has_watch_globs && !changed_list.is_empty() {
+        invalidate_watched_glob_claims(harness, &changed_list, &to_short, opts.dry_run)?
+    } else {
+        Vec::new()
+    };
+
+    if !opts.dry_run && has_watch_globs {
+        let _ = write_last_sync_commit(harness, &to_full);
+    }
+
     Ok(GitSyncReport {
         repo_root,
         from_commit: resolved_from,
@@ -394,9 +501,196 @@ pub fn sync_from_git(
         tracked_sources_checked,
         changed_files_scanned,
         superseded,
+        glob_invalidated,
         skipped_unchanged,
         dry_run: opts.dry_run,
     })
+}
+
+fn has_any_watch_glob_claims(harness: &WitnessHarness) -> Result<bool, String> {
+    let mut guard = harness.db().write()?;
+    let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
+    let branch = harness.session().branch.clone();
+    let tree = guard.store_mut().branch_tree_checkpointed(&branch)?;
+    Ok(!tree.scan_prefix(b"idx/watch_glob/")?.is_empty())
+}
+
+fn read_last_sync_commit(harness: &WitnessHarness) -> Result<Option<String>, String> {
+    let mut guard = harness.db().write()?;
+    let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
+    let branch = harness.session().branch.clone();
+    let tree = guard.store_mut().branch_tree_checkpointed(&branch)?;
+    Ok(tree
+        .get(b"meta/last_git_sync_commit")?
+        .and_then(|b| String::from_utf8(b).ok()))
+}
+
+fn write_last_sync_commit(harness: &WitnessHarness, commit: &str) -> Result<(), String> {
+    let mut guard = harness.db().write()?;
+    let _wlock = guard.store_mut().repo_mut().acquire_write_lock()?;
+    let branch = harness.session().branch.clone();
+    if guard.current_branch() != branch {
+        guard.checkout(&branch)?;
+    }
+    let mut edits = BTreeMap::new();
+    edits.insert(
+        b"meta/last_git_sync_commit".to_vec(),
+        Some(commit.as_bytes().to_vec()),
+    );
+    guard.store_mut().commit_prolly_edits(
+        &edits,
+        "git-sync",
+        "Maintainer",
+        "update last_git_sync_commit checkpoint",
+    )?;
+    Ok(())
+}
+
+/// Flag every active `structural` or `empirical` claim whose `watch_globs` match any changed Git
+/// path as `freshness = stale` (with `needs_recheck` listing matched paths) and cascade `derived`
+/// dependents along `idx/dep/*`. `declared` invariants are strictly immune.
+fn invalidate_watched_glob_claims(
+    harness: &WitnessHarness,
+    changed_files: &[String],
+    to_short: &str,
+    dry_run: bool,
+) -> Result<Vec<GitGlobInvalidation>, String> {
+    let mut guard = harness.db().write()?;
+    let _wlock = guard.store_mut().repo_mut().acquire_write_lock()?;
+    let branch = harness.session().branch.clone();
+    if guard.current_branch() != branch {
+        guard.checkout(&branch)?;
+    }
+    let tree = guard.store_mut().branch_tree_checkpointed(&branch)?;
+    let key_specs = load_key_specs(&tree)?;
+
+    let mut edits: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    let mut reports: Vec<GitGlobInvalidation> = Vec::new();
+    let mut glob_ids: Vec<String> = Vec::new();
+    for (k, _) in tree.scan_prefix(b"idx/watch_glob/")? {
+        if let Some(aid_b) = k.strip_prefix(b"idx/watch_glob/") {
+            glob_ids.push(String::from_utf8_lossy(aid_b).to_string());
+        }
+    }
+
+    for aid in glob_ids {
+        let Some(mut a) = load_assertion(&tree, &aid)? else {
+            continue;
+        };
+        if !matches!(a.status, Status::InEffect | Status::Proposed)
+            || matches!(
+                a.lifecycle,
+                Some(LifecycleState::Superseded | LifecycleState::Archived)
+            )
+        {
+            continue;
+        }
+        let ev_type = a.effective_evidence_type();
+        if ev_type == EvidenceType::Declared || a.evidence_level == Some(EvidenceLevel::Declared) {
+            continue;
+        }
+        if !matches!(ev_type, EvidenceType::Structural | EvidenceType::Empirical) {
+            continue;
+        }
+
+        let mut matched_globs: BTreeSet<String> = BTreeSet::new();
+        let mut matched_files: BTreeSet<String> = BTreeSet::new();
+        for f in changed_files {
+            if let Some(g) = matches_any_glob(&a.watch_globs, f) {
+                matched_globs.insert(g);
+                matched_files.insert(f.clone());
+            }
+        }
+        if matched_files.is_empty() {
+            continue;
+        }
+
+        let globs_vec: Vec<String> = matched_globs.into_iter().collect();
+        let files_vec: Vec<String> = matched_files.into_iter().collect();
+        let diff_summary = format!(
+            "{} glob [{}] matched: {}",
+            ev_type.as_str(),
+            globs_vec.join(", "),
+            files_vec.join(", ")
+        );
+        let reason = format!(
+            "watched {} paths changed at git@{}: {}",
+            ev_type.as_str(),
+            to_short,
+            files_vec.join(", ")
+        );
+
+        a.freshness = Some(FreshnessState::Stale);
+        a.needs_recheck = Some(RecheckPending {
+            old_source_id: format!("glob:{}", globs_vec.join(",")),
+            new_source_id: format!("git:@{}", to_short),
+            old_clause: format!("watched globs: {}", globs_vec.join(", ")),
+            new_clause: format!("changed files at @{}: {}", to_short, files_vec.join(", ")),
+            minimal_diff: diff_summary.clone(),
+            reason: reason.clone(),
+        });
+        put_assertion_with_indexes(&mut edits, &a, &key_specs);
+
+        let mut cascaded_stale: Vec<CascadedStaleNode> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        seen.insert(a.id.clone());
+        let mut q: VecDeque<(String, usize)> = VecDeque::new();
+        q.push_back((a.id.clone(), 0));
+        let cause_msg = format!("upstream {} needs_recheck ({})", a.id, diff_summary);
+
+        while let Some((cur_id, hop)) = q.pop_front() {
+            let dep_prefix = format!("idx/dep/{}\0", cur_id);
+            for (k, _) in tree.scan_prefix(dep_prefix.as_bytes())? {
+                if let Some(cb) = k.strip_prefix(dep_prefix.as_bytes()) {
+                    let cid = String::from_utf8_lossy(cb).to_string();
+                    if seen.insert(cid.clone()) {
+                        if let Some(mut child) = load_assertion(&tree, &cid)? {
+                            if child.effective_evidence_type() == EvidenceType::Declared
+                                || child.evidence_level == Some(EvidenceLevel::Declared)
+                            {
+                                continue;
+                            }
+                            child.premise_tainted = Some(cause_msg.clone());
+                            child.freshness = Some(FreshnessState::Stale);
+                            put_assertion_with_indexes(&mut edits, &child, &key_specs);
+                            cascaded_stale.push(CascadedStaleNode {
+                                assertion_id: child.id.clone(),
+                                entity: child.entity,
+                                attribute: child.attribute,
+                                hop: hop + 1,
+                                root_cause_id: a.id.clone(),
+                                reason: cause_msg.clone(),
+                            });
+                            q.push_back((cid, hop + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        reports.push(GitGlobInvalidation {
+            assertion_id: a.id,
+            evidence_type: ev_type,
+            matched_globs: globs_vec,
+            changed_files: files_vec,
+            cascaded_stale,
+        });
+    }
+
+    if !dry_run && !edits.is_empty() {
+        guard.store_mut().commit_prolly_edits(
+            &edits,
+            "git-sync",
+            "Maintainer",
+            &format!(
+                "invalidate {} watched-glob claim(s) at @{}",
+                reports.len(),
+                to_short
+            ),
+        )?;
+    }
+
+    Ok(reports)
 }
 
 /// Install opt-in, non-blocking, read-only `post-commit` and `post-merge` Git hooks.

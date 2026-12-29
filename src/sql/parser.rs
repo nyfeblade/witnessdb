@@ -303,7 +303,11 @@ impl Parser {
                 let mut tier = None;
                 let mut ttl_ms = None;
                 let mut half_life_ms = None;
-                let mut claim_state = None;
+                let mut evidence = None;
+                let mut evidence_type = None;
+                let mut watch_globs = Vec::new();
+                let mut git_branch = None;
+                let mut env = None;
                 loop {
                     if self.eat_kw("CLAIM") {
                         claim = Some(self.expect_string()?);
@@ -323,8 +327,19 @@ impl Parser {
                         ttl_ms = Some(self.parse_i64()?.max(0) as u64);
                     } else if self.eat_kw("HALF_LIFE") || self.eat_kw("HALF_LIFE_MS") {
                         half_life_ms = Some(self.parse_i64()?.max(0) as u64);
-                    } else if self.eat_kw("STATE") {
-                        claim_state = Some(self.expect_string()?);
+                    } else if self.eat_kw("EVIDENCE_TYPE") {
+                        evidence_type = Some(self.expect_string()?);
+                    } else if self.eat_kw("EVIDENCE") || self.eat_kw("STATE") {
+                        evidence = Some(self.expect_string()?);
+                    } else if self.eat_kw("WATCH_GLOB") || self.eat_kw("GLOB") {
+                        let raw = self.expect_string()?;
+                        for g in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                            watch_globs.push(g.to_string());
+                        }
+                    } else if self.eat_kw("GIT_BRANCH") || self.eat_kw("BRANCH") {
+                        git_branch = Some(self.expect_string()?);
+                    } else if self.eat_kw("ENV") {
+                        env = Some(self.expect_string()?);
                     } else {
                         break;
                     }
@@ -342,7 +357,11 @@ impl Parser {
                     tier,
                     ttl_ms,
                     half_life_ms,
-                    claim_state,
+                    evidence,
+                    evidence_type,
+                    watch_globs,
+                    git_branch,
+                    env,
                 })
             }
             "RECALL" => {
@@ -350,6 +369,8 @@ impl Parser {
                 let query = self.expect_string()?;
                 let mut scopes = Vec::new();
                 let mut mounts = Vec::new();
+                let mut git_branch = None;
+                let mut env = None;
                 let mut hop_depth = 1usize;
                 let mut token_budget = 1200usize;
                 let mut as_of_ms = None;
@@ -365,6 +386,10 @@ impl Parser {
                         for m in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
                             mounts.push(m.to_string());
                         }
+                    } else if self.eat_kw("GIT_BRANCH") || self.eat_kw("BRANCH") {
+                        git_branch = Some(self.expect_string()?);
+                    } else if self.eat_kw("ENV") {
+                        env = Some(self.expect_string()?);
                     } else if self.eat_kw("HOPS") || self.eat_kw("MAX_HOPS") {
                         hop_depth = self.parse_i64()?.max(0) as usize;
                     } else if self.eat_kw("FIT") || self.eat_kw("BUDGET") {
@@ -383,6 +408,8 @@ impl Parser {
                     query,
                     scopes,
                     mounts,
+                    git_branch,
+                    env,
                     hop_depth,
                     token_budget,
                     as_of_ms,

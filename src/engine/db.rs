@@ -33,10 +33,11 @@ use crate::memory::{
     RecallRequest, RecallResult,
 };
 use crate::model::{
-    ApprovalRecord, Assertion, ClaimState, CommitLane, CompletenessWitness, Confidentiality,
-    EvidenceGrounding, GapEvent, KeySpec, MemoryTier, MergePolicy, MountAccess, Polarity,
-    PrecedenceRule, Procedure, Provenance, Role, ScopeKind, SourceArtifact, SourceRef, SourceType,
-    Status, TriState, ValidWindow, Value, WatchEvent, WatchSpec,
+    AgreementState, ApprovalRecord, Assertion, CommitLane, CompletenessWitness, Confidentiality,
+    EvidenceGrounding, EvidenceLevel, EvidenceType, FreshnessState, GapEvent, KeySpec,
+    LifecycleState, MemoryTier, MergePolicy, MountAccess, Polarity, PrecedenceRule, Procedure,
+    Provenance, Role, ScopeKind, SourceArtifact, SourceRef, SourceType, Status, TriState,
+    ValidWindow, Value, WatchEvent, WatchSpec,
 };
 use crate::storage::repo::now_ms;
 use crate::storage::{Commit, DeltaBundle, DiffEntry, ProllyTree, Repo};
@@ -148,13 +149,14 @@ impl WitnessDB {
                 to_scope: target_scope,
             });
         }
-        let state = src_assertion.effective_claim_state(ts);
-        if state != ClaimState::Verified {
-            return Err(MemoryError::NotVerifiedForPromotion {
+        let state = src_assertion.effective_epistemic_state(ts);
+        if !state.is_promotable() {
+            return Err(MemoryError::NotPromotable {
                 claim_id: claim_id.to_string(),
                 state,
             });
         }
+        let ev_type = src_assertion.effective_evidence_type();
         let upgraded_tier = match src_assertion.effective_tier() {
             MemoryTier::Pinned => MemoryTier::Pinned,
             MemoryTier::Durable | MemoryTier::SessionScratch => MemoryTier::Durable,
@@ -221,7 +223,14 @@ impl WitnessDB {
             approval_id: None,
         };
         let meta = MemoryMeta {
-            claim_state: Some(ClaimState::Verified),
+            evidence: Some(state.evidence),
+            freshness: Some(FreshnessState::Current),
+            agreement: Some(AgreementState::Uncontested),
+            lifecycle: Some(LifecycleState::Active),
+            evidence_type: Some(ev_type),
+            watch_globs: src_assertion.watch_globs.clone(),
+            git_branch: src_assertion.git_branch.clone(),
+            env: src_assertion.env.clone(),
             scope: Some(target_scope.as_str().to_string()),
             tier: Some(upgraded_tier),
             ttl_ms: None,
@@ -233,6 +242,8 @@ impl WitnessDB {
             .clause_anchor
             .as_ref()
             .map(|ca| ca.clause_hash.to_hex());
+        let epistemic_state = promoted.effective_epistemic_state(ts);
+        let last_verified_ms = promoted.last_verified_ms.unwrap_or(ts);
         Ok(PromoteReport {
             source_mount: src_scope_str,
             source_scope: src_scope,
@@ -242,9 +253,10 @@ impl WitnessDB {
             target_claim_id: promoted.id,
             copied_sources: Vec::new(),
             upgraded_tier,
-            claim_state: ClaimState::Verified,
+            epistemic_state,
+            evidence_type: ev_type,
             clause_hash,
-            last_verified_ms: promoted.last_verified_ms.unwrap_or(ts),
+            last_verified_ms,
         })
     }
 
@@ -781,7 +793,14 @@ impl WitnessDB {
         let mut assertion = build_assertion(id.clone(), input, status, author.to_string(), tx_time_ms);
         assertion.clause_anchor =
             compute_clause_anchor_for_assertion(&tree, self.repo.cas(), &assertion);
-        let has_mem_meta = meta.claim_state.is_some()
+        let has_mem_meta = meta.evidence.is_some()
+            || meta.freshness.is_some()
+            || meta.agreement.is_some()
+            || meta.lifecycle.is_some()
+            || meta.evidence_type.is_some()
+            || !meta.watch_globs.is_empty()
+            || meta.git_branch.is_some()
+            || meta.env.is_some()
             || meta.scope.is_some()
             || meta.tier.is_some()
             || meta.ttl_ms.is_some()
@@ -791,21 +810,35 @@ impl WitnessDB {
             assertion.memory_tier = meta.tier;
             assertion.ttl_ms = meta.ttl_ms;
             assertion.half_life_ms = meta.half_life_ms;
-            let resolved_state = match meta.claim_state {
-                Some(cs) => cs,
+            assertion.watch_globs = meta.watch_globs;
+            assertion.git_branch = meta.git_branch;
+            assertion.env = meta.env;
+            assertion.evidence_type = meta.evidence_type;
+
+            let ev_type = assertion.effective_evidence_type();
+            let resolved_evidence = match meta.evidence {
+                Some(ev) => ev,
+                None if ev_type == EvidenceType::Declared => EvidenceLevel::Declared,
                 None => {
                     if status == Status::Proposed
                         || (!assertion.derived_from.is_empty()
                             && assertion.grounding.quote_text().is_none())
                     {
-                        ClaimState::Inferred
+                        EvidenceLevel::Inferred
                     } else {
-                        ClaimState::Verified
+                        EvidenceLevel::Verified
                     }
                 }
             };
-            assertion.claim_state = Some(resolved_state);
-            if resolved_state == ClaimState::Verified && status == Status::InEffect {
+            assertion.evidence_level = Some(resolved_evidence);
+            assertion.freshness = Some(meta.freshness.unwrap_or(FreshnessState::Current));
+            assertion.agreement = Some(meta.agreement.unwrap_or(AgreementState::Uncontested));
+            assertion.lifecycle = Some(meta.lifecycle.unwrap_or(LifecycleState::Active));
+            if matches!(
+                resolved_evidence,
+                EvidenceLevel::Verified | EvidenceLevel::Declared
+            ) && status == Status::InEffect
+            {
                 assertion.last_verified_ms = Some(tx_time_ms);
             }
         }

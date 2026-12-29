@@ -818,38 +818,279 @@ impl Warning {
     }
 }
 
-/// First-class epistemic state for a Memory-State Engine claim.
+/// Axis 1 of the 4-axis epistemic state: how a claim was established.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ClaimState {
-    Verified,
+pub enum EvidenceLevel {
     Inferred,
-    Disputed,
-    Stale,
-    Superseded,
+    Verified,
+    Declared,
 }
 
-impl ClaimState {
+impl EvidenceLevel {
     pub fn as_str(&self) -> &'static str {
         match self {
-            ClaimState::Verified => "verified",
-            ClaimState::Inferred => "inferred",
-            ClaimState::Disputed => "disputed",
-            ClaimState::Stale => "stale",
-            ClaimState::Superseded => "superseded",
+            EvidenceLevel::Inferred => "inferred",
+            EvidenceLevel::Verified => "verified",
+            EvidenceLevel::Declared => "declared",
         }
     }
 
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "verified" => Ok(ClaimState::Verified),
-            "inferred" => Ok(ClaimState::Inferred),
-            "disputed" => Ok(ClaimState::Disputed),
-            "stale" => Ok(ClaimState::Stale),
-            "superseded" => Ok(ClaimState::Superseded),
+            "inferred" => Ok(EvidenceLevel::Inferred),
+            "verified" => Ok(EvidenceLevel::Verified),
+            "declared" => Ok(EvidenceLevel::Declared),
             other => Err(format!(
-                "unknown claim_state '{}': expected verified, inferred, disputed, stale, or superseded",
+                "unknown evidence level '{}': expected inferred, verified, or declared",
                 other
             )),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}
+
+/// Axis 2 of the 4-axis epistemic state: whether supporting reality still matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FreshnessState {
+    Current,
+    Stale,
+    Expired,
+}
+
+impl FreshnessState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FreshnessState::Current => "current",
+            FreshnessState::Stale => "stale",
+            FreshnessState::Expired => "expired",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "current" => Ok(FreshnessState::Current),
+            "stale" => Ok(FreshnessState::Stale),
+            "expired" => Ok(FreshnessState::Expired),
+            other => Err(format!(
+                "unknown freshness '{}': expected current, stale, or expired",
+                other
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}
+
+/// Axis 3 of the 4-axis epistemic state: consensus / contradiction status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AgreementState {
+    Uncontested,
+    Disputed,
+    Resolved,
+}
+
+impl AgreementState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgreementState::Uncontested => "uncontested",
+            AgreementState::Disputed => "disputed",
+            AgreementState::Resolved => "resolved",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "uncontested" => Ok(AgreementState::Uncontested),
+            "disputed" => Ok(AgreementState::Disputed),
+            "resolved" => Ok(AgreementState::Resolved),
+            other => Err(format!(
+                "unknown agreement '{}': expected uncontested, disputed, or resolved",
+                other
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}
+
+/// Axis 4 of the 4-axis epistemic state: active retention vs. retirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LifecycleState {
+    Active,
+    Superseded,
+    Archived,
+}
+
+impl LifecycleState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LifecycleState::Active => "active",
+            LifecycleState::Superseded => "superseded",
+            LifecycleState::Archived => "archived",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" => Ok(LifecycleState::Active),
+            "superseded" => Ok(LifecycleState::Superseded),
+            "archived" => Ok(LifecycleState::Archived),
+            other => Err(format!(
+                "unknown lifecycle '{}': expected active, superseded, or archived",
+                other
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}
+
+/// Complete 4-axis orthogonal epistemic state of a claim.
+/// A claim can simultaneously be `verified`, `stale`, `disputed`, and `active`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EpistemicState {
+    pub evidence: EvidenceLevel,
+    pub freshness: FreshnessState,
+    pub agreement: AgreementState,
+    pub lifecycle: LifecycleState,
+}
+
+impl EpistemicState {
+    pub fn is_active(&self) -> bool {
+        self.lifecycle == LifecycleState::Active
+    }
+
+    pub fn is_stale_or_expired(&self) -> bool {
+        matches!(self.freshness, FreshnessState::Stale | FreshnessState::Expired)
+    }
+
+    pub fn is_disputed(&self) -> bool {
+        self.agreement == AgreementState::Disputed
+    }
+
+    pub fn is_trusted_current(&self) -> bool {
+        self.lifecycle == LifecycleState::Active
+            && self.freshness == FreshnessState::Current
+            && self.agreement != AgreementState::Disputed
+    }
+
+    pub fn is_promotable(&self) -> bool {
+        self.lifecycle == LifecycleState::Active
+            && self.freshness == FreshnessState::Current
+            && self.agreement != AgreementState::Disputed
+            && matches!(self.evidence, EvidenceLevel::Verified | EvidenceLevel::Declared)
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("agreement", self.agreement.to_json()),
+            ("evidence", self.evidence.to_json()),
+            ("freshness", self.freshness.to_json()),
+            ("lifecycle", self.lifecycle.to_json()),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<Self, String> {
+        Ok(Self {
+            evidence: EvidenceLevel::parse(
+                j.get("evidence")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("inferred"),
+            )?,
+            freshness: FreshnessState::parse(
+                j.get("freshness")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("current"),
+            )?,
+            agreement: AgreementState::parse(
+                j.get("agreement")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("uncontested"),
+            )?,
+            lifecycle: LifecycleState::parse(
+                j.get("lifecycle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("active"),
+            )?,
+        })
+    }
+}
+
+/// Explicit evidence grounding class controlling how reality changes invalidate a claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EvidenceType {
+    /// Tied to a specific clause hash; stale when that governing clause changes.
+    Direct,
+    /// Linked to parent claims; stale when any parent turns stale/expired/superseded/archived.
+    Derived,
+    /// Tied to watched file/directory globs (e.g. `src/store/**`); stale when matching files change.
+    Structural,
+    /// Tied to a test/command run; stale when referenced code changes or expired when TTL passes.
+    Empirical,
+    /// Human-established invariant; immune to automated drift, changes only on explicit human edit.
+    Declared,
+}
+
+impl EvidenceType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EvidenceType::Direct => "direct",
+            EvidenceType::Derived => "derived",
+            EvidenceType::Structural => "structural",
+            EvidenceType::Empirical => "empirical",
+            EvidenceType::Declared => "declared",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "direct" => Ok(EvidenceType::Direct),
+            "derived" => Ok(EvidenceType::Derived),
+            "structural" => Ok(EvidenceType::Structural),
+            "empirical" => Ok(EvidenceType::Empirical),
+            "declared" => Ok(EvidenceType::Declared),
+            other => Err(format!(
+                "unknown evidence_type '{}': expected direct, derived, structural, empirical, or declared",
+                other
+            )),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}
+
+/// 4-way conflict classification preventing cross-branch, cross-env, and historical differences
+/// from raising false `disputed` alerts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConflictClass {
+    /// Genuine incompatible claim in overlapping branch, env, and time context.
+    Contradiction,
+    /// Claims belong to distinct Git branches (e.g. `feature/auth` vs `main`).
+    BranchDiff,
+    /// Claims occupy disjoint validity windows or form a supersession chain.
+    HistoricalDiff,
+    /// Claims belong to distinct runtime environments (e.g. `staging` vs `prod`).
+    EnvDiff,
+}
+
+impl ConflictClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictClass::Contradiction => "contradiction",
+            ConflictClass::BranchDiff => "branch_diff",
+            ConflictClass::HistoricalDiff => "historical_diff",
+            ConflictClass::EnvDiff => "env_diff",
         }
     }
 

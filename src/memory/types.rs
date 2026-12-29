@@ -1,8 +1,9 @@
-//! First-class Memory-State Engine data structures:
-//! - Claims with epistemic state (`verified`, `inferred`, `disputed`, `stale`, `superseded`)
-//! - Decay & retention tiers (`pinned`, `durable`, `session_scratch`, `ttl_ms`, `half_life_ms`)
-//! - Layered mount metadata & non-mutating parent override reports
-//! - Token-budgeted recall requests, ranked packs, 1-hop relationship edges, and warnings
+//! First-class Memory-State Engine data structures (v2 Spec Lock):
+//! - 4-axis orthogonal epistemic state (`evidence`, `freshness`, `agreement`, `lifecycle`)
+//! - 5 explicit `evidence_type` classes (`direct`, `derived`, `structural`, `empirical`, `declared`)
+//! - Read-only `git_branch` & `env` context tagging with 4-way `ConflictClass`
+//! - 5-bucket token-budgeted recall (`pinned`, `verified`, `historical`, `disputes`, `session`)
+//!   with explainable `RecallReceipt`
 //! - Upward promotion reports
 
 use std::collections::BTreeMap;
@@ -11,6 +12,11 @@ use std::fmt;
 use crate::engine::CommitError;
 use crate::hash::ContentHash;
 use crate::json::Json;
+use crate::model::{
+    AgreementState, ClauseAnchor, Clearance, CommitLane, Confidentiality, EpistemicState,
+    EvidenceGrounding, EvidenceLevel, EvidenceType, FreshnessState, LifecycleState, MemoryTier,
+    MountAccess, Polarity, Provenance, RecheckPending, ScopeKind, TriState, ValidWindow, Value,
+};
 
 /// Derive a deterministic 16-hex cryptographic `store_id` (`wdb_<hex>`) from a DB's 128-bit
 /// Prolly `hash_seed` (`[u64; 2]`).
@@ -21,11 +27,6 @@ pub fn store_id_from_seed(seed: [u64; 2]) -> String {
     let hex = ContentHash::of(&bytes).to_hex();
     format!("wdb_{}", &hex[..16])
 }
-use crate::model::{
-    ClaimState, ClauseAnchor, Clearance, CommitLane, Confidentiality, EvidenceGrounding,
-    MemoryTier, MountAccess, Polarity, Provenance, RecheckPending, ScopeKind, TriState,
-    ValidWindow, Value,
-};
 
 #[derive(Clone, Debug)]
 pub enum MemoryError {
@@ -35,9 +36,9 @@ pub enum MemoryError {
         action: String,
     },
     NotFound(String),
-    NotVerifiedForPromotion {
+    NotPromotable {
         claim_id: String,
-        state: ClaimState,
+        state: EpistemicState,
     },
     InvalidPromotionDirection {
         from_scope: ScopeKind,
@@ -63,11 +64,14 @@ impl fmt::Display for MemoryError {
                 scope.as_str()
             ),
             MemoryError::NotFound(s) => write!(f, "MEMORY_NOT_FOUND: {}", s),
-            MemoryError::NotVerifiedForPromotion { claim_id, state } => write!(
+            MemoryError::NotPromotable { claim_id, state } => write!(
                 f,
-                "PROMOTION_DENIED: claim '{}' has epistemic state '{}' (only 'verified' claims may be promoted upward)",
+                "PROMOTION_DENIED: claim '{}' has state (evidence={}, freshness={}, agreement={}, lifecycle={}); only active, current, uncontested verified/declared claims may be promoted",
                 claim_id,
-                state.as_str()
+                state.evidence.as_str(),
+                state.freshness.as_str(),
+                state.agreement.as_str(),
+                state.lifecycle.as_str()
             ),
             MemoryError::InvalidPromotionDirection {
                 from_scope,
@@ -97,10 +101,17 @@ impl From<String> for MemoryError {
     }
 }
 
-/// Optional native Memory-State metadata attached when committing an assertion.
+/// Optional native Memory-State 4-axis + context metadata attached when committing an assertion.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemoryMeta {
-    pub claim_state: Option<ClaimState>,
+    pub evidence: Option<EvidenceLevel>,
+    pub freshness: Option<FreshnessState>,
+    pub agreement: Option<AgreementState>,
+    pub lifecycle: Option<LifecycleState>,
+    pub evidence_type: Option<EvidenceType>,
+    pub watch_globs: Vec<String>,
+    pub git_branch: Option<String>,
+    pub env: Option<String>,
     pub scope: Option<String>,
     pub tier: Option<MemoryTier>,
     pub ttl_ms: Option<u64>,
@@ -116,7 +127,11 @@ pub struct MemoryClaimInput {
     pub claim: String,
     pub scope: Option<String>,
     pub tier: MemoryTier,
-    pub claim_state: Option<ClaimState>,
+    pub evidence: Option<EvidenceLevel>,
+    pub evidence_type: EvidenceType,
+    pub watch_globs: Vec<String>,
+    pub git_branch: Option<String>,
+    pub env: Option<String>,
     pub source_ids: Vec<String>,
     pub quote: Option<String>,
     pub derived_from: Vec<String>,
@@ -128,7 +143,7 @@ pub struct MemoryClaimInput {
 }
 
 impl MemoryClaimInput {
-    /// Grounded verified claim backed by a canonical `SourceRef` and verbatim `quote`.
+    /// `direct`: grounded verified claim backed by a canonical `SourceRef` + verbatim clause quote.
     pub fn grounded(
         entity: impl Into<String>,
         attribute: impl Into<String>,
@@ -144,7 +159,11 @@ impl MemoryClaimInput {
             claim: claim.into(),
             scope: None,
             tier: MemoryTier::Durable,
-            claim_state: Some(ClaimState::Verified),
+            evidence: Some(EvidenceLevel::Verified),
+            evidence_type: EvidenceType::Direct,
+            watch_globs: Vec::new(),
+            git_branch: None,
+            env: None,
             source_ids: vec![source_id.into()],
             quote: Some(quote.into()),
             derived_from: Vec::new(),
@@ -156,8 +175,104 @@ impl MemoryClaimInput {
         }
     }
 
-    /// High-priority pinned rule (never decays; prioritized in token-budgeted recall).
-    pub fn pinned_rule(
+    /// `derived`: claim inferred from one or more parent claims (`stale` when any parent goes stale).
+    pub fn derived(
+        entity: impl Into<String>,
+        attribute: impl Into<String>,
+        value: Value,
+        claim: impl Into<String>,
+        parents: Vec<String>,
+    ) -> Self {
+        Self {
+            entity: entity.into(),
+            attribute: attribute.into(),
+            value,
+            claim: claim.into(),
+            scope: None,
+            tier: MemoryTier::Durable,
+            evidence: Some(EvidenceLevel::Inferred),
+            evidence_type: EvidenceType::Derived,
+            watch_globs: Vec::new(),
+            git_branch: None,
+            env: None,
+            source_ids: Vec::new(),
+            quote: None,
+            derived_from: parents,
+            lane: CommitLane::Lane0Axiomatic,
+            ttl_ms: None,
+            half_life_ms: None,
+            confidentiality: Confidentiality::public(),
+            properties: BTreeMap::new(),
+        }
+    }
+
+    /// `structural`: claim tied to watched file/directory globs (e.g. `src/store/**`).
+    pub fn structural(
+        entity: impl Into<String>,
+        attribute: impl Into<String>,
+        value: Value,
+        claim: impl Into<String>,
+        watch_globs: Vec<String>,
+    ) -> Self {
+        Self {
+            entity: entity.into(),
+            attribute: attribute.into(),
+            value,
+            claim: claim.into(),
+            scope: None,
+            tier: MemoryTier::Durable,
+            evidence: Some(EvidenceLevel::Verified),
+            evidence_type: EvidenceType::Structural,
+            watch_globs,
+            git_branch: None,
+            env: None,
+            source_ids: Vec::new(),
+            quote: None,
+            derived_from: Vec::new(),
+            lane: CommitLane::Lane0Axiomatic,
+            ttl_ms: None,
+            half_life_ms: None,
+            confidentiality: Confidentiality::public(),
+            properties: BTreeMap::new(),
+        }
+    }
+
+    /// `empirical`: claim backed by a test/command run (`run:<id>` / `eval:<id>`) + watched code globs + optional TTL.
+    pub fn empirical(
+        entity: impl Into<String>,
+        attribute: impl Into<String>,
+        value: Value,
+        claim: impl Into<String>,
+        run_source_id: impl Into<String>,
+        quote: impl Into<String>,
+        watch_globs: Vec<String>,
+        ttl_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            entity: entity.into(),
+            attribute: attribute.into(),
+            value,
+            claim: claim.into(),
+            scope: None,
+            tier: MemoryTier::Durable,
+            evidence: Some(EvidenceLevel::Verified),
+            evidence_type: EvidenceType::Empirical,
+            watch_globs,
+            git_branch: None,
+            env: None,
+            source_ids: vec![run_source_id.into()],
+            quote: Some(quote.into()),
+            derived_from: Vec::new(),
+            lane: CommitLane::Lane1Autonomous,
+            ttl_ms,
+            half_life_ms: None,
+            confidentiality: Confidentiality::public(),
+            properties: BTreeMap::new(),
+        }
+    }
+
+    /// `declared`: human-established invariant (pinned; immune to Git/source/TTL drift).
+    pub fn declared_rule(
         entity: impl Into<String>,
         attribute: impl Into<String>,
         value: Value,
@@ -173,7 +288,11 @@ impl MemoryClaimInput {
             claim: claim.into(),
             scope: None,
             tier: MemoryTier::Pinned,
-            claim_state: Some(ClaimState::Verified),
+            evidence: Some(EvidenceLevel::Declared),
+            evidence_type: EvidenceType::Declared,
+            watch_globs: Vec::new(),
+            git_branch: None,
+            env: None,
             source_ids: source_id.into_iter().collect(),
             quote,
             derived_from: Vec::new(),
@@ -187,6 +306,18 @@ impl MemoryClaimInput {
             confidentiality: Confidentiality::public(),
             properties: BTreeMap::new(),
         }
+    }
+
+    /// Alias kept for ergonomic pinned-rule construction.
+    pub fn pinned_rule(
+        entity: impl Into<String>,
+        attribute: impl Into<String>,
+        value: Value,
+        claim: impl Into<String>,
+        source_id: Option<String>,
+        quote: Option<String>,
+    ) -> Self {
+        Self::declared_rule(entity, attribute, value, claim, source_id, quote)
     }
 
     /// Ephemeral session scratch note with optional TTL / half-life decay.
@@ -205,7 +336,11 @@ impl MemoryClaimInput {
             claim: claim.into(),
             scope: Some("session".to_string()),
             tier: MemoryTier::SessionScratch,
-            claim_state: Some(ClaimState::Inferred),
+            evidence: Some(EvidenceLevel::Inferred),
+            evidence_type: EvidenceType::Direct,
+            watch_globs: Vec::new(),
+            git_branch: None,
+            env: None,
             source_ids: Vec::new(),
             quote: None,
             derived_from: Vec::new(),
@@ -227,8 +362,28 @@ impl MemoryClaimInput {
         self
     }
 
-    pub fn with_state(mut self, state: ClaimState) -> Self {
-        self.claim_state = Some(state);
+    pub fn with_evidence(mut self, evidence: EvidenceLevel) -> Self {
+        self.evidence = Some(evidence);
+        self
+    }
+
+    pub fn with_evidence_type(mut self, evidence_type: EvidenceType) -> Self {
+        self.evidence_type = evidence_type;
+        self
+    }
+
+    pub fn with_watch_globs(mut self, globs: Vec<String>) -> Self {
+        self.watch_globs = globs;
+        self
+    }
+
+    pub fn with_git_branch(mut self, branch: impl Into<String>) -> Self {
+        self.git_branch = Some(branch.into());
+        self
+    }
+
+    pub fn with_env(mut self, env: impl Into<String>) -> Self {
+        self.env = Some(env.into());
         self
     }
 
@@ -256,7 +411,8 @@ impl MemoryClaimInput {
             },
             (_, CommitLane::Lane0Axiomatic) => EvidenceGrounding::Axiomatic {
                 event_ref: format!(
-                    "memory:{}",
+                    "memory:{}:{}",
+                    self.evidence_type.as_str(),
                     self.scope.as_deref().unwrap_or("default")
                 ),
             },
@@ -276,7 +432,14 @@ impl MemoryClaimInput {
             TriState::Unattested
         };
         let meta = MemoryMeta {
-            claim_state: self.claim_state,
+            evidence: self.evidence,
+            freshness: Some(FreshnessState::Current),
+            agreement: Some(AgreementState::Uncontested),
+            lifecycle: Some(LifecycleState::Active),
+            evidence_type: Some(self.evidence_type),
+            watch_globs: self.watch_globs,
+            git_branch: self.git_branch,
+            env: self.env,
             scope: self.scope,
             tier: Some(self.tier),
             ttl_ms: self.ttl_ms,
@@ -344,7 +507,7 @@ pub struct OverriddenClaimRef {
     pub scope: ScopeKind,
     pub owning_db: String,
     pub claim_id: String,
-    pub claim_state: ClaimState,
+    pub epistemic_state: EpistemicState,
     pub claim: String,
 }
 
@@ -353,7 +516,7 @@ impl OverriddenClaimRef {
         Json::obj(vec![
             ("claim", Json::str(&self.claim)),
             ("claim_id", Json::str(&self.claim_id)),
-            ("claim_state", self.claim_state.to_json()),
+            ("epistemic_state", self.epistemic_state.to_json()),
             ("mount_id", Json::str(&self.mount_id)),
             ("owning_db", Json::str(&self.owning_db)),
             ("scope", self.scope.to_json()),
@@ -361,7 +524,7 @@ impl OverriddenClaimRef {
     }
 }
 
-/// First-class claim entry returned by token-budgeted `recall`.
+/// First-class 4-axis claim entry returned by token-budgeted `recall`.
 #[derive(Clone, Debug)]
 pub struct RecalledClaim {
     pub id: String,
@@ -369,7 +532,16 @@ pub struct RecalledClaim {
     pub attribute: String,
     pub value: Value,
     pub claim: String,
-    pub claim_state: ClaimState,
+    pub evidence: EvidenceLevel,
+    pub freshness: FreshnessState,
+    pub agreement: AgreementState,
+    pub lifecycle: LifecycleState,
+    pub evidence_type: EvidenceType,
+    pub watch_globs: Vec<String>,
+    pub git_branch: Option<String>,
+    pub env: Option<String>,
+    pub bucket: String,
+    pub selection_reason: String,
     pub tier: MemoryTier,
     pub owning_mount: String,
     pub owning_scope: ScopeKind,
@@ -394,11 +566,21 @@ pub struct RecalledClaim {
 }
 
 impl RecalledClaim {
+    pub fn epistemic_state(&self) -> EpistemicState {
+        EpistemicState {
+            evidence: self.evidence,
+            freshness: self.freshness,
+            agreement: self.agreement,
+            lifecycle: self.lifecycle,
+        }
+    }
+
     pub fn to_json(&self) -> Json {
         Json::obj(vec![
+            ("agreement", self.agreement.to_json()),
             ("attribute", Json::str(&self.attribute)),
+            ("bucket", Json::str(&self.bucket)),
             ("claim", Json::str(&self.claim)),
-            ("claim_state", self.claim_state.to_json()),
             (
                 "clause_anchor",
                 self.clause_anchor
@@ -409,6 +591,20 @@ impl RecalledClaim {
             ("created_at_ms", Json::Int(self.created_at_ms as i64)),
             ("decay_factor", Json::Float(self.decay_factor)),
             ("entity", Json::str(&self.entity)),
+            (
+                "env",
+                self.env.as_deref().map(Json::str).unwrap_or(Json::Null),
+            ),
+            ("evidence", self.evidence.to_json()),
+            ("evidence_type", self.evidence_type.to_json()),
+            ("freshness", self.freshness.to_json()),
+            (
+                "git_branch",
+                self.git_branch
+                    .as_deref()
+                    .map(Json::str)
+                    .unwrap_or(Json::Null),
+            ),
             (
                 "half_life_ms",
                 self.half_life_ms
@@ -422,6 +618,7 @@ impl RecalledClaim {
                     .map(|v| Json::Int(v as i64))
                     .unwrap_or(Json::Null),
             ),
+            ("lifecycle", self.lifecycle.to_json()),
             (
                 "needs_recheck",
                 self.needs_recheck
@@ -460,6 +657,7 @@ impl RecalledClaim {
                     .unwrap_or(Json::Null),
             ),
             ("score", Json::Float(self.score)),
+            ("selection_reason", Json::str(&self.selection_reason)),
             (
                 "source_ids",
                 Json::Array(self.source_ids.iter().map(Json::str).collect()),
@@ -473,6 +671,10 @@ impl RecalledClaim {
                     .unwrap_or(Json::Null),
             ),
             ("value", self.value.to_json()),
+            (
+                "watch_globs",
+                Json::Array(self.watch_globs.iter().map(Json::str).collect()),
+            ),
         ])
     }
 }
@@ -553,6 +755,148 @@ impl RecalledWarning {
     }
 }
 
+/// Per-bucket token & item counter inside `RecallReceipt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BucketStats {
+    pub count: usize,
+    pub tokens: usize,
+}
+
+impl BucketStats {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("count", Json::Int(self.count as i64)),
+            ("tokens", Json::Int(self.tokens as i64)),
+        ])
+    }
+}
+
+/// Five accounting buckets inside `RECALL ... FIT <N> TOKENS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecallBuckets {
+    pub pinned: BucketStats,
+    pub verified: BucketStats,
+    pub historical: BucketStats,
+    pub disputes: BucketStats,
+    pub session: BucketStats,
+}
+
+impl RecallBuckets {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("disputes", self.disputes.to_json()),
+            ("historical", self.historical.to_json()),
+            ("pinned", self.pinned.to_json()),
+            ("session", self.session.to_json()),
+            ("verified", self.verified.to_json()),
+        ])
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OmittedReasons {
+    pub over_budget: usize,
+    pub shadowed_by_scope: usize,
+    pub branch_or_env_diff: usize,
+}
+
+impl OmittedReasons {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("branch_or_env_diff", Json::Int(self.branch_or_env_diff as i64)),
+            ("over_budget", Json::Int(self.over_budget as i64)),
+            ("shadowed_by_scope", Json::Int(self.shadowed_by_scope as i64)),
+        ])
+    }
+}
+
+/// Audit entry explaining a stale/expired claim excluded from trusted `verified` recall truth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleExcludedEntry {
+    pub claim_id: String,
+    pub owning_mount: String,
+    pub owning_scope: ScopeKind,
+    pub evidence_type: EvidenceType,
+    pub freshness: FreshnessState,
+    pub reason: String,
+}
+
+impl StaleExcludedEntry {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("claim_id", Json::str(&self.claim_id)),
+            ("evidence_type", self.evidence_type.to_json()),
+            ("freshness", self.freshness.to_json()),
+            ("owning_mount", Json::str(&self.owning_mount)),
+            ("owning_scope", self.owning_scope.to_json()),
+            ("reason", Json::str(&self.reason)),
+        ])
+    }
+}
+
+/// Concise explanation of why a key claim was packed into the recall window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionReason {
+    pub claim_id: String,
+    pub bucket: String,
+    pub why: String,
+}
+
+impl SelectionReason {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("bucket", Json::str(&self.bucket)),
+            ("claim_id", Json::str(&self.claim_id)),
+            ("why", Json::str(&self.why)),
+        ])
+    }
+}
+
+/// Compact, explainable token-budget accounting receipt emitted on every `RECALL`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecallReceipt {
+    pub token_budget: usize,
+    pub tokens_used: usize,
+    pub tokens_remaining: usize,
+    pub buckets: RecallBuckets,
+    pub claims_considered: usize,
+    pub claims_included: usize,
+    pub claims_omitted: usize,
+    pub omitted_reasons: OmittedReasons,
+    pub stale_excluded_count: usize,
+    pub stale_excluded: Vec<StaleExcludedEntry>,
+    pub selection_reasons: Vec<SelectionReason>,
+    pub summary_line: String,
+}
+
+impl RecallReceipt {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("buckets", self.buckets.to_json()),
+            ("claims_considered", Json::Int(self.claims_considered as i64)),
+            ("claims_included", Json::Int(self.claims_included as i64)),
+            ("claims_omitted", Json::Int(self.claims_omitted as i64)),
+            ("omitted_reasons", self.omitted_reasons.to_json()),
+            (
+                "selection_reasons",
+                Json::Array(self.selection_reasons.iter().map(|s| s.to_json()).collect()),
+            ),
+            (
+                "stale_excluded",
+                Json::Array(self.stale_excluded.iter().map(|s| s.to_json()).collect()),
+            ),
+            (
+                "stale_excluded_count",
+                Json::Int(self.stale_excluded_count as i64),
+            ),
+            ("summary_line", Json::str(&self.summary_line)),
+            ("token_budget", Json::Int(self.token_budget as i64)),
+            ("tokens_remaining", Json::Int(self.tokens_remaining as i64)),
+            ("tokens_used", Json::Int(self.tokens_used as i64)),
+        ])
+    }
+}
+
 /// High-level token-budgeted recall query parameters.
 #[derive(Clone, Debug)]
 pub struct RecallRequest {
@@ -562,6 +906,10 @@ pub struct RecallRequest {
     pub include_shadowed: bool,
     pub as_of_ms: Option<u64>,
     pub filter_scopes: Vec<ScopeKind>,
+    /// Optional active Git branch context (e.g. `main` or `feature/auth`).
+    pub git_branch: Option<String>,
+    /// Optional active runtime environment context (e.g. `prod`, `staging`).
+    pub env: Option<String>,
     pub clearance: Clearance,
 }
 
@@ -574,6 +922,8 @@ impl RecallRequest {
             include_shadowed: false,
             as_of_ms: None,
             filter_scopes: Vec::new(),
+            git_branch: None,
+            env: None,
             clearance: Clearance::admin(),
         }
     }
@@ -593,13 +943,23 @@ impl RecallRequest {
         self
     }
 
+    pub fn with_git_branch(mut self, branch: impl Into<String>) -> Self {
+        self.git_branch = Some(branch.into());
+        self
+    }
+
+    pub fn with_env(mut self, env: impl Into<String>) -> Self {
+        self.env = Some(env.into());
+        self
+    }
+
     pub fn with_clearance(mut self, clearance: Clearance) -> Self {
         self.clearance = clearance;
         self
     }
 }
 
-/// Complete token-budgeted recall pack returned by Rust, SQL, CLI, MCP, and TypeScript SDK.
+/// Complete token-budgeted recall pack + explainable receipt returned across all surfaces.
 #[derive(Clone, Debug)]
 pub struct RecallResult {
     pub query: String,
@@ -611,8 +971,11 @@ pub struct RecallResult {
     pub mounts: Vec<MountInfo>,
     pub pinned_rules: Vec<RecalledClaim>,
     pub claims: Vec<RecalledClaim>,
+    pub disputed_claims: Vec<RecalledClaim>,
+    pub session_claims: Vec<RecalledClaim>,
     pub edges: Vec<RecalledEdge>,
     pub warnings: Vec<RecalledWarning>,
+    pub receipt: RecallReceipt,
     pub packed_context: String,
 }
 
@@ -622,6 +985,10 @@ impl RecallResult {
             (
                 "claims",
                 Json::Array(self.claims.iter().map(|c| c.to_json()).collect()),
+            ),
+            (
+                "disputed_claims",
+                Json::Array(self.disputed_claims.iter().map(|c| c.to_json()).collect()),
             ),
             ("dropped_count", Json::Int(self.dropped_count as i64)),
             (
@@ -639,6 +1006,11 @@ impl RecallResult {
                 Json::Array(self.pinned_rules.iter().map(|c| c.to_json()).collect()),
             ),
             ("query", Json::str(&self.query)),
+            ("receipt", self.receipt.to_json()),
+            (
+                "session_claims",
+                Json::Array(self.session_claims.iter().map(|c| c.to_json()).collect()),
+            ),
             ("token_budget", Json::Int(self.token_budget as i64)),
             ("tokens_used", Json::Int(self.tokens_used as i64)),
             ("truncated", Json::Bool(self.truncated)),
@@ -661,7 +1033,8 @@ pub struct PromoteReport {
     pub target_claim_id: String,
     pub copied_sources: Vec<String>,
     pub upgraded_tier: MemoryTier,
-    pub claim_state: ClaimState,
+    pub epistemic_state: EpistemicState,
+    pub evidence_type: EvidenceType,
     pub clause_hash: Option<String>,
     pub last_verified_ms: u64,
 }
@@ -669,7 +1042,6 @@ pub struct PromoteReport {
 impl PromoteReport {
     pub fn to_json(&self) -> Json {
         Json::obj(vec![
-            ("claim_state", self.claim_state.to_json()),
             (
                 "clause_hash",
                 self.clause_hash
@@ -681,6 +1053,8 @@ impl PromoteReport {
                 "copied_sources",
                 Json::Array(self.copied_sources.iter().map(Json::str).collect()),
             ),
+            ("epistemic_state", self.epistemic_state.to_json()),
+            ("evidence_type", self.evidence_type.to_json()),
             ("last_verified_ms", Json::Int(self.last_verified_ms as i64)),
             ("source_claim_id", Json::str(&self.source_claim_id)),
             ("source_mount", Json::str(&self.source_mount)),
