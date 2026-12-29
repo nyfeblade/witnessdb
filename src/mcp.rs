@@ -13,9 +13,32 @@ use crate::model::{
     CommitLane, Confidentiality, EvidenceGrounding, Label, Polarity, Provenance, Role, SourceType,
     TriState, ValidWindow, Value,
 };
-use crate::query::execute_wql;
+use crate::query::execute_wql_with_role;
+
+/// Server-enforced MCP security policy (configured by the host process via `--role` / `WITNESS_ROLE`,
+/// never controllable by the untrusted LLM agent!).
+#[derive(Clone, Debug, Default)]
+pub struct McpPolicy {
+    pub pinned_role: Option<Role>,
+}
+
+impl McpPolicy {
+    pub fn unrestricted() -> Self {
+        Self { pinned_role: None }
+    }
+
+    pub fn pinned(role: Role) -> Self {
+        Self {
+            pinned_role: Some(role),
+        }
+    }
+}
 
 pub fn run_mcp_stdio(db: &mut WitnessDB) -> Result<(), String> {
+    run_mcp_stdio_with_policy(db, McpPolicy::unrestricted())
+}
+
+pub fn run_mcp_stdio_with_policy(db: &mut WitnessDB, policy: McpPolicy) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -33,7 +56,7 @@ pub fn run_mcp_stdio(db: &mut WitnessDB) -> Result<(), String> {
                 continue;
             }
         };
-        if let Some(resp) = handle_rpc(db, &req) {
+        if let Some(resp) = handle_rpc_with_policy(db, &req, &policy) {
             writeln!(stdout, "{}", resp.to_compact_string()).map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;
         }
@@ -42,6 +65,10 @@ pub fn run_mcp_stdio(db: &mut WitnessDB) -> Result<(), String> {
 }
 
 pub fn handle_rpc(db: &mut WitnessDB, req: &Json) -> Option<Json> {
+    handle_rpc_with_policy(db, req, &McpPolicy::unrestricted())
+}
+
+pub fn handle_rpc_with_policy(db: &mut WitnessDB, req: &Json, policy: &McpPolicy) -> Option<Json> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params");
@@ -81,7 +108,7 @@ pub fn handle_rpc(db: &mut WitnessDB, req: &Json) -> Option<Json> {
                 .and_then(|p| p.get("arguments"))
                 .cloned()
                 .unwrap_or_else(|| Json::obj(vec![]));
-            match dispatch_tool(db, tool_name, &args) {
+            match dispatch_tool(db, tool_name, &args, policy) {
                 Ok(payload) => Some(jsonrpc_ok(
                     id,
                     Json::obj(vec![
@@ -118,11 +145,17 @@ pub fn handle_rpc(db: &mut WitnessDB, req: &Json) -> Option<Json> {
     }
 }
 
-fn dispatch_tool(db: &mut WitnessDB, name: &str, args: &Json) -> Result<Json, String> {
+fn dispatch_tool(
+    db: &mut WitnessDB,
+    name: &str,
+    args: &Json,
+    policy: &McpPolicy,
+) -> Result<Json, String> {
     match name {
         "wql" => {
             let query = req_arg_str(args, "query")?;
-            let out = execute_wql(db, &query)?;
+            db.refresh_from_disk()?;
+            let out = execute_wql_with_role(db, &query, policy.pinned_role)?;
             Ok(Json::obj(vec![
                 ("result", out.json),
                 ("summary", Json::str(out.summary)),
@@ -175,6 +208,7 @@ fn dispatch_tool(db: &mut WitnessDB, name: &str, args: &Json) -> Result<Json, St
             };
             let attribute = req_arg_str(args, "attribute")?;
             let branch = args.get("branch").and_then(|v| v.as_str());
+            db.refresh_from_disk()?;
             let agg = db.aggregate(
                 op,
                 &attribute,
@@ -194,11 +228,23 @@ fn dispatch_tool(db: &mut WitnessDB, name: &str, args: &Json) -> Result<Json, St
                     .and_then(|v| v.as_str())
                     .unwrap_or("lane1_autonomous"),
             )?;
-            let role = Role::parse(
-                args.get("role")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Contributor"),
-            )?;
+            let requested_role = args
+                .get("role")
+                .and_then(|v| v.as_str())
+                .map(Role::parse)
+                .transpose()?;
+            let role = match (policy.pinned_role, requested_role) {
+                (Some(pinned), Some(req)) if req != pinned => {
+                    return Err(format!(
+                        "role violation: MCP server is pinned to '{}' (via --role / WITNESS_ROLE); agent cannot self-declare '{}'",
+                        pinned.as_str(),
+                        req.as_str()
+                    ));
+                }
+                (Some(pinned), _) => pinned,
+                (None, Some(req)) => req,
+                (None, None) => Role::Contributor,
+            };
             let author = args
                 .get("author")
                 .and_then(|v| v.as_str())
@@ -290,6 +336,7 @@ fn dispatch_tool(db: &mut WitnessDB, name: &str, args: &Json) -> Result<Json, St
                 Some(l) => Confidentiality::single(Label::parse(l)?),
                 None => Confidentiality::public(),
             };
+            let ingest_role = policy.pinned_role.unwrap_or(Role::Reviewer);
             let src = db
                 .register_source(
                     &name,
@@ -301,7 +348,7 @@ fn dispatch_tool(db: &mut WitnessDB, name: &str, args: &Json) -> Result<Json, St
                         .map(|s| s.to_string()),
                     body.map(|s| s.as_bytes()),
                     conf,
-                    Role::Reviewer,
+                    ingest_role,
                     "mcp-reviewer",
                 )
                 .map_err(|e| e.to_string())?;
@@ -336,30 +383,42 @@ fn dispatch_tool(db: &mut WitnessDB, name: &str, args: &Json) -> Result<Json, St
                     Ok(Json::obj(vec![("branch", Json::str(name))]))
                 }
                 "merge" => {
+                    let merge_role = policy.pinned_role.unwrap_or(Role::Owner);
+                    if !matches!(merge_role, Role::Reviewer | Role::Owner | Role::System) {
+                        return Err(format!(
+                            "role violation: MCP server is pinned to '{}'; merging branches requires Reviewer or Owner (--role reviewer or --role owner)",
+                            merge_role.as_str()
+                        ));
+                    }
                     let source = req_arg_str(args, "branch")?;
                     let target = args.get("into").and_then(|v| v.as_str());
-                    let rep = db.merge_branch(&source, target, "mcp", Role::Owner)?;
+                    let rep = db.merge_branch(&source, target, "mcp", merge_role)?;
                     Ok(rep.to_json())
                 }
-                "list" => Ok(Json::Array(
-                    db.list_branches()
-                        .into_iter()
-                        .map(|(b, h)| {
-                            Json::obj(vec![
-                                ("branch", Json::str(b)),
-                                ("commit", Json::str(h.to_hex())),
-                            ])
-                        })
-                        .collect(),
-                )),
+                "list" => {
+                    db.refresh_from_disk()?;
+                    Ok(Json::Array(
+                        db.list_branches()
+                            .into_iter()
+                            .map(|(b, h)| {
+                                Json::obj(vec![
+                                    ("branch", Json::str(b)),
+                                    ("commit", Json::str(h.to_hex())),
+                                ])
+                            })
+                            .collect(),
+                    ))
+                }
                 other => Err(format!("unknown branch_op action '{}'", other)),
             }
         }
         "trace_lineage" => {
             let id = req_arg_str(args, "id")?;
+            db.refresh_from_disk()?;
             Ok(db.trace(&id)?.to_json())
         }
         "list_gaps" => {
+            db.refresh_from_disk()?;
             let gaps = db.list_gaps()?;
             Ok(Json::Array(gaps.iter().map(|g| g.to_json()).collect()))
         }

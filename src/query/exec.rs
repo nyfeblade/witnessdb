@@ -19,11 +19,29 @@ pub struct QueryOutput {
 }
 
 pub fn execute_wql(db: &mut WitnessDB, input: &str) -> Result<QueryOutput, String> {
+    execute_wql_with_role(db, input, None)
+}
+
+/// Execute WQL with an optional server-pinned `Role` (used by `witness mcp --role ...`)
+/// so untrusted agents cannot self-declare higher privileges via `ROLE Owner` in WQL text!
+pub fn execute_wql_with_role(
+    db: &mut WitnessDB,
+    input: &str,
+    pinned_role: Option<Role>,
+) -> Result<QueryOutput, String> {
     let stmt = parse_wql(input)?;
-    exec_stmt(db, stmt)
+    exec_stmt_with_role(db, stmt, pinned_role)
 }
 
 pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, String> {
+    exec_stmt_with_role(db, stmt, None)
+}
+
+pub fn exec_stmt_with_role(
+    db: &mut WitnessDB,
+    stmt: Statement,
+    pinned_role: Option<Role>,
+) -> Result<QueryOutput, String> {
     match stmt {
         Statement::Ask {
             entity,
@@ -191,6 +209,7 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
                 Some(l) => Confidentiality::single(Label::parse(&l)?),
                 None => Confidentiality::public(),
             };
+            let eff_role = pinned_role.unwrap_or(role);
             let src = db
                 .register_source(
                     &name,
@@ -200,7 +219,7 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
                     source_date,
                     body.as_deref().map(|s| s.as_bytes()),
                     conf,
-                    role,
+                    eff_role,
                     &author,
                 )
                 .map_err(|e| e.to_string())?;
@@ -232,7 +251,8 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
                 recheck_days,
                 requires_owner_approval: requires_approval,
             };
-            db.register_key_spec(ks.clone(), role, &author)
+            let eff_role = pinned_role.unwrap_or(role);
+            db.register_key_spec(ks.clone(), eff_role, &author)
                 .map_err(|e| e.to_string())?;
             Ok(QueryOutput {
                 summary: format!(
@@ -320,8 +340,9 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
                 hedged,
                 approval_id: None,
             };
+            let eff_role = pinned_role.unwrap_or(role);
             let a = db
-                .commit_assertion(input, role, &author)
+                .commit_assertion(input, eff_role, &author)
                 .map_err(|e| e.to_string())?;
             Ok(QueryOutput {
                 summary: format!(
@@ -356,8 +377,9 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
                     }
                 }
             });
+            let eff_role = pinned_role.unwrap_or(role);
             let a = db
-                .review_accept(&id, h, approval_id.as_deref(), role, &author)
+                .review_accept(&id, h, approval_id.as_deref(), eff_role, &author)
                 .map_err(|e| e.to_string())?;
             Ok(QueryOutput {
                 summary: format!("ACCEPTED {} -> status={}", a.id, a.status.as_str()),
@@ -371,8 +393,9 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
             role,
             author,
         } => {
+            let eff_role = pinned_role.unwrap_or(role);
             let a = db
-                .review_reject(&id, &reason, merged_into.as_deref(), role, &author)
+                .review_reject(&id, &reason, merged_into.as_deref(), eff_role, &author)
                 .map_err(|e| e.to_string())?;
             Ok(QueryOutput {
                 summary: format!("REJECTED {} ({})", a.id, reason),
@@ -385,8 +408,9 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
             role,
             author,
         } => {
+            let eff_role = pinned_role.unwrap_or(role);
             let a = db
-                .maintain_verify(&id, &date, role, &author)
+                .maintain_verify(&id, &date, eff_role, &author)
                 .map_err(|e| e.to_string())?;
             Ok(QueryOutput {
                 summary: format!("VERIFIED {} on {}", a.id, date),
@@ -399,8 +423,9 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
             role,
             author,
         } => {
+            let eff_role = pinned_role.unwrap_or(role);
             let taint = db
-                .maintain_replace(&old_id, &new_id, role, &author)
+                .maintain_replace(&old_id, &new_id, eff_role, &author)
                 .map_err(|e| e.to_string())?;
             Ok(QueryOutput {
                 summary: format!(
@@ -416,8 +441,9 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
             role,
             author,
         } => {
+            let eff_role = pinned_role.unwrap_or(role);
             let taints = db
-                .maintain_conflict(&id_a, &id_b, role, &author)
+                .maintain_conflict(&id_a, &id_b, eff_role, &author)
                 .map_err(|e| e.to_string())?;
             Ok(QueryOutput {
                 summary: format!("CONFLICT LINKED {} <-> {}", id_a, id_b),
@@ -451,7 +477,7 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
                         source_ids: Vec::new(),
                         rationale: note,
                     },
-                    role,
+                    pinned_role.unwrap_or(role),
                     &author,
                 )
                 .map_err(|e| e.to_string())?;
@@ -487,7 +513,7 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
                         source_ids: Vec::new(),
                         note,
                     },
-                    role,
+                    pinned_role.unwrap_or(role),
                     &author,
                 )
                 .map_err(|e| e.to_string())?;
@@ -572,7 +598,14 @@ pub fn exec_stmt(db: &mut WitnessDB, stmt: Statement) -> Result<QueryOutput, Str
             })
         }
         Statement::Merge { source, target } => {
-            let rep = db.merge_branch(&source, target.as_deref(), "user", Role::Owner)?;
+            let eff_role = pinned_role.unwrap_or(Role::Owner);
+            if !matches!(eff_role, Role::Reviewer | Role::Owner | Role::System) {
+                return Err(format!(
+                    "role violation: role '{}' cannot merge branches (requires Reviewer or Owner)",
+                    eff_role.as_str()
+                ));
+            }
+            let rep = db.merge_branch(&source, target.as_deref(), "user", eff_role)?;
             let summary = format!(
                 "MERGED '{}' into '{}' -> commit {} (applied {} keys, {} conflict resolution(s))",
                 rep.source_branch,

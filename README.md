@@ -10,9 +10,10 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full systems specification.
 
 1. **"Git for Truth" (Agent Memory Layer):**
    - **Hierarchical Slash Branches & 100% Atomic Full-Keyspace 3-Way Merges (`src/storage/repo.rs`, `src/relational/engine.rs`, `src/engine/merge.rs`):** Supports `/` branch names (`agent/hotl-run-1`, `team/eval-7`) with Git-style prefix-collision guards. `MERGE BRANCH` merges **both** relational rows/schemas/indexes/vectors/DBSP views (`rel/*`) **and** epistemic assertions/sources/causal edges/BM25 postings (`a/*`, `src/*`, `idx/*`, `tok/*`, `meta/seq`) atomically in a single Prolly Tree commit.
-   - **Lane 2 Governed Proposals & Multi-Agent Write Coalescing (`src/unified.rs`, `src/relational/concurrent.rs`):** Agents safely branch memory, propose facts in Lane 2 (`PROPOSE ... LANE 2`), and await Reviewer acceptance (`SHOW PROPOSALS`, `ACCEPT PROPOSAL`, `REJECT PROPOSAL`). Under heavy concurrent agent fleets (10–16+ writers), `GroupCommitHandle` (`spawn_group_commit_writer`) coalesces concurrent writes into single atomic WAL batches with per-op fault isolation, paired with bounded jittered OCC retries (`commit_with_retry`).
+   - **Lane 2 Governed Proposals, Cross-Process Locking & Multi-Agent Write Coalescing (`src/storage/lock.rs`, `src/unified.rs`, `src/relational/concurrent.rs`, `src/mcp.rs`):** Agents safely branch memory, propose facts in Lane 2 (`PROPOSE ... LANE 2`), and await Reviewer acceptance (`SHOW PROPOSALS`, `ACCEPT PROPOSAL`, `REJECT PROPOSAL`). Independent OS processes opening the same `.witnessdb` directory (concurrent stdio `witness mcp` sessions, `witness sync` Git hooks, and CLI commands) coordinate cleanly via POSIX `flock(2)` on `<db_dir>/LOCK` + incremental CAS tail/ref reload-on-access so zero facts are lost. `witness mcp` enforces server-side `--role` / `WITNESS_ROLE` pinning (defaulting to least-privilege `Contributor`, rejecting self-declared `"role": "Owner"`). Under heavy in-process agent fleets (10–16+ writers), `GroupCommitHandle` (`spawn_group_commit_writer`) coalesces concurrent writes into single atomic WAL batches with jittered `commit_with_retry`.
 2. **Live Self-Consistent World Model (`src/engine/world.rs`):**
-   - **Source-Change Causal Ripple (`SUPERSEDE SOURCE` / `supersede_source`):** Reverse source index (`idx/src/*`) finds every active assertion citing an updated source, re-verifies verbatim quotes against the new body, marks broken assertions `premise_tainted`, cascades transitive taint across `idx/dep/*` with hop depth, and triggers standing `WatchSpec` rules atomically.
+   - **Source-Change Causal Ripple (`SUPERSEDE SOURCE` / `supersede_source`):** Reverse source index (`idx/src/*`) finds every active assertion citing an updated source, re-verifies verbatim quotes against the new body, re-anchors intact assertions (`still_backed`) for multi-commit chains, marks broken assertions `premise_tainted`, cascades transitive taint across `idx/dep/*` with hop depth, and triggers standing `WatchSpec` rules atomically.
+   - **Read-Only Git Listener (`witness sync` & Opt-In Git Hooks, `src/git_sync.rs`):** Listens to Git without managing Git (never wraps `git commit`, never duplicates code history, never touches branches/PRs). Reads changed files via `git diff-tree` / `git show`, matches active tracked `repo:<path>@<commit>` sources in WitnessDB, and fires `SUPERSEDE SOURCE` automatically (`witness install-git-hook` adds non-blocking `post-commit` and `post-merge` listeners that stay silent unless beliefs actually break).
    - **Live World Health (`WORLD HEALTH` / `world_health`):** Reports active beliefs, pending proposals, disputed conflicts, premise-tainted beliefs, stale recheck-due beliefs, and open knowledge gaps.
 3. **Auditable AI System of Record (`src/crypto.rs`, `src/engine/audit.rs`, `src/enterprise.rs`, `src/backup.rs`, `sdks/`):**
    - **Cryptographic Forensic Audit Certificates (`AUDIT BELIEF ... AS OF COMMIT ... AT VALID ...`):** Answers *"what did the AI believe on Tuesday, and which exact quote backed it?"* with live byte-level CAS quote re-verification and a tamper-evident SHA-256 `certificate_hash` (`verify_seal()`).
@@ -66,9 +67,14 @@ Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at
 # Build release binary (zero external crates, compiles offline)
 cargo build --release
 
-# Run all 51 unit, integration, pgwire TCP, unified harness, v4 pillars/enterprise, CanonBench,
-# Prolly & DBSP fuzz, adversarial DoS/lens-law, 27-cycle OS SIGKILL crash, 40-seed DST, and OCC tests
+# Run all 55 unit, integration, pgwire TCP, unified harness, v4 pillars/enterprise, real Git sync/hooks,
+# multi-process MCP flock/role-pinning, CanonBench, Prolly & DBSP fuzz, SIGKILL crash, 40-seed DST, and OCC tests
 cargo test --release
+
+# Read-only Git listener: auto-supersede tracked `repo:<path>@<commit>` sources when files change
+cargo run --release -- --db ./.witnessdb sync --repo .
+cargo run --release -- --db ./.witnessdb install-git-hook --repo .     # opt-in non-blocking post-commit & post-merge hooks
+cargo run --release -- uninstall-git-hook --repo .                      # cleanly removes hook blocks
 
 # Launch the PostgreSQL v3.0 wire protocol TCP server (connect with psql, Python/TS SDK, or any Postgres driver)
 cargo run --release -- --db ./my.witnessdb serve --pg 127.0.0.1:5432
@@ -99,7 +105,7 @@ cargo run --release -- bench-vec
 cargo run --release -- demo
 cargo run --release -- bench
 cargo run --release -- --db ./my.witnessdb repl
-cargo run --release -- --db ./my.witnessdb mcp
+cargo run --release -- --db ./my.witnessdb --role contributor mcp   # default least-privilege agent role (use --role reviewer/owner to promote)
 ```
 
 ## Example Python SDK Session (`sdks/python/witnessdb.py`)

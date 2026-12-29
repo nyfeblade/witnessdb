@@ -84,6 +84,7 @@ impl TieredStore {
         role: &str,
         message: &str,
     ) -> Result<ContentHash, String> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let branch = self.repo.current_branch().to_string();
         self.checkpoint(Some(&branch), author, "pre-unified-edit checkpoint")?;
         let base_tree = self.repo.tree_for_branch(&branch)?;
@@ -167,6 +168,10 @@ impl TieredStore {
         let b = branch
             .map(|s| s.to_string())
             .unwrap_or_else(|| self.repo.current_branch().to_string());
+        if self.memtables.get(&b).map_or(true, |m| m.is_empty()) {
+            return self.repo.branch_head(&b);
+        }
+        let _wlock = self.repo.acquire_write_lock()?;
         let edits = self.memtables.remove(&b).unwrap_or_default();
         if edits.is_empty() {
             return self.repo.branch_head(&b);

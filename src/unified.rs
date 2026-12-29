@@ -121,6 +121,7 @@ impl WitnessHarness {
     /// O(1) copy-on-write branch fork covering BOTH SQL tables/vectors AND epistemic sources/graph!
     pub fn fork_branch(&mut self, new_branch: &str) -> Result<ContentHash, String> {
         let mut guard = self.db.write()?;
+        let _wlock = guard.store_mut().repo_mut().acquire_write_lock()?;
         if guard.current_branch() != self.session.branch {
             guard.checkout(&self.session.branch)?;
         }
@@ -129,6 +130,7 @@ impl WitnessHarness {
 
     pub fn use_branch(&mut self, branch: &str) -> Result<(), String> {
         let mut guard = self.db.write()?;
+        let _wlock = guard.store_mut().repo_mut().acquire_write_lock()?;
         guard.checkout(branch)?;
         self.session.branch = branch.to_string();
         Ok(())
@@ -140,6 +142,7 @@ impl WitnessHarness {
         target_branch: Option<&str>,
     ) -> Result<RelationalMergeReport, String> {
         let mut guard = self.db.write()?;
+        let _wlock = guard.store_mut().repo_mut().acquire_write_lock()?;
         let dst = target_branch.unwrap_or(&self.session.branch).to_string();
         guard.merge_branch(source_branch, Some(&dst))
     }
@@ -189,6 +192,11 @@ impl WitnessHarness {
             });
         }
         let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        let _wlock = guard
+            .store_mut()
+            .repo_mut()
+            .acquire_write_lock()
+            .map_err(CommitError::Storage)?;
         if guard.current_branch() != self.session.branch {
             guard
                 .checkout(&self.session.branch)
@@ -269,12 +277,14 @@ impl WitnessHarness {
 
     pub fn get_source(&self, id: &str) -> Result<Option<SourceArtifact>, String> {
         let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
         let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
         load_source(&tree, id)
     }
 
     pub fn get_source_body(&self, id: &str) -> Result<Option<Vec<u8>>, String> {
         let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
         let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
         let Some(src) = load_source(&tree, id)? else {
             return Ok(None);
@@ -295,6 +305,11 @@ impl WitnessHarness {
     ) -> Result<Assertion, CommitError> {
         let tx_time_ms = now_ms();
         let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        let _wlock = guard
+            .store_mut()
+            .repo_mut()
+            .acquire_write_lock()
+            .map_err(CommitError::Storage)?;
         if guard.current_branch() != self.session.branch {
             guard
                 .checkout(&self.session.branch)
@@ -359,6 +374,11 @@ impl WitnessHarness {
         author: &str,
     ) -> Result<TaintReport, CommitError> {
         let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        let _wlock = guard
+            .store_mut()
+            .repo_mut()
+            .acquire_write_lock()
+            .map_err(CommitError::Storage)?;
         if guard.current_branch() != self.session.branch {
             guard
                 .checkout(&self.session.branch)
@@ -414,6 +434,11 @@ impl WitnessHarness {
         author: &str,
     ) -> Result<TaintReport, CommitError> {
         let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        let _wlock = guard
+            .store_mut()
+            .repo_mut()
+            .acquire_write_lock()
+            .map_err(CommitError::Storage)?;
         if guard.current_branch() != self.session.branch {
             guard
                 .checkout(&self.session.branch)
@@ -466,6 +491,7 @@ impl WitnessHarness {
         clearance: Option<&Clearance>,
     ) -> Result<Vec<SearchHit>, String> {
         let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
         let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
         let clr = clearance.unwrap_or(&self.session.clearance);
         search_bm25(&tree, guard.store().repo().cas(), query, limit, clr)
@@ -501,6 +527,7 @@ impl WitnessHarness {
         ctx: Option<&QueryContext>,
     ) -> Result<ProofBundle, String> {
         let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
         let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
         let default_ctx = QueryContext {
             clearance: self.session.clearance.clone(),
@@ -520,6 +547,7 @@ impl WitnessHarness {
     /// `idx/conf/*`, `idx/repl_by/*`, plus upstream `derived_from` and `replaces`).
     pub fn edges_for(&self, node_id: &str, allowed: &[EdgeKind]) -> Result<Vec<GraphEdge>, String> {
         let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
         let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
         edges_for_node(&tree, node_id, allowed)
     }
@@ -532,6 +560,7 @@ impl WitnessHarness {
         opts: &GraphWalkOptions,
     ) -> Result<GraphWalkResult, String> {
         let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
         let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
         walk_graph(&tree, start_ids, opts)
     }
@@ -570,6 +599,7 @@ impl WitnessHarness {
     /// List all pending Lane 2 proposals (`Status::Proposed`) on the active branch.
     pub fn list_proposals(&self) -> Result<Vec<Assertion>, String> {
         let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
         let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
         Ok(load_all_assertions(&tree)?
             .into_iter()
@@ -586,6 +616,11 @@ impl WitnessHarness {
         reviewer: &str,
     ) -> Result<Assertion, CommitError> {
         let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        let _wlock = guard
+            .store_mut()
+            .repo_mut()
+            .acquire_write_lock()
+            .map_err(CommitError::Storage)?;
         if guard.current_branch() != self.session.branch {
             guard
                 .checkout(&self.session.branch)
@@ -667,6 +702,11 @@ impl WitnessHarness {
             });
         }
         let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        let _wlock = guard
+            .store_mut()
+            .repo_mut()
+            .acquire_write_lock()
+            .map_err(CommitError::Storage)?;
         if guard.current_branch() != self.session.branch {
             guard
                 .checkout(&self.session.branch)
@@ -737,6 +777,7 @@ impl WitnessHarness {
     /// truth transitions occur (e.g., `Yes -> Disputed` or premise taint during a source ripple).
     pub fn add_watch(&self, entity: &str, attribute: &str, author: &str) -> Result<WatchSpec, String> {
         let mut guard = self.db.write()?;
+        let _wlock = guard.store_mut().repo_mut().acquire_write_lock()?;
         if guard.current_branch() != self.session.branch {
             guard.checkout(&self.session.branch)?;
         }
@@ -781,6 +822,11 @@ impl WitnessHarness {
         author: &str,
     ) -> Result<WorldRippleReport, CommitError> {
         let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        let _wlock = guard
+            .store_mut()
+            .repo_mut()
+            .acquire_write_lock()
+            .map_err(CommitError::Storage)?;
         if guard.current_branch() != self.session.branch {
             guard
                 .checkout(&self.session.branch)
@@ -838,6 +884,7 @@ impl WitnessHarness {
     /// Snapshot live world-model health (active, pending Lane 2 proposals, disputed, tainted, stale, gaps).
     pub fn world_health(&self, today: Option<&str>) -> Result<WorldHealthReport, String> {
         let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
         let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
         compute_world_health(&tree, today.unwrap_or("2026-12-28"))
     }
@@ -858,6 +905,7 @@ impl WitnessHarness {
         valid_date: Option<&str>,
     ) -> Result<ForensicAuditCertificate, String> {
         let mut guard = self.db.write()?;
+        let _rlock = guard.store_mut().repo_mut().acquire_read_lock()?;
         let branch = self.session.branch.clone();
         let _ = guard.store_mut().branch_tree_checkpointed(&branch)?;
         let ks = self

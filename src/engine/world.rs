@@ -234,10 +234,30 @@ pub fn plan_source_supersede_ripple(
             continue;
         }
         let quote_still_valid = match a.grounding.quote_text() {
-            Some(q) if !q.is_empty() => new_text.contains(q),
+            Some(q) if !q.is_empty() => {
+                !new_text.is_empty()
+                    && (new_text.contains(q)
+                        || collapse_ws(new_text).contains(&collapse_ws(q)))
+            }
             _ => false, // Unquoted/axiomatic claim referencing superseded source is treated as needing re-verification
         };
         if quote_still_valid {
+            // Re-anchor intact assertion onto `new_id` in the live snapshot so subsequent
+            // multi-commit supersessions (c1 -> c2 -> c3) continue tracking its quote!
+            // Historical commits retain the original `old_source_id` untouched for audits.
+            let mut updated = false;
+            for sid in &mut a.source_ids {
+                if sid == old_source_id {
+                    *sid = new_id.clone();
+                    updated = true;
+                }
+            }
+            if updated {
+                a.source_ids.sort();
+                a.source_ids.dedup();
+                edits.insert(format!("idx/src/{}\0{}", old_source_id, a.id).into_bytes(), None);
+                put_assertion_with_indexes(&mut edits, &a, &key_specs);
+            }
             still_backed.push(a.id.clone());
         } else {
             let reason = format!(
@@ -383,4 +403,24 @@ pub fn compute_world_health(tree: &ProllyTree, today: &str) -> Result<WorldHealt
         rejected_assertions,
         open_gaps,
     })
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_ws = true;
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }

@@ -14,13 +14,17 @@ use witnessdb::bench::{
 };
 use witnessdb::demo::run_demo;
 use witnessdb::engine::WitnessDB;
-use witnessdb::mcp::run_mcp_stdio;
-use witnessdb::model::Value;
+use witnessdb::git_sync::{
+    install_git_hooks, sync_from_git, uninstall_git_hooks, GitSyncOptions,
+};
+use witnessdb::mcp::{run_mcp_stdio_with_policy, McpPolicy};
+use witnessdb::model::{Role, Value};
 use witnessdb::pgwire::PgWireServer;
 use witnessdb::query::execute_wql;
 use witnessdb::relational::{ConcurrentRelationalDB, SessionState};
 use witnessdb::sql::execute_sql;
 use witnessdb::storage::TieredStore;
+use witnessdb::unified::WitnessHarness;
 
 fn main() {
     if let Err(e) = run() {
@@ -38,6 +42,14 @@ fn run() -> Result<(), String> {
 
     let mut db_path: Option<PathBuf> = None;
     let mut pg_addr: Option<String> = None;
+    let mut repo_dir: Option<PathBuf> = None;
+    let mut from_rev: Option<String> = None;
+    let mut to_rev: Option<String> = None;
+    let mut branch_name: Option<String> = None;
+    let mut role_arg: Option<String> = None;
+    let mut witness_bin: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut quiet = false;
     let mut json_mode = false;
     let mut positional: Vec<String> = Vec::new();
 
@@ -54,6 +66,38 @@ fn run() -> Result<(), String> {
                 let a = args.get(i).ok_or("--pg requires a host:port address")?;
                 pg_addr = Some(a.to_string());
             }
+            "--repo" => {
+                i += 1;
+                let p = args.get(i).ok_or("--repo requires a git directory path")?;
+                repo_dir = Some(PathBuf::from(p));
+            }
+            "--from" => {
+                i += 1;
+                let r = args.get(i).ok_or("--from requires a git revision")?;
+                from_rev = Some(r.to_string());
+            }
+            "--to" => {
+                i += 1;
+                let r = args.get(i).ok_or("--to requires a git revision")?;
+                to_rev = Some(r.to_string());
+            }
+            "--branch" => {
+                i += 1;
+                let b = args.get(i).ok_or("--branch requires a branch name")?;
+                branch_name = Some(b.to_string());
+            }
+            "--role" => {
+                i += 1;
+                let r = args.get(i).ok_or("--role requires a role (contributor|reviewer|maintainer|owner|system)")?;
+                role_arg = Some(r.to_string());
+            }
+            "--bin" => {
+                i += 1;
+                let p = args.get(i).ok_or("--bin requires a witness binary path")?;
+                witness_bin = Some(PathBuf::from(p));
+            }
+            "--dry-run" => dry_run = true,
+            "--quiet" | "-q" => quiet = true,
             "--json" => json_mode = true,
             "--help" | "-h" => {
                 print_usage();
@@ -165,8 +209,75 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "mcp" => {
+            let role_str = role_arg
+                .or_else(|| env::var("WITNESS_ROLE").ok())
+                .unwrap_or_else(|| "contributor".to_string());
+            let pinned_role = Role::parse(&role_str)?;
             let mut db = open_or_mem(db_path)?;
-            run_mcp_stdio(&mut db)
+            run_mcp_stdio_with_policy(&mut db, McpPolicy::pinned(pinned_role))
+        }
+        "sync" => {
+            let repo = repo_dir
+                .or_else(|| positional.get(1).map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let db_dir = db_path.unwrap_or_else(|| repo.join(".witnessdb"));
+            if quiet && !db_dir.exists() {
+                return Ok(());
+            }
+            let mut harness = WitnessHarness::open_disk(&db_dir)?;
+            let opts = GitSyncOptions {
+                repo_dir: repo,
+                from_rev,
+                to_rev: to_rev.unwrap_or_else(|| "HEAD".to_string()),
+                branch: branch_name,
+                dry_run,
+            };
+            let report = sync_from_git(&mut harness, &opts)?;
+            if json_mode {
+                println!("{}", report.to_json().to_pretty_string());
+            } else if quiet {
+                if report.total_invalidated() > 0 || report.total_cascaded_stale() > 0 {
+                    eprintln!("{}", report.format_summary());
+                }
+            } else {
+                println!("{}", report.format_summary());
+            }
+            Ok(())
+        }
+        "install-git-hook" => {
+            let repo = repo_dir
+                .or_else(|| positional.get(1).map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let db_dir = db_path.unwrap_or_else(|| repo.join(".witnessdb"));
+            let bin = match witness_bin {
+                Some(b) => b,
+                None => env::current_exe().map_err(|e| e.to_string())?,
+            };
+            let rep = install_git_hooks(&repo, &db_dir, &bin)?;
+            println!(
+                "Installed opt-in read-only WitnessDB Git hooks in {:?}:",
+                rep.hooks_dir
+            );
+            for p in &rep.installed {
+                println!("  - {:?}", p);
+            }
+            println!("Remove anytime with: witness uninstall-git-hook --repo {:?}", repo);
+            Ok(())
+        }
+        "uninstall-git-hook" => {
+            let repo = repo_dir
+                .or_else(|| positional.get(1).map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let rep = uninstall_git_hooks(&repo)?;
+            if rep.removed.is_empty() {
+                println!("No WitnessDB Git hook blocks found in {:?}", rep.hooks_dir);
+            } else {
+                println!("Removed WitnessDB Git hook blocks from:");
+                for p in &rep.removed {
+                    println!("  - {:?}", p);
+                }
+            }
+            Ok(())
         }
         "backup" => {
             let (src, dst) = match (db_path, positional.get(1), positional.get(2)) {
@@ -443,7 +554,12 @@ fn print_usage() {
     println!("  witness restore <backup_dir> <target_dir>   Restore & cryptographically verify all branches");
     println!("  witness export-wdb <db_dir> <out.wdb>       Export single-file SHA-256-sealed portable .wdb archive");
     println!("  witness import-wdb <in.wdb> <target_dir>    Verify & unpack single-file .wdb archive");
-    println!("  witness [--db <dir>] mcp                    Run JSON-RPC 2.0 MCP server over stdio");
+    println!("  witness [--db <dir>] [--json] sync [--repo <git>] [--from <rev>] [--to <rev>] [--dry-run] [--quiet]");
+    println!("                                              Read-only Git listener: auto-fires SUPERSEDE SOURCE on changed tracked files");
+    println!("  witness [--db <dir>] install-git-hook [--repo <git>]   Install opt-in non-blocking post-commit & post-merge hooks");
+    println!("  witness uninstall-git-hook [--repo <git>]              Remove opt-in WitnessDB Git hook blocks cleanly");
+    println!("  witness [--db <dir>] [--role contributor|reviewer|maintainer|owner] mcp");
+    println!("                                              Run JSON-RPC 2.0 MCP server over stdio (default role: contributor; cross-process locked)");
 }
 
 fn print_wql_help() {

@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod demo;
 pub mod engine;
 pub mod enterprise;
+pub mod git_sync;
 pub mod hash;
 pub mod json;
 pub mod mcp;
@@ -28,6 +29,10 @@ pub use engine::{
     QuoteVerificationStatus, WitnessDB, WorldHealthReport, WorldRippleReport,
 };
 pub use enterprise::{AuditEntry, AuditLog, AuthClaims, AuthPrincipal, ClaimMapper};
+pub use git_sync::{
+    install_git_hooks, sync_from_git, uninstall_git_hooks, GitSyncOptions, GitSyncReport,
+    GitSyncedSource, HookInstallReport,
+};
 pub use model::{ResolvedSourceRef, SourceRef};
 pub use pgwire::{PgWireClient, PgWireServer};
 pub use query::{execute_wql, parse_wql, QueryOutput};

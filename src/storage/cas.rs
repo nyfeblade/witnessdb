@@ -412,6 +412,123 @@ impl CasStore {
         Ok(())
     }
 
+    /// Incrementally refresh the in-memory CAS segment index and active pack write offset from disk.
+    /// Called after acquiring a cross-process OS `flock(2)` so multiple independent processes
+    /// (e.g., concurrent `witness mcp` servers + `witness sync` Git hooks) immediately observe
+    /// newly appended CAS frames and NEVER overwrite each other's packfile byte offsets!
+    pub fn refresh_from_disk(&self) -> Result<(), String> {
+        let mut inner = self.inner.write().map_err(|_| "CAS lock poisoned")?;
+        let Some(ref mut ds) = inner.disk else {
+            return Ok(());
+        };
+        if ds.dirty {
+            ds.writer.flush().map_err(|e| e.to_string())?;
+            ds.writer.get_ref().sync_all().map_err(|e| e.to_string())?;
+            ds.dirty = false;
+        }
+
+        let mut seg_ids: Vec<u32> = Vec::new();
+        for entry in fs::read_dir(&ds.obj_dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(rest) = name
+                    .strip_prefix("seg-")
+                    .and_then(|s| s.strip_suffix(".pack"))
+                {
+                    if let Ok(id) = rest.parse::<u32>() {
+                        seg_ids.push(id);
+                    }
+                }
+            }
+        }
+        seg_ids.sort_unstable();
+
+        // Detect if another process ran `gc_compact` (unlinked an older segment we had open).
+        let compacted = ds.readers.keys().any(|id| !seg_ids.contains(id));
+        if compacted {
+            let mut new_index = HashMap::new();
+            let mut new_readers = HashMap::new();
+            for (pos_idx, &seg_id) in seg_ids.iter().enumerate() {
+                let is_last = pos_idx + 1 == seg_ids.len();
+                let path = segment_path(&ds.obj_dir, seg_id);
+                let idx_path = segment_index_path(&ds.obj_dir, seg_id);
+                if !load_segment_index(&idx_path, &path, seg_id, &mut new_index) {
+                    let _ = scan_and_recover_segment(&path, seg_id, is_last, &mut new_index)?;
+                }
+                let rf = File::open(&path)
+                    .map_err(|e| format!("failed to reopen segment {:?}: {}", path, e))?;
+                new_readers.insert(seg_id, rf);
+            }
+            let last_id = seg_ids.last().copied().unwrap_or(1);
+            let last_path = segment_path(&ds.obj_dir, last_id);
+            let mut wf = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&last_path)
+                .map_err(|e| format!("failed to reopen active segment {:?}: {}", last_path, e))?;
+            let end = wf.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+            if !new_readers.contains_key(&last_id) {
+                new_readers.insert(last_id, File::open(&last_path).map_err(|e| e.to_string())?);
+            }
+            ds.index = new_index;
+            ds.readers = new_readers;
+            ds.active_seg_id = last_id;
+            ds.active_offset = end;
+            ds.writer = BufWriter::with_capacity(256 * 1024, wf);
+            ds.dirty = false;
+            return Ok(());
+        }
+
+        // Fast incremental path: scan ONLY newly appended tail bytes of active segment!
+        let active_path = segment_path(&ds.obj_dir, ds.active_seg_id);
+        if let Ok(meta) = fs::metadata(&active_path) {
+            let file_len = meta.len();
+            if file_len > ds.active_offset {
+                let new_end = scan_segment_tail(
+                    &active_path,
+                    ds.active_seg_id,
+                    ds.active_offset,
+                    &mut ds.index,
+                )?;
+                ds.active_offset = new_end;
+                ds.writer
+                    .seek(SeekFrom::Start(new_end))
+                    .map_err(|e| format!("failed to seek active segment writer: {}", e))?;
+            }
+        }
+
+        // Handle any brand-new segments rolled by another process (`seg_id > active_seg_id`).
+        let mut rolled = false;
+        for &seg_id in &seg_ids {
+            if seg_id > ds.active_seg_id {
+                let path = segment_path(&ds.obj_dir, seg_id);
+                let idx_path = segment_index_path(&ds.obj_dir, seg_id);
+                if !load_segment_index(&idx_path, &path, seg_id, &mut ds.index) {
+                    let _ = scan_segment_tail(&path, seg_id, 0, &mut ds.index)?;
+                }
+                let rf = File::open(&path)
+                    .map_err(|e| format!("failed to open new segment {:?}: {}", path, e))?;
+                ds.readers.insert(seg_id, rf);
+                ds.active_seg_id = seg_id;
+                rolled = true;
+            }
+        }
+        if rolled {
+            let last_path = segment_path(&ds.obj_dir, ds.active_seg_id);
+            let mut wf = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&last_path)
+                .map_err(|e| format!("failed to open rolled segment {:?}: {}", last_path, e))?;
+            let end = wf.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+            ds.active_offset = end;
+            ds.writer = BufWriter::with_capacity(256 * 1024, wf);
+        }
+
+        Ok(())
+    }
+
     pub fn has(&self, hash: &ContentHash) -> bool {
         let inner = match self.inner.read() {
             Ok(i) => i,
@@ -851,4 +968,67 @@ fn scan_and_recover_segment(
     };
 
     Ok((offset, truncated))
+}
+
+/// Non-destructive incremental tail scan of `[start_offset .. EOF]` for cross-process refresh.
+fn scan_segment_tail(
+    path: &Path,
+    seg_id: u32,
+    start_offset: u64,
+    index: &mut HashMap<ContentHash, SegmentLoc>,
+) -> Result<u64, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open segment {:?} for tail scan: {}", path, e))?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    if start_offset >= file_len {
+        return Ok(start_offset);
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    reader
+        .seek(SeekFrom::Start(start_offset))
+        .map_err(|e| e.to_string())?;
+    let mut offset = start_offset;
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    let mut payload_buf: Vec<u8> = Vec::new();
+
+    while offset < file_len {
+        let rem = file_len - offset;
+        if rem < FRAME_HEADER_LEN as u64 {
+            break;
+        }
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        if &hdr[0..4] != FRAME_MAGIC {
+            break;
+        }
+        let payload_len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let frame_total = FRAME_HEADER_LEN as u64 + payload_len as u64;
+        if offset + frame_total > file_len {
+            break;
+        }
+        let mut hash_bytes = [0u8; 32];
+        hash_bytes.copy_from_slice(&hdr[8..40]);
+        let expected_hash = ContentHash(hash_bytes);
+
+        payload_buf.resize(payload_len as usize, 0);
+        if reader.read_exact(&mut payload_buf).is_err() {
+            break;
+        }
+        if ContentHash::of(&payload_buf) != expected_hash {
+            break;
+        }
+
+        index.insert(
+            expected_hash,
+            SegmentLoc {
+                seg_id,
+                payload_offset: offset + FRAME_HEADER_LEN as u64,
+                payload_len,
+            },
+        );
+        offset += frame_total;
+    }
+
+    Ok(offset)
 }

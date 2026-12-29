@@ -66,6 +66,12 @@ impl WitnessDB {
         &self.repo
     }
 
+    /// Refresh on-disk CAS segments and branch refs under a shared cross-process lock.
+    pub fn refresh_from_disk(&mut self) -> Result<(), String> {
+        let _rlock = self.repo.acquire_read_lock()?;
+        Ok(())
+    }
+
     pub fn current_branch(&self) -> &str {
         self.repo.current_branch()
     }
@@ -97,11 +103,13 @@ impl WitnessDB {
 
     /// O(1) copy-on-write branch fork!
     pub fn fork_branch(&mut self, from_branch: Option<&str>, new_branch: &str) -> Result<ContentHash, String> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let base = from_branch.unwrap_or_else(|| self.repo.current_branch()).to_string();
         self.repo.fork_branch(&base, new_branch)
     }
 
     pub fn checkout(&mut self, branch: &str) -> Result<(), String> {
+        let _wlock = self.repo.acquire_write_lock()?;
         self.repo.checkout(branch)
     }
 
@@ -120,6 +128,7 @@ impl WitnessDB {
         author: &str,
         role: Role,
     ) -> Result<MergeReport, String> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let target = target_branch
             .unwrap_or_else(|| self.repo.current_branch())
             .to_string();
@@ -167,6 +176,7 @@ impl WitnessDB {
 
     /// Import a peer's content-addressed delta bundle.
     pub fn import_delta(&mut self, bundle: &DeltaBundle) -> Result<usize, String> {
+        let _wlock = self.repo.acquire_write_lock()?;
         self.repo.import_delta(bundle)
     }
 
@@ -193,6 +203,7 @@ impl WitnessDB {
                 detail: "only Reviewer (or Owner/System) creates Source rows".to_string(),
             });
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let (id, seq_bytes) = next_id(&tree, "src", "S")?;
         let content_hash = match raw_content {
@@ -261,6 +272,7 @@ impl WitnessDB {
                 detail: "only Reviewer (or Owner/System) creates Source rows".to_string(),
             });
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let id = source_ref.as_canonical_id();
         let content_hash = match raw_content {
@@ -347,6 +359,7 @@ impl WitnessDB {
             });
         }
         spec.validate().map_err(CommitError::InvariantViolation)?;
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut edits = BTreeMap::new();
         edits.insert(
@@ -381,6 +394,7 @@ impl WitnessDB {
                 detail: "only Owner or System may issue an ApprovalRecord".to_string(),
             });
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let (id, seq_bytes) = next_id(&tree, "appr", "AP")?;
         let appr = ApprovalRecord {
@@ -422,6 +436,7 @@ impl WitnessDB {
                 detail: "only Reviewer/Owner/System may register precedence rules".to_string(),
             });
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let (id, seq_bytes) = next_id(&tree, "prec", "PR")?;
         rule.id = id.clone();
@@ -458,6 +473,7 @@ impl WitnessDB {
                     .to_string(),
             });
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let (id, seq_bytes) = next_id(&tree, "comp", "CW")?;
         witness.id = id.clone();
@@ -493,6 +509,7 @@ impl WitnessDB {
                 detail: "only Reviewer/Owner/System may register procedures".to_string(),
             });
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let (id, seq_bytes) = next_id(&tree, "proc", "PROC")?;
         if proc.id.is_empty() {
@@ -523,6 +540,7 @@ impl WitnessDB {
         attribute: &str,
         author: &str,
     ) -> Result<WatchSpec, String> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let (id, seq_bytes) = next_id(&tree, "watch", "W")?;
         let spec = WatchSpec {
@@ -571,6 +589,7 @@ impl WitnessDB {
         author: &str,
         tx_time_ms: u64,
     ) -> Result<Assertion, CommitError> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let status = validate_new_assertion(&tree, self.repo.cas(), &input, role, tx_time_ms)?;
         let (id, seq_bytes) = next_id(&tree, "assert", "A")?;
@@ -732,6 +751,7 @@ impl WitnessDB {
         role: Role,
         author: &str,
     ) -> Result<Assertion, CommitError> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut row = load_assertion(&tree, id)?
             .ok_or_else(|| CommitError::NotFound(format!("assertion '{}'", id)))?;
@@ -792,6 +812,7 @@ impl WitnessDB {
                 detail: "only Reviewer may reject or merge proposed rows".to_string(),
             });
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut row = load_assertion(&tree, id)?
             .ok_or_else(|| CommitError::NotFound(format!("assertion '{}'", id)))?;
@@ -846,6 +867,7 @@ impl WitnessDB {
                 detail: "only Reviewer sets hedged attestation".to_string(),
             });
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut row = load_assertion(&tree, id)?
             .ok_or_else(|| CommitError::NotFound(format!("assertion '{}'", id)))?;
@@ -880,6 +902,7 @@ impl WitnessDB {
         role: Role,
         author: &str,
     ) -> Result<Assertion, CommitError> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut row = load_assertion(&tree, id)?
             .ok_or_else(|| CommitError::NotFound(format!("assertion '{}'", id)))?;
@@ -910,6 +933,7 @@ impl WitnessDB {
         role: Role,
         author: &str,
     ) -> Result<TaintReport, CommitError> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut old_row = load_assertion(&tree, old_id)?
             .ok_or_else(|| CommitError::NotFound(format!("assertion '{}'", old_id)))?;
@@ -959,6 +983,7 @@ impl WitnessDB {
         role: Role,
         author: &str,
     ) -> Result<Vec<TaintReport>, CommitError> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut row_a = load_assertion(&tree, id_a)?
             .ok_or_else(|| CommitError::NotFound(format!("assertion '{}'", id_a)))?;
@@ -1037,6 +1062,7 @@ impl WitnessDB {
                 detail: "only Reviewer owns assertion content (Contributor & Maintainer cannot edit content)".to_string(),
             });
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut row = load_assertion(&tree, id)?
             .ok_or_else(|| CommitError::NotFound(format!("assertion '{}'", id)))?;
@@ -1070,11 +1096,14 @@ impl WitnessDB {
         ctx: &QueryContext,
         branch: Option<&str>,
     ) -> Result<ResolutionResult, String> {
-        let tree = match branch {
-            Some(b) => self.repo.tree_for_branch(b)?,
-            None => self.current_tree()?,
+        let res = {
+            let _rlock = self.repo.acquire_read_lock()?;
+            let tree = match branch {
+                Some(b) => self.repo.tree_for_branch(b)?,
+                None => self.current_tree()?,
+            };
+            resolve(&tree, entity, attribute, Some(expected), scope_props, ctx)?
         };
-        let res = resolve(&tree, entity, attribute, Some(expected), scope_props, ctx)?;
         if self.auto_record_gaps && branch.is_none() && !res.suggested_gaps.is_empty() {
             self.record_gaps(&res.suggested_gaps)?;
         }
@@ -1089,11 +1118,14 @@ impl WitnessDB {
         ctx: &QueryContext,
         branch: Option<&str>,
     ) -> Result<ResolutionResult, String> {
-        let tree = match branch {
-            Some(b) => self.repo.tree_for_branch(b)?,
-            None => self.current_tree()?,
+        let res = {
+            let _rlock = self.repo.acquire_read_lock()?;
+            let tree = match branch {
+                Some(b) => self.repo.tree_for_branch(b)?,
+                None => self.current_tree()?,
+            };
+            resolve(&tree, entity, attribute, None, scope_props, ctx)?
         };
-        let res = resolve(&tree, entity, attribute, None, scope_props, ctx)?;
         if self.auto_record_gaps && branch.is_none() && !res.suggested_gaps.is_empty() {
             self.record_gaps(&res.suggested_gaps)?;
         }
@@ -1173,6 +1205,7 @@ impl WitnessDB {
         ctx: &QueryContext,
         author: &str,
     ) -> Result<CrystallizeReport, String> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut memo_edits = BTreeMap::new();
         let (mut report, proposals) = crystallize_from_sources(
@@ -1221,6 +1254,7 @@ impl WitnessDB {
         if pending.is_empty() {
             return Ok(());
         }
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut seq_map = load_seq_map(&tree)?;
         let mut edits = BTreeMap::new();
@@ -1260,6 +1294,7 @@ impl WitnessDB {
         rows: Vec<(String, String, Value)>,
         author: &str,
     ) -> Result<usize, String> {
+        let _wlock = self.repo.acquire_write_lock()?;
         let tree = self.current_tree()?;
         let mut seq_map = load_seq_map(&tree)?;
         let key_specs = load_key_specs(&tree)?;

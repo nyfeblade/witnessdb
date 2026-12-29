@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::storage::cas::CasStore;
+use crate::storage::lock::DbFileLock;
 use crate::storage::prolly::{ProllyConfig, ProllyTree};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +92,18 @@ pub struct DeltaBundle {
     pub objects: Vec<(ContentHash, Vec<u8>)>,
 }
 
+/// Re-entrant owned RAII write lock guard holding `<db_dir>/LOCK` (`LOCK_EX`).
+pub struct RepoWriteGuard {
+    _lock: Option<DbFileLock>,
+    depth: Arc<AtomicUsize>,
+}
+
+impl Drop for RepoWriteGuard {
+    fn drop(&mut self) {
+        self.depth.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Repo {
     root_dir: Option<PathBuf>,
     cas: CasStore,
@@ -97,6 +112,7 @@ pub struct Repo {
     /// Cached `tree_root` per branch head so hot `get()` calls avoid re-parsing Commit JSON!
     tree_roots: HashMap<String, Option<ContentHash>>,
     current_branch: String,
+    write_lock_depth: Arc<AtomicUsize>,
 }
 
 impl Repo {
@@ -113,6 +129,7 @@ impl Repo {
             refs: BTreeMap::new(),
             tree_roots: HashMap::new(),
             current_branch: "main".to_string(),
+            write_lock_depth: Arc::new(AtomicUsize::new(0)),
         };
         let init = Commit {
             tree_root: ContentHash::ZERO,
@@ -147,6 +164,8 @@ impl Repo {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(dir.join("refs/heads"))
             .map_err(|e| format!("failed to create refs/heads: {}", e))?;
+        // Serialize cold initialization / recovery across concurrent processes opening the same DB!
+        let _init_lock = DbFileLock::exclusive(&dir)?;
         let cas = CasStore::open_disk(&dir)?;
 
         // Load persisted ProllyConfig (including the repository's 128-bit SipHash boundary seed)
@@ -167,7 +186,7 @@ impl Repo {
             cfg
         };
         let mut refs = BTreeMap::new();
-        read_refs_recursive(&dir.join("refs/heads"), "", &mut refs)?;
+        read_refs_recursive(&dir.join("refs/heads"), "", true, &mut refs)?;
         let head_path = dir.join("HEAD");
         let current_branch = if head_path.exists() {
             fs::read_to_string(&head_path)
@@ -185,6 +204,7 @@ impl Repo {
             refs,
             tree_roots: HashMap::new(),
             current_branch,
+            write_lock_depth: Arc::new(AtomicUsize::new(0)),
         };
 
         // Pre-populate tree_roots cache for all existing branches on open.
@@ -222,6 +242,110 @@ impl Repo {
 
     pub fn cas(&self) -> &CasStore {
         &self.cas
+    }
+
+    /// Acquire a cross-process exclusive file lock (`LOCK_EX`) on `<db_dir>/LOCK`.
+    /// Returns `Ok(None)` for in-memory repositories.
+    pub fn lock_exclusive(&self) -> Result<Option<DbFileLock>, String> {
+        match &self.root_dir {
+            Some(dir) => Ok(Some(DbFileLock::exclusive(dir)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Acquire a cross-process shared file lock (`LOCK_SH`) on `<db_dir>/LOCK`.
+    /// Returns `Ok(None)` for in-memory repositories.
+    pub fn lock_shared(&self) -> Result<Option<DbFileLock>, String> {
+        match &self.root_dir {
+            Some(dir) => Ok(Some(DbFileLock::shared(dir)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Re-entrant cross-process exclusive write lock + automatic CAS/ref refresh from disk.
+    /// Guarantees two independent OS processes writing to the same `.witnessdb` directory
+    /// serialize cleanly, reload fresh HEAD & CAS offsets, and lose zero writes.
+    pub fn acquire_write_lock(&mut self) -> Result<RepoWriteGuard, String> {
+        let prev = self.write_lock_depth.fetch_add(1, Ordering::SeqCst);
+        if prev > 0 {
+            return Ok(RepoWriteGuard {
+                _lock: None,
+                depth: self.write_lock_depth.clone(),
+            });
+        }
+        let lock = match self.lock_exclusive() {
+            Ok(l) => l,
+            Err(e) => {
+                self.write_lock_depth.fetch_sub(1, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.refresh_from_disk() {
+            self.write_lock_depth.fetch_sub(1, Ordering::SeqCst);
+            return Err(e);
+        }
+        Ok(RepoWriteGuard {
+            _lock: lock,
+            depth: self.write_lock_depth.clone(),
+        })
+    }
+
+    /// Re-entrant cross-process shared read lock + automatic CAS/ref refresh from disk.
+    /// If this repo already holds an exclusive write lock, reuses it with zero deadlock.
+    pub fn acquire_read_lock(&mut self) -> Result<Option<DbFileLock>, String> {
+        if self.write_lock_depth.load(Ordering::SeqCst) > 0 {
+            return Ok(None);
+        }
+        let lock = self.lock_shared()?;
+        self.refresh_from_disk()?;
+        Ok(lock)
+    }
+
+    /// Refresh CAS segments and branch refs from disk so this process observes all commits made
+    /// by concurrent processes before reading or writing! Must be called while holding a lock.
+    pub fn refresh_from_disk(&mut self) -> Result<(), String> {
+        let Some(ref dir) = self.root_dir else {
+            return Ok(());
+        };
+        self.cas.refresh_from_disk()?;
+        let mut new_refs = BTreeMap::new();
+        let refs_dir = dir.join("refs/heads");
+        if refs_dir.exists() {
+            read_refs_recursive(&refs_dir, "", false, &mut new_refs)?;
+        }
+        // Invalidate cached `tree_roots` for any branch whose HEAD advanced or disappeared.
+        let mut changed_branches = Vec::new();
+        for (b, h) in &new_refs {
+            if self.refs.get(b) != Some(h) {
+                changed_branches.push(b.clone());
+            }
+        }
+        for b in self.refs.keys() {
+            if !new_refs.contains_key(b) {
+                changed_branches.push(b.clone());
+            }
+        }
+        for b in &changed_branches {
+            self.tree_roots.remove(b);
+        }
+        self.refs = new_refs;
+        // Refresh cached tree_roots for changed branches immediately.
+        for b in changed_branches {
+            if let Some(&ch) = self.refs.get(&b) {
+                if let Ok(c) = self.load_commit(&ch) {
+                    let r = if c.tree_root.is_zero() {
+                        None
+                    } else {
+                        Some(c.tree_root)
+                    };
+                    self.tree_roots.insert(b, r);
+                }
+            }
+        }
+        if !self.refs.contains_key(&self.current_branch) && self.refs.contains_key("main") {
+            self.current_branch = "main".to_string();
+        }
+        Ok(())
     }
 
     pub fn prolly_config(&self) -> ProllyConfig {
@@ -582,6 +706,7 @@ fn write_meta_atomic(meta_path: &Path, cfg: &ProllyConfig) -> Result<(), String>
 fn read_refs_recursive(
     dir: &Path,
     prefix: &str,
+    cleanup_tmp: bool,
     out: &mut BTreeMap<String, ContentHash>,
 ) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|e| format!("failed to list {:?}: {}", dir, e))? {
@@ -596,11 +721,13 @@ fn read_refs_recursive(
             } else {
                 format!("{}/{}", prefix, name)
             };
-            read_refs_recursive(&path, &sub, out)?;
+            read_refs_recursive(&path, &sub, cleanup_tmp, out)?;
         } else if path.is_file() {
-            // Remove any stray temp ref left behind by a mid-write SIGKILL.
+            // Skip (and optionally clean up on cold open) stray temp refs left by a mid-write SIGKILL.
             if name.contains(".tmp.") {
-                let _ = fs::remove_file(&path);
+                if cleanup_tmp {
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             }
             let full_branch = if prefix.is_empty() {
