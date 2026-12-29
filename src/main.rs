@@ -5,6 +5,9 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process;
 
+use witnessdb::backup::{
+    export_wdb_file, import_wdb_file, restore_from_backup, sync_backup_mirror,
+};
 use witnessdb::bench::{
     run_10m_disk_benchmark, run_benchmarks, run_forced_split_ripple_benchmark, run_v2_benchmark,
     run_vector_benchmark,
@@ -164,6 +167,58 @@ fn run() -> Result<(), String> {
         "mcp" => {
             let mut db = open_or_mem(db_path)?;
             run_mcp_stdio(&mut db)
+        }
+        "backup" => {
+            let (src, dst) = match (db_path, positional.get(1), positional.get(2)) {
+                (_, Some(a), Some(b)) => (PathBuf::from(a), PathBuf::from(b)),
+                (Some(db), Some(b), None) => (db, PathBuf::from(b)),
+                _ => return Err("backup requires <src_db_dir> <backup_dir> (or --db <src> backup <backup_dir>)".into()),
+            };
+            let st = sync_backup_mirror(&src, &dst, false)?;
+            println!(
+                "Backup synced -> {:?} (copied={} files / {} bytes, skipped_sealed={}, keystore_excluded={}, manifest={:?})",
+                dst, st.files_copied, st.bytes_copied, st.files_skipped_unchanged, st.keystore_excluded, st.manifest_path
+            );
+            Ok(())
+        }
+        "restore" => {
+            let (src, dst) = match (db_path, positional.get(1), positional.get(2)) {
+                (_, Some(a), Some(b)) => (PathBuf::from(a), PathBuf::from(b)),
+                (Some(db), Some(a), None) => (PathBuf::from(a), db),
+                _ => return Err("restore requires <backup_dir> <target_db_dir>".into()),
+            };
+            let st = restore_from_backup(&src, &dst)?;
+            println!(
+                "Restored -> {:?} (files={}, bytes={}, branches_verified={}, keys_verified={})",
+                dst, st.files_restored, st.bytes_restored, st.branches_verified, st.total_keys_verified
+            );
+            Ok(())
+        }
+        "export-wdb" => {
+            let (src, out) = match (db_path, positional.get(1), positional.get(2)) {
+                (_, Some(a), Some(b)) => (PathBuf::from(a), PathBuf::from(b)),
+                (Some(db), Some(b), None) => (db, PathBuf::from(b)),
+                _ => return Err("export-wdb requires <src_db_dir> <out.wdb> (or --db <src> export-wdb <out.wdb>)".into()),
+            };
+            let st = export_wdb_file(&src, &out, false)?;
+            println!(
+                "Exported portable .wdb archive {:?} (files={}, bytes={}, sha256={})",
+                out, st.files_packed, st.archive_bytes, st.archive_sha256
+            );
+            Ok(())
+        }
+        "import-wdb" => {
+            let (archive, dst) = match (db_path, positional.get(1), positional.get(2)) {
+                (_, Some(a), Some(b)) => (PathBuf::from(a), PathBuf::from(b)),
+                (Some(db), Some(a), None) => (PathBuf::from(a), db),
+                _ => return Err("import-wdb requires <in.wdb> <target_db_dir>".into()),
+            };
+            let st = import_wdb_file(&archive, &dst)?;
+            println!(
+                "Imported verified .wdb -> {:?} (files={}, branches_verified={}, keys_verified={})",
+                dst, st.files_restored, st.branches_verified, st.total_keys_verified
+            );
+            Ok(())
         }
         "serve" => {
             let addr = pg_addr.unwrap_or_else(|| "127.0.0.1:5432".to_string());
@@ -384,7 +439,11 @@ fn print_usage() {
     println!("  witness [--db <dir>] sql <SQL>             Execute SQL statement(s)");
     println!("  witness [--db <dir>] sql-repl              Start interactive SQL REPL");
     println!("  witness [--db <dir>] serve [--pg host:port] Run PostgreSQL v3 wire TCP server");
-    println!("  witness [--db <dir>] mcp                   Run JSON-RPC 2.0 MCP server over stdio");
+    println!("  witness backup <db_dir> <backup_dir>        Incremental PITR mirror (skips sealed segments, excludes keystore)");
+    println!("  witness restore <backup_dir> <target_dir>   Restore & cryptographically verify all branches");
+    println!("  witness export-wdb <db_dir> <out.wdb>       Export single-file SHA-256-sealed portable .wdb archive");
+    println!("  witness import-wdb <in.wdb> <target_dir>    Verify & unpack single-file .wdb archive");
+    println!("  witness [--db <dir>] mcp                    Run JSON-RPC 2.0 MCP server over stdio");
 }
 
 fn print_wql_help() {

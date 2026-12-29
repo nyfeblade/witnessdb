@@ -10,7 +10,10 @@ pub mod schema;
 pub use codec::{
     decode_order_key_prefix, encode_order_key, BinaryRow, Cell, RowMeta, Scalar,
 };
-pub use concurrent::{ConcurrentRelationalDB, SessionState};
+pub use concurrent::{
+    ConcurrentRelationalDB, EngineMetrics, GroupCommitHandle, MetricsSnapshot, QueuedWriteOp,
+    SessionState,
+};
 pub use engine::{
     MergeOutcome, OccError, RangeOp, RelationalDB, RelationalMergeReport, RowView, Transaction,
 };

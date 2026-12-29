@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::crypto::{DecryptedPayload, SubjectKeyStore};
 use crate::json::Json;
 use crate::model::{
     ApprovalRecord, Assertion, Clock4, CommitLane, Confidentiality, EvidenceGrounding, KeySpec,
@@ -198,6 +199,19 @@ pub fn validate_new_assertion(
     role: Role,
     tx_time_ms: u64,
 ) -> Result<Status, CommitError> {
+    validate_new_assertion_with_keystore(tree, cas, None, input, role, tx_time_ms)
+}
+
+/// Same as `validate_new_assertion`, plus transparent decryption of `WDB_ENV1:` GDPR-encrypted
+/// CAS source blobs using `keystore` during verbatim quote verification.
+pub fn validate_new_assertion_with_keystore(
+    tree: &ProllyTree,
+    cas: &CasStore,
+    keystore: Option<&SubjectKeyStore>,
+    input: &ProposalInput,
+    role: Role,
+    tx_time_ms: u64,
+) -> Result<Status, CommitError> {
     if input.entity.trim().is_empty() || input.attribute.trim().is_empty() {
         return Err(CommitError::InvariantViolation(
             "entity and attribute cannot be empty".to_string(),
@@ -333,7 +347,24 @@ pub fn validate_new_assertion(
             if !src.content_hash.is_zero() && cas.has(&src.content_hash) {
                 blobs_checked += 1;
                 if let Ok(bytes) = cas.get(&src.content_hash) {
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let resolved_bytes = if bytes.starts_with(b"WDB_ENV1:") {
+                        if let Some(ks) = keystore {
+                            match ks.decrypt_bytes(&bytes).map_err(CommitError::Storage)? {
+                                DecryptedPayload::Plaintext(pt) => pt,
+                                DecryptedPayload::Redacted { subject, .. } => {
+                                    return Err(CommitError::QuoteVerificationFailed(format!(
+                                        "cannot cite GDPR crypto-shredded source '{}' (subject '{}')",
+                                        src.id, subject
+                                    )));
+                                }
+                            }
+                        } else {
+                            bytes
+                        }
+                    } else {
+                        bytes
+                    };
+                    if let Ok(text) = std::str::from_utf8(&resolved_bytes) {
                         if quote_matches_source(quote, text) {
                             matched = true;
                             break;

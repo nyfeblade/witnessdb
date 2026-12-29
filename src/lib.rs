@@ -1,8 +1,11 @@
 //! WitnessDB: A causal, epistemic, content-addressed Prolly-tree database engine.
 
+pub mod backup;
 pub mod bench;
+pub mod crypto;
 pub mod demo;
 pub mod engine;
+pub mod enterprise;
 pub mod hash;
 pub mod json;
 pub mod mcp;
@@ -14,13 +17,23 @@ pub mod sql;
 pub mod storage;
 pub mod unified;
 
-pub use engine::{
-    EdgeKind, GraphEdge, GraphNode, GraphWalkOptions, GraphWalkResult, ProposalInput, QueryContext,
-    WitnessDB,
+pub use backup::{
+    export_wdb_file, import_wdb_file, restore_from_backup, sync_backup_mirror, BackupSyncStats,
+    RestoreStats, WdbArchiveStats,
 };
+pub use crypto::{DecryptedPayload, EnvelopeCiphertext, ShredReceipt, SubjectKeyStore};
+pub use engine::{
+    AuditedEvidenceItem, CascadedStaleNode, EdgeKind, ForensicAuditCertificate, GraphEdge,
+    GraphNode, GraphWalkOptions, GraphWalkResult, ProposalInput, QueryContext,
+    QuoteVerificationStatus, WitnessDB, WorldHealthReport, WorldRippleReport,
+};
+pub use enterprise::{AuditEntry, AuditLog, AuthClaims, AuthPrincipal, ClaimMapper};
 pub use model::{ResolvedSourceRef, SourceRef};
 pub use pgwire::{PgWireClient, PgWireServer};
 pub use query::{execute_wql, parse_wql, QueryOutput};
-pub use relational::{ConcurrentRelationalDB, RelationalDB, SessionState};
+pub use relational::{
+    ConcurrentRelationalDB, EngineMetrics, GroupCommitHandle, MetricsSnapshot, QueuedWriteOp,
+    RelationalDB, SessionState,
+};
 pub use sql::{execute_sql, SqlError, SqlResultSet};
 pub use unified::{ProofBundle, WitnessHarness};

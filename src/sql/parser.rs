@@ -128,15 +128,15 @@ impl Parser {
                 self.next();
                 let _ = self.eat_kw("BRANCH");
                 Ok(SqlStmt::UseBranch {
-                    name: self.expect_ident()?,
+                    name: self.parse_branch_name()?,
                 })
             }
             "MERGE" => {
                 self.next();
                 let _ = self.eat_kw("BRANCH");
-                let source = self.expect_ident()?;
+                let source = self.parse_branch_name()?;
                 let target = if self.eat_kw("INTO") {
-                    Some(self.expect_ident()?)
+                    Some(self.parse_branch_name()?)
                 } else {
                     None
                 };
@@ -145,9 +145,9 @@ impl Parser {
             "DIFF" => {
                 self.next();
                 let _ = self.eat_kw("BRANCH");
-                let base = self.expect_ident()?;
+                let base = self.parse_branch_name()?;
                 let _ = self.eat_kw("WITH");
-                let head = self.expect_ident()?;
+                let head = self.parse_branch_name()?;
                 Ok(SqlStmt::DiffBranch { base, head })
             }
             "SHOW" => {
@@ -158,6 +158,10 @@ impl Parser {
                     Ok(SqlStmt::ShowTables)
                 } else if self.eat_kw("VIEWS") {
                     Ok(SqlStmt::ShowViews)
+                } else if self.eat_kw("PROPOSALS") {
+                    Ok(SqlStmt::ShowProposals)
+                } else if self.eat_kw("METRICS") {
+                    Ok(SqlStmt::ShowMetrics)
                 } else {
                     // Postgres driver introspection: `SHOW server_version` etc.
                     let var = self.expect_ident()?;
@@ -259,6 +263,138 @@ impl Parser {
                     max_nodes,
                 })
             }
+            "REGISTER" => {
+                self.next();
+                self.expect_kw("SOURCE")?;
+                let source_ref = self.expect_string()?;
+                let mut name = None;
+                let mut body = String::new();
+                let mut encrypt_subject = None;
+                loop {
+                    if self.eat_kw("NAME") {
+                        name = Some(self.expect_string()?);
+                    } else if self.eat_kw("BODY") {
+                        body = self.expect_string()?;
+                    } else if self.eat_kw("ENCRYPT") {
+                        let _ = self.eat_kw("SUBJECT");
+                        encrypt_subject = Some(self.expect_string()?);
+                    } else {
+                        break;
+                    }
+                }
+                Ok(SqlStmt::RegisterSource {
+                    source_ref,
+                    name,
+                    body,
+                    encrypt_subject,
+                })
+            }
+            "PROPOSE" => {
+                self.next();
+                let (entity, attribute) = self.parse_entity_attr()?;
+                self.expect_tok(SqlTok::Eq)?;
+                let value = self.parse_scalar_literal()?;
+                let mut source_ref = None;
+                let mut quote = None;
+                let mut derived_from = Vec::new();
+                let mut lane = 2u8;
+                loop {
+                    if self.eat_kw("SOURCE") {
+                        source_ref = Some(self.expect_string()?);
+                    } else if self.eat_kw("QUOTE") {
+                        quote = Some(self.expect_string()?);
+                    } else if self.eat_kw("DERIVED_FROM") {
+                        derived_from.push(self.expect_string()?);
+                    } else if self.eat_kw("LANE") {
+                        lane = self.parse_i64()?.clamp(0, 2) as u8;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(SqlStmt::ProposeAssertion {
+                    entity,
+                    attribute,
+                    value,
+                    source_ref,
+                    quote,
+                    derived_from,
+                    lane,
+                })
+            }
+            "ACCEPT" => {
+                self.next();
+                let _ = self.eat_kw("PROPOSAL");
+                let id = self.expect_string()?;
+                let hedged = self.eat_kw("HEDGED");
+                Ok(SqlStmt::AcceptProposal { id, hedged })
+            }
+            "REJECT" => {
+                self.next();
+                let _ = self.eat_kw("PROPOSAL");
+                let id = self.expect_string()?;
+                let reason = if self.eat_kw("REASON") {
+                    self.expect_string()?
+                } else {
+                    "rejected by reviewer".to_string()
+                };
+                Ok(SqlStmt::RejectProposal { id, reason })
+            }
+            "SUPERSEDE" => {
+                self.next();
+                self.expect_kw("SOURCE")?;
+                let old_id = self.expect_string()?;
+                self.expect_kw("WITH")?;
+                let new_ref = self.expect_string()?;
+                self.expect_kw("BODY")?;
+                let body = self.expect_string()?;
+                Ok(SqlStmt::SupersedeSource {
+                    old_id,
+                    new_ref,
+                    body,
+                })
+            }
+            "WORLD" => {
+                self.next();
+                self.expect_kw("HEALTH")?;
+                let as_of_date = if self.eat_kw("AS") {
+                    self.expect_kw("OF")?;
+                    Some(self.expect_string()?)
+                } else {
+                    None
+                };
+                Ok(SqlStmt::WorldHealth { as_of_date })
+            }
+            "AUDIT" => {
+                self.next();
+                let _ = self.eat_kw("BELIEF");
+                let (entity, attribute) = self.parse_entity_attr()?;
+                let mut as_of_commit = None;
+                let mut valid_date = None;
+                loop {
+                    if self.eat_kw("AS") {
+                        self.expect_kw("OF")?;
+                        let _ = self.eat_kw("COMMIT");
+                        as_of_commit = Some(self.expect_string()?);
+                    } else if self.eat_kw("AT") {
+                        let _ = self.eat_kw("VALID");
+                        valid_date = Some(self.expect_string()?);
+                    } else {
+                        break;
+                    }
+                }
+                Ok(SqlStmt::AuditBelief {
+                    entity,
+                    attribute,
+                    as_of_commit,
+                    valid_date,
+                })
+            }
+            "SHRED" => {
+                self.next();
+                let _ = self.eat_kw("SUBJECT");
+                let subject = self.expect_string()?;
+                Ok(SqlStmt::ShredSubject { subject })
+            }
             other => Err(format!("unsupported SQL command '{}'", other)),
         }
     }
@@ -318,9 +454,9 @@ impl Parser {
             self.expect_tok(SqlTok::RParen)?;
             Ok(SqlStmt::CreateIndex { table, column })
         } else if self.eat_kw("BRANCH") {
-            let name = self.expect_ident()?;
+            let name = self.parse_branch_name()?;
             let from = if self.eat_kw("FROM") {
-                Some(self.expect_ident()?)
+                Some(self.parse_branch_name()?)
             } else {
                 None
             };
@@ -1033,6 +1169,67 @@ impl Parser {
         }
         self.expect_tok(SqlTok::RBracket)?;
         Ok(vals)
+    }
+
+    fn parse_entity_attr(&mut self) -> Result<(String, String), String> {
+        let entity = match self.peek() {
+            SqlTok::Str(_) => self.expect_string()?,
+            _ => self.expect_ident()?,
+        };
+        let attribute = if *self.peek() == SqlTok::Dot {
+            self.next();
+            self.expect_ident()?
+        } else {
+            match self.peek() {
+                SqlTok::Str(_) => self.expect_string()?,
+                _ => self.expect_ident()?,
+            }
+        };
+        Ok((entity, attribute))
+    }
+
+    fn parse_branch_name(&mut self) -> Result<String, String> {
+        if let SqlTok::Str(_) = self.peek() {
+            return self.expect_string();
+        }
+        let mut name = match self.next() {
+            SqlTok::Ident(s) => s,
+            SqlTok::Int(n) => n.to_string(),
+            other => return Err(format!("expected branch name, found {:?}", other)),
+        };
+        loop {
+            match self.peek() {
+                SqlTok::Slash => {
+                    self.next();
+                    name.push('/');
+                    match self.next() {
+                        SqlTok::Ident(s) => name.push_str(&s),
+                        SqlTok::Int(n) => name.push_str(&n.to_string()),
+                        other => return Err(format!("expected branch segment after '/', found {:?}", other)),
+                    }
+                }
+                SqlTok::Minus => {
+                    self.next();
+                    name.push('-');
+                    match self.next() {
+                        SqlTok::Ident(s) => name.push_str(&s),
+                        SqlTok::Int(n) => name.push_str(&n.to_string()),
+                        other => return Err(format!("expected branch segment after '-', found {:?}", other)),
+                    }
+                }
+                SqlTok::Dot => {
+                    self.next();
+                    name.push('.');
+                    match self.next() {
+                        SqlTok::Ident(s) => name.push_str(&s),
+                        SqlTok::Int(n) => name.push_str(&n.to_string()),
+                        other => return Err(format!("expected branch segment after '.', found {:?}", other)),
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(name)
     }
 
     fn parse_i64(&mut self) -> Result<i64, String> {

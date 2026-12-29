@@ -167,24 +167,7 @@ impl Repo {
             cfg
         };
         let mut refs = BTreeMap::new();
-        for entry in fs::read_dir(dir.join("refs/heads"))
-            .map_err(|e| format!("failed to list refs/heads: {}", e))?
-        {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    // Remove any stray temp ref left behind by a mid-write SIGKILL.
-                    if name.contains(".tmp.") {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    let hex = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-                    let hash = ContentHash::from_hex(hex.trim())?;
-                    refs.insert(name.to_string(), hash);
-                }
-            }
-        }
+        read_refs_recursive(&dir.join("refs/heads"), "", &mut refs)?;
         let head_path = dir.join("HEAD");
         let current_branch = if head_path.exists() {
             fs::read_to_string(&head_path)
@@ -505,14 +488,36 @@ impl Repo {
     }
 
     fn write_ref(&mut self, branch: &str, hash: ContentHash) -> Result<(), String> {
+        validate_branch_name(branch)?;
+        // Prevent Git-style ref/directory prefix collisions (e.g., `agent` vs `agent/task-1`).
+        for existing in self.refs.keys() {
+            if existing == branch {
+                continue;
+            }
+            if branch.starts_with(&format!("{}/", existing))
+                || existing.starts_with(&format!("{}/", branch))
+            {
+                return Err(format!(
+                    "branch '{}' conflicts with existing branch prefix '{}'",
+                    branch, existing
+                ));
+            }
+        }
         if let Some(ref root) = self.root_dir {
             // Ordering invariant for SIGKILL crash-safety:
             // 1. Durably fsync all CAS objects (Prolly nodes + Commit object) FIRST.
             self.cas.sync()?;
-            // 2. Write temp ref file and fsync it.
+            // 2. Write temp ref file inside parent dir and fsync it.
             let refs_dir = root.join("refs/heads");
             let path = refs_dir.join(branch);
-            let tmp = refs_dir.join(format!("{}.tmp.{}", branch, std::process::id()));
+            let parent_dir = path.parent().unwrap_or(&refs_dir);
+            fs::create_dir_all(parent_dir)
+                .map_err(|e| format!("failed to create ref parent dir for {}: {}", branch, e))?;
+            let leaf = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("invalid branch leaf '{}'", branch))?;
+            let tmp = parent_dir.join(format!("{}.tmp.{}", leaf, std::process::id()));
             {
                 use std::io::Write;
                 let mut f = fs::File::create(&tmp)
@@ -526,7 +531,7 @@ impl Repo {
             fs::rename(&tmp, &path)
                 .map_err(|e| format!("failed to rename ref {}: {}", branch, e))?;
             // 4. Sync parent directory so rename is durable.
-            if let Ok(dir_f) = fs::File::open(&refs_dir) {
+            if let Ok(dir_f) = fs::File::open(parent_dir) {
                 let _ = dir_f.sync_all();
             }
         }
@@ -574,15 +579,63 @@ fn write_meta_atomic(meta_path: &Path, cfg: &ProllyConfig) -> Result<(), String>
     Ok(())
 }
 
+fn read_refs_recursive(
+    dir: &Path,
+    prefix: &str,
+    out: &mut BTreeMap<String, ContentHash>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| format!("failed to list {:?}: {}", dir, e))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            let sub = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{}", prefix, name)
+            };
+            read_refs_recursive(&path, &sub, out)?;
+        } else if path.is_file() {
+            // Remove any stray temp ref left behind by a mid-write SIGKILL.
+            if name.contains(".tmp.") {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let full_branch = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{}", prefix, name)
+            };
+            let hex = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let hash = ContentHash::from_hex(hex.trim())?;
+            out.insert(full_branch, hash);
+        }
+    }
+    Ok(())
+}
+
 fn validate_branch_name(name: &str) -> Result<(), String> {
     if name.is_empty()
-        || name.contains('/')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("//")
         || name.contains("..")
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || name.contains(".tmp.")
     {
         return Err(format!("invalid branch name '{}'", name));
+    }
+    for seg in name.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg.starts_with('.')
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(format!("invalid branch name '{}'", name));
+        }
     }
     Ok(())
 }

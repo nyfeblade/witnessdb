@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
+use crate::engine::merge::{compute_epistemic_merge_edits, MergeConflict};
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::Clearance;
@@ -132,7 +133,9 @@ pub struct RelationalMergeReport {
     pub target_branch: String,
     pub merge_commit: ContentHash,
     pub rows_merged: usize,
+    pub epistemic_keys_merged: usize,
     pub outcomes: Vec<MergeOutcome>,
+    pub epistemic_conflicts: Vec<MergeConflict>,
 }
 
 /// Optimistic Concurrency Control (OCC) Transaction handle.
@@ -962,7 +965,10 @@ impl RelationalDB {
 
         for entry in &src_diff {
             let key = diff_key(entry);
-            if key.starts_with(b"rel/meta/") {
+            if key.starts_with(b"rel/meta/")
+                || key.starts_with(b"rel/ivm/def/")
+                || key.starts_with(b"rel/ivm/inv/")
+            {
                 if let Some(after) = diff_after(entry) {
                     edits.insert(key.to_vec(), Some(after.to_vec()));
                 }
@@ -1104,23 +1110,32 @@ impl RelationalDB {
             }
         }
 
+        // Atomically merge ALL epistemic assertions (`a/*`), canonical sources (`src/*`),
+        // BM25 tokens (`tok/*`, `doclen/*`), causal/conflict/source indexes (`idx/*`), and
+        // `meta/seq` into the EXACT SAME Prolly Tree batch and Commit!
+        let (epistemic_keys_merged, epistemic_conflicts) =
+            compute_epistemic_merge_edits(&lca_tree, &target_tree, &source_tree, &mut edits)?;
+
         let merged_tree = target_tree.apply_batch(&edits)?;
         let merge_commit = self.store.commit_merged_tree(
             &target,
             &merged_tree,
             source_head,
             "merge",
-            &format!("3-way relational merge '{}' -> '{}'", source_branch, target),
+            &format!("3-way unified merge '{}' -> '{}'", source_branch, target),
         )?;
         if target == self.store.current_branch() {
             self.catalogs = load_catalogs_from_store(&self.store, Some(&target))?;
+            self.restore_persisted_ivm()?;
         }
         Ok(RelationalMergeReport {
             source_branch: source_branch.to_string(),
             target_branch: target,
             merge_commit,
             rows_merged,
+            epistemic_keys_merged,
             outcomes,
+            epistemic_conflicts,
         })
     }
 }

@@ -11,10 +11,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::engine::crystallize::index_document_tokens;
 use crate::engine::resolver::{load_all_assertions, load_key_specs};
 use crate::hash::ContentHash;
 use crate::json::Json;
-use crate::model::{Assertion, MergePolicy, Status, Value};
+use crate::model::{Assertion, MergePolicy, SourceArtifact, Status, Value};
 use crate::storage::{DiffEntry, ProllyTree};
 
 #[derive(Clone, Debug)]
@@ -75,6 +76,23 @@ pub fn three_way_merge(
     target_tree: &ProllyTree,
     source_tree: &ProllyTree,
 ) -> Result<(ProllyTree, usize, Vec<MergeConflict>), String> {
+    let mut edits: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+    let (applied_keys, conflicts) =
+        compute_epistemic_merge_edits(lca_tree, target_tree, source_tree, &mut edits)?;
+    let merged_tree = target_tree.apply_batch(&edits)?;
+    Ok((merged_tree, applied_keys, conflicts))
+}
+
+/// Compute 3-way epistemic, source-artifact, BM25, causal/conflict index, and `meta/seq` merge
+/// edits into `edits` (ignoring `rel/*` relational keys so `RelationalDB::merge_branch` can
+/// atomically merge BOTH relational and epistemic state in ONE single Prolly Tree commit!).
+pub fn compute_epistemic_merge_edits(
+    lca_tree: &ProllyTree,
+    target_tree: &ProllyTree,
+    source_tree: &ProllyTree,
+    edits: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+) -> Result<(usize, Vec<MergeConflict>), String> {
+    let before_len = edits.len();
     let source_diff = lca_tree.diff(source_tree)?;
     let target_diff = lca_tree.diff(target_tree)?;
 
@@ -110,7 +128,6 @@ pub fn three_way_merge(
         }
     }
 
-    let mut edits: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
     let mut conflicts = Vec::new();
     let mut id_remap: HashMap<String, String> = HashMap::new();
 
@@ -132,15 +149,43 @@ pub fn three_way_merge(
         }
     }
 
-    // Apply all non-assertion keys from source_diff cleanly (sources, keyspecs, witnesses, tokens, etc.)
+    // Apply all non-assertion, non-relational keys from source_diff cleanly (sources, keyspecs,
+    // witnesses, BM25 tokens, doclens, watches, gaps, procedures, precedence, etc.)
     for entry in &source_diff {
         let key = diff_key(entry);
-        if key.starts_with(b"a/") || key.starts_with(b"meta/seq") {
+        if key.starts_with(b"rel/") || key.starts_with(b"a/") || key.starts_with(b"meta/seq") {
             continue;
+        }
+        // Immutable canonical source content check: identical hash merges cleanly, divergent hash aborts!
+        if key.starts_with(b"src/") {
+            if let (Some(sv), Some(tv)) = (
+                diff_after(entry),
+                target_tree.get(key)?,
+            ) {
+                if sv != tv.as_slice() {
+                    let src_s = SourceArtifact::from_json(&Json::parse(
+                        std::str::from_utf8(sv).map_err(|e| e.to_string())?,
+                    )?)?;
+                    let tgt_s = SourceArtifact::from_json(&Json::parse(
+                        std::str::from_utf8(&tv).map_err(|e| e.to_string())?,
+                    )?)?;
+                    if src_s.content_hash != tgt_s.content_hash {
+                        return Err(format!(
+                            "MERGE_ABORTED: source '{}' has conflicting immutable content hashes (target={}, source={})",
+                            src_s.id,
+                            tgt_s.content_hash.short(),
+                            src_s.content_hash.short()
+                        ));
+                    }
+                }
+            }
         }
         match entry {
             DiffEntry::Added { key, value } | DiffEntry::Modified { key, after: value, .. } => {
-                // If an index entry references a remapped ID, rewrite it cleanly
+                // Skip raw `tok/`/`doclen/` for remapped assertion IDs — re-indexed cleanly below!
+                if is_remapped_assertion_bm25_key(key, &id_remap) {
+                    continue;
+                }
                 if let Some(remapped_key) = remap_index_key(key, &id_remap) {
                     edits.insert(remapped_key, Some(value.clone()));
                 } else {
@@ -166,8 +211,45 @@ pub fn three_way_merge(
         };
         let s = std::str::from_utf8(after_bytes).map_err(|e| e.to_string())?;
         let mut src_a = Assertion::from_json(&Json::parse(s)?)?;
-        if let Some(new_id) = id_remap.get(&src_a.id) {
+        let was_remapped = if let Some(new_id) = id_remap.get(&src_a.id) {
             src_a.id = new_id.clone();
+            true
+        } else {
+            false
+        };
+        // Remap internal edge references if any referenced ID from source branch was remapped
+        for r in &mut src_a.derived_from {
+            if let Some(m) = id_remap.get(r) {
+                *r = m.clone();
+            }
+        }
+        for r in &mut src_a.conflicts_with {
+            if let Some(m) = id_remap.get(r) {
+                *r = m.clone();
+            }
+        }
+        for r in &mut src_a.replaces {
+            if let Some(m) = id_remap.get(r) {
+                *r = m.clone();
+            }
+        }
+        for r in &mut src_a.replaced_by {
+            if let Some(m) = id_remap.get(r) {
+                *r = m.clone();
+            }
+        }
+        if was_remapped {
+            index_document_tokens(
+                edits,
+                &format!("a:{}", src_a.id),
+                &format!(
+                    "{} {} {} {}",
+                    src_a.entity,
+                    src_a.attribute,
+                    src_a.claim,
+                    src_a.particulars.as_deref().unwrap_or("")
+                ),
+            );
         }
 
         // Check if target ALSO concurrently modified/added an InEffect assertion on the same (entity, attr)
@@ -211,8 +293,8 @@ pub fn three_way_merge(
                                 if !src_a.conflicts_with.contains(&t_updated.id) {
                                     src_a.conflicts_with.push(t_updated.id.clone());
                                 }
-                                put_assertion_with_indexes(&mut edits, &t_updated, &key_specs);
-                                put_assertion_with_indexes(&mut edits, &src_a, &key_specs);
+                                put_assertion_with_indexes(edits, &t_updated, &key_specs);
+                                put_assertion_with_indexes(edits, &src_a, &key_specs);
                                 edits.insert(
                                     format!("idx/conf/{}\0{}", t_updated.id, src_a.id).into_bytes(),
                                     Some(Vec::new()),
@@ -252,7 +334,7 @@ pub fn three_way_merge(
                                     "{} {} is {} (CRDT counter merge).",
                                     ea.0, ea.1, merged_row.value
                                 );
-                                put_assertion_with_indexes(&mut edits, &merged_row, &key_specs);
+                                put_assertion_with_indexes(edits, &merged_row, &key_specs);
                                 conflicts.push(MergeConflict {
                                     entity: ea.0.clone(),
                                     attribute: ea.1.clone(),
@@ -283,7 +365,7 @@ pub fn three_way_merge(
                                     "{} {} is {} (CRDT add-set merge).",
                                     ea.0, ea.1, merged_row.value
                                 );
-                                put_assertion_with_indexes(&mut edits, &merged_row, &key_specs);
+                                put_assertion_with_indexes(edits, &merged_row, &key_specs);
                                 conflicts.push(MergeConflict {
                                     entity: ea.0.clone(),
                                     attribute: ea.1.clone(),
@@ -310,8 +392,8 @@ pub fn three_way_merge(
                                 if !w.replaces.contains(&loser.id) {
                                     w.replaces.push(loser.id.clone());
                                 }
-                                put_assertion_with_indexes(&mut edits, &loser, &key_specs);
-                                put_assertion_with_indexes(&mut edits, &w, &key_specs);
+                                put_assertion_with_indexes(edits, &loser, &key_specs);
+                                put_assertion_with_indexes(edits, &w, &key_specs);
                                 edits.insert(
                                     format!("idx/repl_by/{}\0{}", loser.id, w.id).into_bytes(),
                                     Some(Vec::new()),
@@ -333,13 +415,15 @@ pub fn three_way_merge(
         }
 
         if !handled_collision {
-            put_assertion_with_indexes(&mut edits, &src_a, &key_specs);
+            put_assertion_with_indexes(edits, &src_a, &key_specs);
         }
     }
 
-    let applied_keys = edits.len();
-    let merged_tree = target_tree.apply_batch(&edits)?;
-    Ok((merged_tree, applied_keys, conflicts))
+    // Monotonic max-merge of `meta/seq` counters so future ID allocations never collide!
+    merge_seq_counters(target_tree, source_tree, edits)?;
+
+    let applied_keys = edits.len().saturating_sub(before_len);
+    Ok((applied_keys, conflicts))
 }
 
 pub fn put_assertion_with_indexes(
@@ -354,6 +438,12 @@ pub fn put_assertion_with_indexes(
         format!("idx/ea/{}\0{}\0{}", a.entity, a.attribute, a.id).into_bytes(),
         Some(Vec::new()),
     );
+    for src_id in &a.source_ids {
+        edits.insert(
+            format!("idx/src/{}\0{}", src_id, a.id).into_bytes(),
+            Some(Vec::new()),
+        );
+    }
     if let Some(ref ks_name) = a.key_spec {
         if let Some(ks) = key_specs.get(ks_name) {
             if let Some(tuple) = ks.compute_tuple(a) {
@@ -386,6 +476,64 @@ pub fn put_assertion_with_indexes(
             Some(Vec::new()),
         );
     }
+}
+
+fn merge_seq_counters(
+    target_tree: &ProllyTree,
+    source_tree: &ProllyTree,
+    edits: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+) -> Result<(), String> {
+    let mut merged: BTreeMap<String, i64> = BTreeMap::new();
+    let mut had_any = false;
+    for tree in [target_tree, source_tree] {
+        if let Some(bytes) = tree.get(b"meta/seq")? {
+            had_any = true;
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                if let Ok(j) = Json::parse(s) {
+                    if let Some(obj) = j.as_object() {
+                        for (k, v) in obj {
+                            let n = v.as_i64().unwrap_or(0);
+                            let entry = merged.entry(k.clone()).or_insert(0);
+                            if n > *entry {
+                                *entry = n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if had_any {
+        let mut obj = BTreeMap::new();
+        for (k, v) in merged {
+            obj.insert(k, Json::Int(v));
+        }
+        edits.insert(
+            b"meta/seq".to_vec(),
+            Some(Json::Object(obj).to_compact_string().into_bytes()),
+        );
+    }
+    Ok(())
+}
+
+fn is_remapped_assertion_bm25_key(key: &[u8], remap: &HashMap<String, String>) -> bool {
+    if remap.is_empty() {
+        return false;
+    }
+    let Ok(s) = std::str::from_utf8(key) else {
+        return false;
+    };
+    if let Some(doc_id) = s.strip_prefix("doclen/a:") {
+        return remap.contains_key(doc_id);
+    }
+    if let Some(rest) = s.strip_prefix("tok/") {
+        if let Some((_, doc)) = rest.split_once('\0') {
+            if let Some(aid) = doc.strip_prefix("a:") {
+                return remap.contains_key(aid);
+            }
+        }
+    }
+    false
 }
 
 fn diff_key(d: &DiffEntry) -> &[u8] {

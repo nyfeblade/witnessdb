@@ -9,11 +9,14 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
-use crate::engine::causal::{propagate_taint, TaintReport};
+use crate::crypto::{DecryptedPayload, ShredReceipt};
+use crate::engine::audit::{build_forensic_audit_certificate, ForensicAuditCertificate};
+use crate::engine::causal::{evaluate_watches, propagate_taint, TaintReport};
 use crate::engine::commit::{
     build_assertion, load_source, validate_maintainer_conflict, validate_maintainer_replacement,
-    validate_new_assertion, CommitError, ProposalInput,
+    validate_new_assertion_with_keystore, validate_reviewer_accept, CommitError, ProposalInput,
 };
 use crate::engine::crystallize::{index_document_tokens, search_bm25, SearchHit};
 use crate::engine::db::next_id;
@@ -21,16 +24,24 @@ use crate::engine::graph::{
     edges_for_node, walk_graph, EdgeKind, GraphEdge, GraphWalkOptions, GraphWalkResult,
 };
 use crate::engine::merge::put_assertion_with_indexes;
-use crate::engine::resolver::{load_assertion, load_key_specs, resolve, QueryContext, ResolutionResult};
+use crate::engine::resolver::{
+    load_all_assertions, load_assertion, load_key_specs, resolve, QueryContext, ResolutionResult,
+};
+use crate::engine::world::{
+    compute_world_health, plan_source_supersede_ripple, WorldHealthReport, WorldRippleReport,
+};
+use crate::enterprise::{AuditEntry, AuthPrincipal};
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::model::{
-    Assertion, Clearance, Confidentiality, ResolvedSourceRef, Role, SourceArtifact, SourceRef,
-    SourceType, Status, Value,
+    Assertion, Clearance, CommitLane, Confidentiality, Label, ResolvedSourceRef, Role,
+    SourceArtifact, SourceRef, SourceType, Status, TriState, Value, WatchSpec,
 };
 use crate::relational::{
-    ConcurrentRelationalDB, RelationalMergeReport, SessionState, VectorHit,
+    ConcurrentRelationalDB, GroupCommitHandle, MetricsSnapshot, OccError, RelationalDB,
+    RelationalMergeReport, SessionState, Transaction, VectorHit,
 };
+use crate::relational::ivm::IvmDeltaEvent;
 use crate::sql::{execute_sql, SqlError, SqlResultSet};
 use crate::storage::repo::now_ms;
 
@@ -235,9 +246,11 @@ impl WitnessHarness {
         );
         let mut index_text = format!("{} {} {}", id, name, resolved_url);
         if let Some(bytes) = raw_content {
-            if let Ok(t) = std::str::from_utf8(bytes) {
-                index_text.push(' ');
-                index_text.push_str(t);
+            if !bytes.starts_with(b"WDB_ENV1:") {
+                if let Ok(t) = std::str::from_utf8(bytes) {
+                    index_text.push(' ');
+                    index_text.push_str(t);
+                }
             }
         }
         index_document_tokens(&mut edits, &format!("src:{}", id), &index_text);
@@ -292,7 +305,20 @@ impl WitnessHarness {
             .store_mut()
             .branch_tree_checkpointed(&branch)
             .map_err(CommitError::Storage)?;
-        let status = validate_new_assertion(&tree, guard.store().repo().cas(), &input, role, tx_time_ms)?;
+        let ks = self
+            .db
+            .keystore()
+            .lock()
+            .map_err(|_| CommitError::Storage("keystore lock poisoned".into()))?;
+        let status = validate_new_assertion_with_keystore(
+            &tree,
+            guard.store().repo().cas(),
+            Some(&*ks),
+            &input,
+            role,
+            tx_time_ms,
+        )?;
+        drop(ks);
         let (id, seq_bytes) = next_id(&tree, "assert", "A").map_err(CommitError::Storage)?;
         let assertion = build_assertion(id.clone(), input, status, author.to_string(), tx_time_ms);
         let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
@@ -508,5 +534,445 @@ impl WitnessHarness {
         let mut guard = self.db.write()?;
         let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
         walk_graph(&tree, start_ids, opts)
+    }
+
+    // -------------------------------------------------------------------------
+    // Pillar 1 ("Git for Truth"): Lane 2 Governed Proposals & Multi-Agent Concurrency
+    // -------------------------------------------------------------------------
+
+    /// Bind this session to an enterprise IAM principal `(subject, Role, Clearance)`.
+    pub fn set_principal(&mut self, principal: AuthPrincipal) {
+        self.session.principal = principal.subject;
+        self.session.role = principal.role;
+        self.session.clearance = principal.clearance;
+    }
+
+    /// Safely propose a fact in **Lane 2 (`Status::Proposed`)** as a `Contributor` agent without
+    /// mutating canonical truth until a Reviewer accepts it.
+    pub fn propose_fact(
+        &self,
+        mut input: ProposalInput,
+        author: &str,
+    ) -> Result<Assertion, CommitError> {
+        input.lane = CommitLane::Lane2Governed;
+        let a = self.assert_fact(input, Role::Contributor, author)?;
+        self.db.audit_log().record(
+            author,
+            Role::Contributor,
+            &self.session.branch,
+            "propose_fact",
+            &format!("{} ({}.{})", a.id, a.entity, a.attribute),
+            "ok",
+        );
+        Ok(a)
+    }
+
+    /// List all pending Lane 2 proposals (`Status::Proposed`) on the active branch.
+    pub fn list_proposals(&self) -> Result<Vec<Assertion>, String> {
+        let mut guard = self.db.write()?;
+        let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
+        Ok(load_all_assertions(&tree)?
+            .into_iter()
+            .filter(|a| a.status == Status::Proposed && self.session.clearance.can_read(&a.confidentiality))
+            .collect())
+    }
+
+    /// Reviewer acceptance: promotes a Lane 2 proposal from `Proposed -> InEffect`!
+    pub fn accept_proposal(
+        &self,
+        assertion_id: &str,
+        hedged: bool,
+        role: Role,
+        reviewer: &str,
+    ) -> Result<Assertion, CommitError> {
+        let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        if guard.current_branch() != self.session.branch {
+            guard
+                .checkout(&self.session.branch)
+                .map_err(CommitError::Storage)?;
+        }
+        let branch = self.session.branch.clone();
+        let tree = guard
+            .store_mut()
+            .branch_tree_checkpointed(&branch)
+            .map_err(CommitError::Storage)?;
+        let mut a = load_assertion(&tree, assertion_id)
+            .map_err(CommitError::Storage)?
+            .ok_or_else(|| CommitError::NotFound(assertion_id.to_string()))?;
+        validate_reviewer_accept(&tree, &a, role, a.approval_id.as_deref(), now_ms())?;
+
+        a.status = Status::InEffect;
+        let today = "2026-12-28".to_string();
+        a.hedged = if hedged {
+            TriState::AttestedTrue {
+                by: reviewer.to_string(),
+                at: today,
+            }
+        } else {
+            TriState::AttestedFalse {
+                by: reviewer.to_string(),
+                at: today,
+            }
+        };
+
+        let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
+        let mut edits = BTreeMap::new();
+        put_assertion_with_indexes(&mut edits, &a, &key_specs);
+        let intermediate = tree.apply_batch(&edits).map_err(CommitError::Storage)?;
+        let mut w_edits = BTreeMap::new();
+        let _ = evaluate_watches(
+            &intermediate,
+            &a.entity,
+            &a.attribute,
+            &a.id,
+            &QueryContext::default(),
+            &mut w_edits,
+        )
+        .map_err(CommitError::Storage)?;
+        edits.extend(w_edits);
+
+        guard
+            .store_mut()
+            .commit_prolly_edits(
+                &edits,
+                reviewer,
+                role.as_str(),
+                &format!("accept proposal {}", a.id),
+            )
+            .map_err(CommitError::Storage)?;
+        self.db.audit_log().record(
+            reviewer,
+            role,
+            &branch,
+            "accept_proposal",
+            &a.id,
+            "ok",
+        );
+        Ok(a)
+    }
+
+    /// Reviewer rejection: transitions a Lane 2 proposal to `Rejected` and taints any dependents.
+    pub fn reject_proposal(
+        &self,
+        assertion_id: &str,
+        reason: &str,
+        role: Role,
+        reviewer: &str,
+    ) -> Result<Assertion, CommitError> {
+        if !matches!(role, Role::Reviewer | Role::Owner | Role::System) {
+            return Err(CommitError::RoleViolation {
+                role,
+                action: "reject proposal".to_string(),
+                detail: "only Reviewer/Owner/System may reject proposals".to_string(),
+            });
+        }
+        let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        if guard.current_branch() != self.session.branch {
+            guard
+                .checkout(&self.session.branch)
+                .map_err(CommitError::Storage)?;
+        }
+        let branch = self.session.branch.clone();
+        let tree = guard
+            .store_mut()
+            .branch_tree_checkpointed(&branch)
+            .map_err(CommitError::Storage)?;
+        let mut a = load_assertion(&tree, assertion_id)
+            .map_err(CommitError::Storage)?
+            .ok_or_else(|| CommitError::NotFound(assertion_id.to_string()))?;
+        a.status = Status::Rejected;
+        a.reject_reason = Some(reason.to_string());
+
+        let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
+        let mut edits = BTreeMap::new();
+        put_assertion_with_indexes(&mut edits, &a, &key_specs);
+        let _ = propagate_taint(&tree, &a.id, &format!("rejected: {}", reason), &mut edits)
+            .map_err(CommitError::Storage)?;
+
+        guard
+            .store_mut()
+            .commit_prolly_edits(
+                &edits,
+                reviewer,
+                role.as_str(),
+                &format!("reject proposal {} ({})", a.id, reason),
+            )
+            .map_err(CommitError::Storage)?;
+        self.db.audit_log().record(
+            reviewer,
+            role,
+            &branch,
+            "reject_proposal",
+            &format!("{}: {}", a.id, reason),
+            "ok",
+        );
+        Ok(a)
+    }
+
+    pub fn spawn_group_commit_writer(
+        &self,
+        max_batch_size: usize,
+        linger_us: u64,
+    ) -> GroupCommitHandle {
+        self.db.spawn_group_commit_writer(max_batch_size, linger_us)
+    }
+
+    pub fn commit_with_retry<F>(
+        &self,
+        max_retries: usize,
+        build_tx: F,
+    ) -> Result<Vec<IvmDeltaEvent>, OccError>
+    where
+        F: FnMut(&RelationalDB, &mut Transaction) -> Result<(), String>,
+    {
+        self.db
+            .commit_with_retry(&self.session.branch, max_retries, build_tx)
+    }
+
+    // -------------------------------------------------------------------------
+    // Pillar 2 (Live Self-Consistent World Model): Source Supersede Ripple & Health
+    // -------------------------------------------------------------------------
+
+    /// Register a standing epistemic `WatchSpec` on `(entity, attribute)` that fires whenever
+    /// truth transitions occur (e.g., `Yes -> Disputed` or premise taint during a source ripple).
+    pub fn add_watch(&self, entity: &str, attribute: &str, author: &str) -> Result<WatchSpec, String> {
+        let mut guard = self.db.write()?;
+        if guard.current_branch() != self.session.branch {
+            guard.checkout(&self.session.branch)?;
+        }
+        let branch = self.session.branch.clone();
+        let tree = guard.store_mut().branch_tree_checkpointed(&branch)?;
+        let (id, seq_bytes) = next_id(&tree, "watch", "W")?;
+        let spec = WatchSpec {
+            id: id.clone(),
+            entity: entity.to_string(),
+            attribute: attribute.to_string(),
+            last_verdict: None,
+            events_fired: 0,
+        };
+        let mut edits = BTreeMap::new();
+        edits.insert(b"meta/seq".to_vec(), Some(seq_bytes));
+        edits.insert(
+            format!("watch/{}", id).into_bytes(),
+            Some(spec.to_json().to_compact_string().into_bytes()),
+        );
+        guard.store_mut().commit_prolly_edits(
+            &edits,
+            author,
+            "System",
+            &format!("add watch {} on {}.{}", id, entity, attribute),
+        )?;
+        Ok(spec)
+    }
+
+    /// When a source changes (`old_source_id` -> `new_ref` with `new_body`), automatically
+    /// re-verify every grounded verbatim quote, taint broken assertions, ripple causal taint
+    /// transitively across `idx/dep/*`, evaluate standing watches, and return a `WorldRippleReport`!
+    pub fn supersede_source(
+        &self,
+        old_source_id: &str,
+        new_ref: &SourceRef,
+        new_name: &str,
+        new_url: Option<&str>,
+        new_source_type: Option<SourceType>,
+        new_body: &[u8],
+        confidentiality: Confidentiality,
+        role: Role,
+        author: &str,
+    ) -> Result<WorldRippleReport, CommitError> {
+        let mut guard = self.db.write().map_err(CommitError::Storage)?;
+        if guard.current_branch() != self.session.branch {
+            guard
+                .checkout(&self.session.branch)
+                .map_err(CommitError::Storage)?;
+        }
+        let branch = self.session.branch.clone();
+        let tree = guard
+            .store_mut()
+            .branch_tree_checkpointed(&branch)
+            .map_err(CommitError::Storage)?;
+        let cas = guard.store().repo().cas().clone();
+        let (edits, _new_src, report) = plan_source_supersede_ripple(
+            &tree,
+            &cas,
+            old_source_id,
+            new_ref,
+            new_name,
+            new_url,
+            new_source_type,
+            new_body,
+            confidentiality,
+            role,
+            author,
+        )?;
+        guard
+            .store_mut()
+            .commit_prolly_edits(
+                &edits,
+                author,
+                role.as_str(),
+                &format!("supersede source {} -> {}", old_source_id, report.new_source_id),
+            )
+            .map_err(CommitError::Storage)?;
+        self.db
+            .metrics()
+            .source_ripples
+            .fetch_add(1, Ordering::Relaxed);
+        self.db.audit_log().record(
+            author,
+            role,
+            &branch,
+            "supersede_source",
+            &format!(
+                "{} -> {} (invalidated={}, cascaded={})",
+                old_source_id,
+                report.new_source_id,
+                report.directly_invalidated.len(),
+                report.cascaded_stale.len()
+            ),
+            "ok",
+        );
+        Ok(report)
+    }
+
+    /// Snapshot live world-model health (active, pending Lane 2 proposals, disputed, tainted, stale, gaps).
+    pub fn world_health(&self, today: Option<&str>) -> Result<WorldHealthReport, String> {
+        let mut guard = self.db.write()?;
+        let tree = guard.store_mut().branch_tree_checkpointed(&self.session.branch)?;
+        compute_world_health(&tree, today.unwrap_or("2026-12-28"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Pillar 3 (Auditable AI System of Record): Forensic Audit & GDPR Crypto-Shredding
+    // -------------------------------------------------------------------------
+
+    /// Cryptographically verifiable Forensic Audit Certificate:
+    /// "What did the AI believe on Tuesday (`commit_prefix` or `as_of_tx_ms`, at `valid_date`),
+    /// and which exact verbatim CAS-verified quote backed it?"
+    pub fn audit_belief(
+        &self,
+        entity: &str,
+        attribute: &str,
+        commit_prefix: Option<&str>,
+        as_of_tx_ms: Option<u64>,
+        valid_date: Option<&str>,
+    ) -> Result<ForensicAuditCertificate, String> {
+        let mut guard = self.db.write()?;
+        let branch = self.session.branch.clone();
+        let _ = guard.store_mut().branch_tree_checkpointed(&branch)?;
+        let ks = self
+            .db
+            .keystore()
+            .lock()
+            .map_err(|_| "keystore lock poisoned")?;
+        let cert = build_forensic_audit_certificate(
+            guard.store().repo(),
+            &ks,
+            &branch,
+            commit_prefix,
+            as_of_tx_ms,
+            entity,
+            attribute,
+            valid_date,
+            &self.session.clearance,
+        )?;
+        self.db
+            .metrics()
+            .audit_queries
+            .fetch_add(1, Ordering::Relaxed);
+        self.db.audit_log().record(
+            &self.session.principal,
+            self.session.role,
+            &branch,
+            "audit_belief",
+            &format!("{}.{} commit={}", entity, attribute, cert.commit_hash.short()),
+            "ok",
+        );
+        Ok(cert)
+    }
+
+    /// Register a PII source blob encrypted under a per-subject GDPR envelope key (`SubjectKeyStore`).
+    /// The immutable Prolly Tree & CAS store only the authenticated ciphertext envelope (tagged
+    /// `Label::Private(subject)`), preserving Merkle audit integrity even after `shred_subject(subject)`!
+    pub fn register_encrypted_source(
+        &self,
+        source_ref: &SourceRef,
+        subject: &str,
+        name: &str,
+        url: Option<&str>,
+        source_type: Option<SourceType>,
+        plaintext_body: &[u8],
+        role: Role,
+        author: &str,
+    ) -> Result<SourceArtifact, CommitError> {
+        let envelope_bytes = {
+            let mut ks = self
+                .db
+                .keystore()
+                .lock()
+                .map_err(|_| CommitError::Storage("keystore lock poisoned".into()))?;
+            ks.encrypt_for_subject(subject, plaintext_body)
+                .map_err(CommitError::InvariantViolation)?
+                .to_bytes()
+        };
+        // Note: intentionally do NOT pass plaintext into BM25 postings so shredding leaves zero PII residue!
+        self.register_source(
+            source_ref,
+            name,
+            url,
+            source_type,
+            Some(&envelope_bytes),
+            Confidentiality::single(Label::Private(subject.to_string())),
+            role,
+            author,
+        )
+    }
+
+    /// Read and transparently decrypt a source artifact body (returns `DecryptedPayload::Redacted`
+    /// if its subject has been GDPR crypto-shredded!).
+    pub fn get_source_body_decrypted(&self, id: &str) -> Result<Option<DecryptedPayload>, String> {
+        let Some(raw) = self.get_source_body(id)? else {
+            return Ok(None);
+        };
+        let ks = self
+            .db
+            .keystore()
+            .lock()
+            .map_err(|_| "keystore lock poisoned")?;
+        Ok(Some(ks.decrypt_bytes(&raw)?))
+    }
+
+    /// GDPR Right-to-be-Forgotten: destroy `subject`'s 256-bit DEK in `O(1)` across all historical
+    /// snapshots and branches without invalidating a single Merkle Commit SHA-256 hash!
+    pub fn shred_subject(&self, subject: &str) -> Result<ShredReceipt, String> {
+        let receipt = {
+            let mut ks = self
+                .db
+                .keystore()
+                .lock()
+                .map_err(|_| "keystore lock poisoned")?;
+            ks.shred_subject(subject)?
+        };
+        self.db
+            .metrics()
+            .shred_events
+            .fetch_add(1, Ordering::Relaxed);
+        self.db.audit_log().record(
+            &self.session.principal,
+            self.session.role,
+            &self.session.branch,
+            "shred_subject",
+            &format!("{} (key_id={})", subject, receipt.key_id),
+            "ok",
+        );
+        Ok(receipt)
+    }
+
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.db.metrics().snapshot()
+    }
+
+    pub fn recent_audit_log(&self, limit: usize) -> Vec<AuditEntry> {
+        self.db.audit_log().recent(limit)
     }
 }

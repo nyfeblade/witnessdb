@@ -120,6 +120,9 @@ pub fn execute_sql(
     let stmts = parse_sql(sql).map_err(SqlError::syntax)?;
     let mut results = Vec::with_capacity(stmts.len());
     for stmt in stmts {
+        db.metrics()
+            .sql_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if session.tx_failed && !matches!(stmt, SqlStmt::Rollback) {
             return Err(SqlError {
                 code: "25P02",
@@ -506,12 +509,16 @@ fn exec_one(
                 columns: vec![
                     "merge_commit".into(),
                     "rows_merged".into(),
+                    "epistemic_keys_merged".into(),
                     "outcomes".into(),
+                    "epistemic_conflicts".into(),
                 ],
                 rows: vec![vec![
                     Some(rep.merge_commit.short()),
                     Some(rep.rows_merged.to_string()),
+                    Some(rep.epistemic_keys_merged.to_string()),
                     Some(format!("{:?}", rep.outcomes)),
+                    Some(format!("{:?}", rep.epistemic_conflicts)),
                 ]],
                 command_tag: "MERGE BRANCH".into(),
             })
@@ -777,6 +784,373 @@ fn exec_one(
                 ],
                 rows,
                 command_tag: format!("GRAPH WALK {}", n),
+            })
+        }
+        SqlStmt::RegisterSource {
+            source_ref,
+            name,
+            body,
+            encrypt_subject,
+        } => {
+            let sref = crate::model::SourceRef::parse(&source_ref).map_err(SqlError::syntax)?;
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            h.session_mut().principal = session.principal.clone();
+            h.session_mut().role = session.role;
+            let disp_name = name.unwrap_or_else(|| source_ref.clone());
+            let src = if let Some(subj) = encrypt_subject {
+                h.register_encrypted_source(
+                    &sref,
+                    &subj,
+                    &disp_name,
+                    None,
+                    None,
+                    body.as_bytes(),
+                    session.role,
+                    &session.principal,
+                )
+                .map_err(|e| SqlError::runtime(e.to_string()))?
+            } else {
+                h.register_source(
+                    &sref,
+                    &disp_name,
+                    None,
+                    None,
+                    Some(body.as_bytes()),
+                    Confidentiality::public(),
+                    session.role,
+                    &session.principal,
+                )
+                .map_err(|e| SqlError::runtime(e.to_string()))?
+            };
+            Ok(SqlResultSet {
+                columns: vec!["source_id".into(), "content_hash".into()],
+                rows: vec![vec![Some(src.id), Some(src.content_hash.short())]],
+                command_tag: "REGISTER SOURCE".into(),
+            })
+        }
+        SqlStmt::ProposeAssertion {
+            entity,
+            attribute,
+            value,
+            source_ref,
+            quote,
+            derived_from,
+            lane,
+        } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            h.session_mut().principal = session.principal.clone();
+            h.session_mut().role = session.role;
+            let mval = scalar_to_model_value(&value);
+            let commit_lane = match lane {
+                0 => crate::model::CommitLane::Lane0Axiomatic,
+                1 => crate::model::CommitLane::Lane1Autonomous,
+                _ => crate::model::CommitLane::Lane2Governed,
+            };
+            let grounding = match (&quote, lane) {
+                (Some(q), _) => crate::model::EvidenceGrounding::FullQuote {
+                    quote: q.clone(),
+                    source_line: "sql".into(),
+                },
+                (None, 0) => crate::model::EvidenceGrounding::Axiomatic {
+                    event_ref: source_ref.clone().unwrap_or_else(|| "sql:lane0".into()),
+                },
+                _ => crate::model::EvidenceGrounding::NoQuoteYet,
+            };
+            let prov = if lane == 0 {
+                crate::model::Provenance::Axiomatic
+            } else {
+                crate::model::Provenance::Recorded
+            };
+            let mut conf = Confidentiality::public();
+            if let Some(ref sid) = source_ref {
+                if let Ok(Some(src)) = h.get_source(sid) {
+                    conf = conf.join(&src.confidentiality);
+                }
+            }
+            if !derived_from.is_empty() {
+                if let Ok(mut guard) = db.write() {
+                    if let Ok(tree) = guard.store_mut().branch_tree_checkpointed(&session.branch) {
+                        for pid in &derived_from {
+                            if let Ok(Some(parent)) = crate::engine::resolver::load_assertion(&tree, pid) {
+                                conf = conf.join(&parent.confidentiality);
+                            }
+                        }
+                    }
+                }
+            }
+            let input = crate::engine::ProposalInput {
+                entity: entity.clone(),
+                attribute: attribute.clone(),
+                value: mval,
+                polarity: crate::model::Polarity::Positive,
+                claim: format!("{}.{} = {}", entity, attribute, format_scalar_plain(&value)),
+                particulars: None,
+                kind: "fact".into(),
+                provenance: prov,
+                grounding,
+                source_ids: source_ref.into_iter().collect(),
+                source_date: Some("2026-12-28".into()),
+                source_timestamp: None,
+                feature_version: None,
+                valid_window: crate::model::ValidWindow::default(),
+                properties: BTreeMap::new(),
+                key_spec: None,
+                derived_from,
+                confidentiality: conf,
+                lane: commit_lane,
+                hedged: crate::model::TriState::Unattested,
+                approval_id: None,
+            };
+            let a = if lane == 2 {
+                h.propose_fact(input, &session.principal)
+                    .map_err(|e| SqlError::runtime(e.to_string()))?
+            } else {
+                h.assert_fact(input, session.role, &session.principal)
+                    .map_err(|e| SqlError::runtime(e.to_string()))?
+            };
+            Ok(SqlResultSet {
+                columns: vec!["assertion_id".into(), "status".into(), "lane".into()],
+                rows: vec![vec![
+                    Some(a.id),
+                    Some(a.status.as_str().into()),
+                    Some(a.lane.as_str().into()),
+                ]],
+                command_tag: "PROPOSE".into(),
+            })
+        }
+        SqlStmt::ShowProposals => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            let props = h.list_proposals().map_err(SqlError::runtime)?;
+            let rows: Vec<Vec<Option<String>>> = props
+                .into_iter()
+                .map(|a| {
+                    vec![
+                        Some(a.id),
+                        Some(format!("{}.{}", a.entity, a.attribute)),
+                        Some(a.value.to_string()),
+                        Some(a.author),
+                        Some(a.source_ids.join(", ")),
+                    ]
+                })
+                .collect();
+            let n = rows.len();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "id".into(),
+                    "subject".into(),
+                    "value".into(),
+                    "author".into(),
+                    "source_ids".into(),
+                ],
+                rows,
+                command_tag: format!("SHOW PROPOSALS {}", n),
+            })
+        }
+        SqlStmt::AcceptProposal { id, hedged } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            let a = h
+                .accept_proposal(&id, hedged, session.role, &session.principal)
+                .map_err(|e| SqlError::runtime(e.to_string()))?;
+            Ok(SqlResultSet {
+                columns: vec!["assertion_id".into(), "status".into()],
+                rows: vec![vec![Some(a.id), Some(a.status.as_str().into())]],
+                command_tag: "ACCEPT PROPOSAL".into(),
+            })
+        }
+        SqlStmt::RejectProposal { id, reason } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            let a = h
+                .reject_proposal(&id, &reason, session.role, &session.principal)
+                .map_err(|e| SqlError::runtime(e.to_string()))?;
+            Ok(SqlResultSet {
+                columns: vec!["assertion_id".into(), "status".into()],
+                rows: vec![vec![Some(a.id), Some(a.status.as_str().into())]],
+                command_tag: "REJECT PROPOSAL".into(),
+            })
+        }
+        SqlStmt::SupersedeSource {
+            old_id,
+            new_ref,
+            body,
+        } => {
+            let sref = crate::model::SourceRef::parse(&new_ref).map_err(SqlError::syntax)?;
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            let rep = h
+                .supersede_source(
+                    &old_id,
+                    &sref,
+                    &new_ref,
+                    None,
+                    None,
+                    body.as_bytes(),
+                    Confidentiality::public(),
+                    session.role,
+                    &session.principal,
+                )
+                .map_err(|e| SqlError::runtime(e.to_string()))?;
+            let cascaded: Vec<String> = rep
+                .cascaded_stale
+                .iter()
+                .map(|c| format!("{}@hop{}", c.assertion_id, c.hop))
+                .collect();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "new_source_id".into(),
+                    "still_backed".into(),
+                    "directly_invalidated".into(),
+                    "cascaded_stale".into(),
+                    "watch_events".into(),
+                ],
+                rows: vec![vec![
+                    Some(rep.new_source_id),
+                    Some(rep.still_backed.join(", ")),
+                    Some(rep.directly_invalidated.join(", ")),
+                    Some(cascaded.join(", ")),
+                    Some(rep.watch_events.len().to_string()),
+                ]],
+                command_tag: "SUPERSEDE SOURCE".into(),
+            })
+        }
+        SqlStmt::WorldHealth { as_of_date } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            let rep = h
+                .world_health(as_of_date.as_deref())
+                .map_err(SqlError::runtime)?;
+            Ok(SqlResultSet {
+                columns: vec![
+                    "active".into(),
+                    "pending_proposals".into(),
+                    "disputed".into(),
+                    "premise_tainted".into(),
+                    "stale_recheck".into(),
+                    "open_gaps".into(),
+                ],
+                rows: vec![vec![
+                    Some(rep.active_in_effect.to_string()),
+                    Some(rep.pending_proposals.to_string()),
+                    Some(rep.disputed_assertions.join(", ")),
+                    Some(rep.premise_tainted_assertions.join(", ")),
+                    Some(rep.stale_recheck_assertions.join(", ")),
+                    Some(rep.open_gaps.to_string()),
+                ]],
+                command_tag: "WORLD HEALTH".into(),
+            })
+        }
+        SqlStmt::AuditBelief {
+            entity,
+            attribute,
+            as_of_commit,
+            valid_date,
+        } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            h.session_mut().principal = session.principal.clone();
+            h.session_mut().role = session.role;
+            let cert = h
+                .audit_belief(
+                    &entity,
+                    &attribute,
+                    as_of_commit.as_deref(),
+                    None,
+                    valid_date.as_deref(),
+                )
+                .map_err(SqlError::runtime)?;
+            let vals: Vec<String> = cert.values.iter().map(|v| v.to_string()).collect();
+            let quotes: Vec<String> = cert
+                .cited_evidence
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}:[{}]:{}",
+                        c.assertion_id,
+                        c.quote_verification.as_str(),
+                        c.quote.as_deref().unwrap_or("")
+                    )
+                })
+                .collect();
+            let srcs: Vec<String> = cert
+                .cited_evidence
+                .iter()
+                .flat_map(|c| c.source_refs.iter().map(|s| format!("{}#{}", s.id, s.content_hash.short())))
+                .collect();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "verdict".into(),
+                    "values".into(),
+                    "commit_hash".into(),
+                    "tree_root".into(),
+                    "sources".into(),
+                    "verified_quotes".into(),
+                    "certificate_hash".into(),
+                ],
+                rows: vec![vec![
+                    Some(cert.verdict.as_str().into()),
+                    Some(vals.join(" | ")),
+                    Some(cert.commit_hash.short()),
+                    Some(cert.tree_root.short()),
+                    Some(srcs.join(", ")),
+                    Some(quotes.join(" | ")),
+                    Some(cert.certificate_hash.to_hex()),
+                ]],
+                command_tag: "AUDIT BELIEF".into(),
+            })
+        }
+        SqlStmt::ShredSubject { subject } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().principal = session.principal.clone();
+            h.session_mut().role = session.role;
+            let r = h.shred_subject(&subject).map_err(SqlError::runtime)?;
+            Ok(SqlResultSet {
+                columns: vec!["subject".into(), "key_id".into(), "was_present".into()],
+                rows: vec![vec![
+                    Some(r.subject),
+                    Some(r.key_id),
+                    Some(r.was_present.to_string()),
+                ]],
+                command_tag: "SHRED SUBJECT".into(),
+            })
+        }
+        SqlStmt::ShowMetrics => {
+            let m = db.metrics().snapshot();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "sql_queries".into(),
+                    "occ_commits".into(),
+                    "occ_conflicts".into(),
+                    "occ_retries".into(),
+                    "group_batches".into(),
+                    "group_ops".into(),
+                    "source_ripples".into(),
+                    "audit_queries".into(),
+                    "shred_events".into(),
+                ],
+                rows: vec![vec![
+                    Some(m.sql_queries.to_string()),
+                    Some(m.occ_commits.to_string()),
+                    Some(m.occ_conflicts.to_string()),
+                    Some(m.occ_retries.to_string()),
+                    Some(m.group_batches.to_string()),
+                    Some(m.group_ops.to_string()),
+                    Some(m.source_ripples.to_string()),
+                    Some(m.audit_queries.to_string()),
+                    Some(m.shred_events.to_string()),
+                ]],
+                command_tag: "SHOW METRICS".into(),
             })
         }
     }
@@ -1768,5 +2142,21 @@ fn format_f64_clean(f: f64) -> String {
         format!("{}", f.round() as i64)
     } else {
         format!("{:.4}", f)
+    }
+}
+
+fn scalar_to_model_value(s: &Scalar) -> crate::model::Value {
+    match s {
+        Scalar::Null => crate::model::Value::Null,
+        Scalar::Bool(b) => crate::model::Value::Bool(*b),
+        Scalar::Int64(n) | Scalar::Timestamp(n) => crate::model::Value::Int(*n),
+        Scalar::Float64(f) => crate::model::Value::Float(*f),
+        Scalar::Text(t) => crate::model::Value::Str(t.clone()),
+        Scalar::Bytes(b) => crate::model::Value::Str(format_scalar_plain(&Scalar::Bytes(b.clone()))),
+        Scalar::Vector(v) => crate::model::Value::List(
+            v.iter()
+                .map(|&x| crate::model::Value::Float(x as f64))
+                .collect(),
+        ),
     }
 }

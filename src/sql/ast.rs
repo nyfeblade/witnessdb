@@ -94,6 +94,53 @@ pub enum SqlStmt {
         max_hops: usize,
         max_nodes: usize,
     },
+    /// Pillar 1 ("Git for Truth"): register canonical `SourceRef` artifact + BM25 index.
+    RegisterSource {
+        source_ref: String,
+        name: Option<String>,
+        body: String,
+        encrypt_subject: Option<String>,
+    },
+    /// Pillar 1 ("Git for Truth"): commit or propose (Lane 2) an epistemic assertion.
+    ProposeAssertion {
+        entity: String,
+        attribute: String,
+        value: Scalar,
+        source_ref: Option<String>,
+        quote: Option<String>,
+        derived_from: Vec<String>,
+        lane: u8,
+    },
+    ShowProposals,
+    AcceptProposal {
+        id: String,
+        hedged: bool,
+    },
+    RejectProposal {
+        id: String,
+        reason: String,
+    },
+    /// Pillar 2 (Live Self-Consistent World Model): supersede source & ripple causal taint!
+    SupersedeSource {
+        old_id: String,
+        new_ref: String,
+        body: String,
+    },
+    WorldHealth {
+        as_of_date: Option<String>,
+    },
+    /// Pillar 3 (Auditable AI System of Record): cryptographic Forensic Audit Certificate!
+    AuditBelief {
+        entity: String,
+        attribute: String,
+        as_of_commit: Option<String>,
+        valid_date: Option<String>,
+    },
+    /// Pillar 3 (GDPR): per-subject envelope crypto-shredding!
+    ShredSubject {
+        subject: String,
+    },
+    ShowMetrics,
 }
 
 #[derive(Clone, Debug)]

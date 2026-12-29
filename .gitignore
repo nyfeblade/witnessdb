@@ -4,3 +4,5 @@
 .DS_Store
 *.witnessdb/
 *.db/
+__pycache__/
+*.pyc

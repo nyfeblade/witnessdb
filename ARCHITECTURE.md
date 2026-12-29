@@ -60,12 +60,14 @@ Everything in WitnessDB reduces to three orthogonal building blocks:
 │   ├── seg-NNNNNN.pack  # 128 MiB crash-safe append-only CAS frames ("WDB1" + len + SHA-256 + payload)
 │   └── seg-NNNNNN.idx   # SHA-256-verified sealed segment index sidecar ("WIDX", sub-25ms cold reopen)
 ├── wal/
-│   └── <branch>.wal     # Self-verifying binary WAL ("WWAL" + SHA-256 per tx batch, torn-tail truncation)
+│   └── <branch>.wal     # Self-verifying binary WAL ("WWAL" + SHA-256 per tx batch; supports slash paths)
 ├── refs/
 │   └── heads/
-│       └── <branch>     # 64-char hex Commit hash (atomic tmp+fsync+rename; O(1) branch fork)
+│       └── <branch>     # 64-char hex Commit hash (hierarchical `/` branches like `agent/task-1`)
 ├── HEAD                 # Current active branch name
-└── meta.json            # Format version & DB config
+├── meta.json            # Format version, random 128-bit SipHash seed, & ProllyConfig
+├── keystore.json        # Un-Merkle'd GDPR per-subject DEKs (excluded from PITR backups by default)
+└── audit.jsonl          # Structured append-only enterprise security & query audit log
 ```
 
 ## 3. Unified Prolly Keyspace
@@ -80,6 +82,7 @@ All state for a single branch commit lives in one Prolly Tree keyed by structure
 | `idx/conf/<id_a>\0<id_b>` | Symmetric conflict adjacency (stored in both directions) |
 | `idx/repl_by/<old_id>\0<new_id>` | Forward supersession edge |
 | `idx/dep/<upstream_id>\0<downstream_id>` | Reverse causal lineage index for TMS propagation |
+| `idx/src/<source_id>\0<assertion_id>` | Reverse source-to-assertion index for `SUPERSEDE SOURCE` live ripple |
 | `src/<source_id>` | `SourceArtifact` metadata + CAS blob hash |
 | `prec/<rule_id>` | Scoped non-transitive `PrecedenceRule` |
 | `comp/<witness_id>` | Scoped `CompletenessWitness` |
@@ -133,3 +136,24 @@ v3 makes WitnessDB directly consumable by existing SQL applications, drivers, an
    - Speaks real Postgres Frontend/Backend Protocol v3.0 (Simple `'Q'` and Extended `'P'/'B'/'D'/'E'/'C'/'S'` with `$1..$N` binding, SQLSTATE errors, multi-thread `ConcurrentRelationalDB` with per-connection `SessionState` isolating branch, schema-version pins, clearance, and active OCC transaction).
 6. **Deterministic Simulation Testing & Multi-Thread Concurrency Verification (`tests/v3_dst_simulator.rs`):**
    - 40-seed fault-injection simulator interleaving ledger transfers, branch forks/merges, schema evolutions, online GC, and torn WAL/pack/corrupt-`.idx` faults—plus 8-worker + 2-reader real multi-thread OCC stress testing verifying strict serializable conservation.
+
+---
+
+## 6. WitnessDB v4: Three Strategic Pillars & Enterprise Architecture
+
+### Pillar 1: "Git for Truth" (Agent Memory Layer)
+- **Hierarchical Slash Branches (`src/storage/repo.rs`, `src/sql/parser.rs`):** Full support for `/` branch paths (e.g. `agent/hotl-run-1`, `team/eval-7`) with Git-style file/directory prefix collision prevention (`agent` vs `agent/hotl-run-1`), recursive `refs/heads/**` loading, and parent-dir fsync durability.
+- **100% Atomic Full-Keyspace 3-Way Merge (`src/relational/engine.rs`, `src/engine/merge.rs`):** `RelationalDB::merge_branch` merges BOTH relational state (`rel/meta/*`, `rel/row/*`, `rel/idx/*`, `rel/vec/*`, `rel/ivm/*`) AND epistemic state (`a/*`, `src/*` with immutable content-hash validation, `idx/*`, BM25 `tok/*`/`doclen/*` re-indexed on remapped IDs, internal edge remapping on ID collision, and max-merged `meta/seq`) in **one single atomic Prolly Tree commit**, then refreshes catalogs and DBSP standing views.
+- **Lane 2 Governed Proposals & Multi-Agent Write Coalescing (`src/unified.rs`, `src/relational/concurrent.rs`):** Agents fork branches safely, propose facts in Lane 2 (`Status::Proposed`), and await Reviewer acceptance (`ACCEPT PROPOSAL` / `REJECT PROPOSAL`). Under 10+ concurrent agent writers, `GroupCommitHandle` (`spawn_group_commit_writer`) batches queued write operations into single atomic WAL commits with per-op fault-isolation fallback, paired with bounded jittered OCC retry (`commit_with_retry`) to eliminate `SQLSTATE 40001` retry storms.
+
+### Pillar 2: Live Self-Consistent World Model (`src/engine/world.rs`)
+- **Reverse Source Index (`idx/src/<source_id>\0<assertion_id>`):** Maintained automatically on assertion writes and unified merges.
+- **Live Source Supersession Ripple (`SUPERSEDE SOURCE` / `supersede_source`):** When an upstream source changes (a commit lands, an ADR updates, a benchmark shifts), `plan_source_supersede_ripple` stores the new versioned `SourceArtifact`, locates every active citing assertion via `idx/src/*`, re-verifies each verbatim quote against the updated source body, re-points intact assertions (`still_backed`), marks broken assertions `premise_tainted` (`directly_invalidated`), cascades transitive taint across `idx/dep/*` with hop depth (`cascaded_stale`), and evaluates standing `WatchSpec` triggers—all inside one atomic commit.
+- **Live World Health Telemetry (`WORLD HEALTH` / `world_health`):** Reports active beliefs, pending Lane 2 proposals, disputed pairs, premise-tainted beliefs, stale recheck-due beliefs, and open knowledge gaps.
+
+### Pillar 3: Auditable AI System of Record (`src/crypto.rs`, `src/engine/audit.rs`, `src/enterprise.rs`, `src/backup.rs`, `sdks/`)
+- **Cryptographic Forensic Audit Certificates (`AUDIT BELIEF` / `audit_belief`):** Answers *"what did the AI believe on Tuesday, and which exact quote backed it?"* by resolving `(entity, attribute)` at any historical commit prefix or wall-clock `as_of_tx_ms` timestamp and bi-temporal `valid_date`, re-verifying every cited quote byte-for-byte against content-addressed CAS blobs (or marking `RedactedGdprShredded`), and sealing the canonical JSON body with a tamper-evident SHA-256 `certificate_hash` (`verify_seal()`).
+- **GDPR Right-to-be-Forgotten Crypto-Shredding (`src/crypto.rs`):** Pure-Rust RFC 2104 HMAC-SHA256 + SHA-256 CTR authenticated envelope encryption (`WDB_ENV1:...`) keyed by per-subject 256-bit DEKs stored in un-Merkle'd `keystore.json` (excluded from PITR backups and `.wdb` exports by default; plaintext omitted from BM25 postings). Calling `shred_subject(subject)` destroys the DEK in `O(1)` across all historical snapshots and branches while preserving 100% of historical Prolly Merkle Commit SHA-256 hashes.
+- **Enterprise IAM, Audit Log & Metrics (`src/enterprise.rs`, `src/pgwire.rs`):** Default-deny `ClaimMapper` maps OIDC/IAM claims or PostgreSQL startup `options` (`role=...;teams=...;private=...;secret=true`) into `(Role, Clearance)` enforced on every SQL/epistemic read and write. Structured append-only `audit.jsonl` + lock-free `EngineMetrics` (`SHOW METRICS`).
+- **Incremental PITR Backup Mirror & Portable `.wdb` Archives (`src/backup.rs`):** `witness backup` performs incremental S3-layout mirrors (skipping unchanged sealed `seg-*.pack`/`.idx`, excluding `keystore.json` by default, writing PITR manifests); `witness restore` verifies every branch with `ProllyTree::verify_integrity()`; `witness export-wdb` / `import-wdb` package/unpack single-file SHA-256-sealed `"WDBZ"` archives for SQLite-like portability.
+- **Zero-Dependency Client SDKs (`sdks/python/witnessdb.py`, `sdks/typescript/witnessdb.ts`):** Pure stdlib Python and Node/TypeScript clients speaking PostgreSQL v3.0 wire protocol directly against `witness serve --pg` with ergonomic helpers for all three pillars.

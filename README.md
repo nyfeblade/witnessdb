@@ -6,6 +6,22 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full systems specification.
 
 ---
 
+## Three Strategic Pillars (v4)
+
+1. **"Git for Truth" (Agent Memory Layer):**
+   - **Hierarchical Slash Branches & 100% Atomic Full-Keyspace 3-Way Merges (`src/storage/repo.rs`, `src/relational/engine.rs`, `src/engine/merge.rs`):** Supports `/` branch names (`agent/hotl-run-1`, `team/eval-7`) with Git-style prefix-collision guards. `MERGE BRANCH` merges **both** relational rows/schemas/indexes/vectors/DBSP views (`rel/*`) **and** epistemic assertions/sources/causal edges/BM25 postings (`a/*`, `src/*`, `idx/*`, `tok/*`, `meta/seq`) atomically in a single Prolly Tree commit.
+   - **Lane 2 Governed Proposals & Multi-Agent Write Coalescing (`src/unified.rs`, `src/relational/concurrent.rs`):** Agents safely branch memory, propose facts in Lane 2 (`PROPOSE ... LANE 2`), and await Reviewer acceptance (`SHOW PROPOSALS`, `ACCEPT PROPOSAL`, `REJECT PROPOSAL`). Under heavy concurrent agent fleets (10–16+ writers), `GroupCommitHandle` (`spawn_group_commit_writer`) coalesces concurrent writes into single atomic WAL batches with per-op fault isolation, paired with bounded jittered OCC retries (`commit_with_retry`).
+2. **Live Self-Consistent World Model (`src/engine/world.rs`):**
+   - **Source-Change Causal Ripple (`SUPERSEDE SOURCE` / `supersede_source`):** Reverse source index (`idx/src/*`) finds every active assertion citing an updated source, re-verifies verbatim quotes against the new body, marks broken assertions `premise_tainted`, cascades transitive taint across `idx/dep/*` with hop depth, and triggers standing `WatchSpec` rules atomically.
+   - **Live World Health (`WORLD HEALTH` / `world_health`):** Reports active beliefs, pending proposals, disputed conflicts, premise-tainted beliefs, stale recheck-due beliefs, and open knowledge gaps.
+3. **Auditable AI System of Record (`src/crypto.rs`, `src/engine/audit.rs`, `src/enterprise.rs`, `src/backup.rs`, `sdks/`):**
+   - **Cryptographic Forensic Audit Certificates (`AUDIT BELIEF ... AS OF COMMIT ... AT VALID ...`):** Answers *"what did the AI believe on Tuesday, and which exact quote backed it?"* with live byte-level CAS quote re-verification and a tamper-evident SHA-256 `certificate_hash` (`verify_seal()`).
+   - **GDPR Right-to-be-Forgotten Crypto-Shredding (`REGISTER SOURCE ... ENCRYPT SUBJECT`, `SHRED SUBJECT`):** Pure-Rust RFC 2104 HMAC-SHA256 + SHA-256 CTR per-subject envelope encryption (`WDB_ENV1:...`) backed by un-Merkle'd `keystore.json` (excluded from backups by default; omitted from BM25 postings). Shredding destroys a subject's 256-bit DEK in `O(1)` across all historical snapshots while preserving 100% of historical Merkle Commit hashes.
+   - **Enterprise IAM, Audit Log, Metrics, PITR Backups & Portable `.wdb`:** Default-deny `ClaimMapper` (`role`, `teams`, `private`, `secret` over Postgres startup options), structured `audit.jsonl`, lock-free `EngineMetrics` (`SHOW METRICS`), incremental S3-layout PITR mirrors (`witness backup` / `restore`), and single-file SHA-256-sealed `.wdb` archives (`witness export-wdb` / `import-wdb`).
+   - **Zero-Dependency Client SDKs:** Pure stdlib Python ([sdks/python/witnessdb.py](./sdks/python/witnessdb.py)) and Node/TypeScript ([sdks/typescript/witnessdb.ts](./sdks/typescript/witnessdb.ts)) clients over `witness serve --pg`.
+
+---
+
 ## Core Capabilities (v3 SQL + PgWire + v2 General-Purpose Engine + v1 Epistemic Kernel)
 
 - **PostgreSQL v3.0 Wire Protocol TCP Server & Full SQL Engine (`src/pgwire.rs`, `src/sql/`):**
@@ -50,12 +66,18 @@ Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at
 # Build release binary (zero external crates, compiles offline)
 cargo build --release
 
-# Run all 45 unit, integration, pgwire TCP, unified harness, CanonBench, Prolly & DBSP fuzz,
-# adversarial DoS/lens-law, 27-cycle OS SIGKILL crash, 40-seed DST, and 8-thread OCC tests
+# Run all 51 unit, integration, pgwire TCP, unified harness, v4 pillars/enterprise, CanonBench,
+# Prolly & DBSP fuzz, adversarial DoS/lens-law, 27-cycle OS SIGKILL crash, 40-seed DST, and OCC tests
 cargo test --release
 
-# Launch the PostgreSQL v3.0 wire protocol TCP server (connect with psql or any Postgres driver)
+# Launch the PostgreSQL v3.0 wire protocol TCP server (connect with psql, Python/TS SDK, or any Postgres driver)
 cargo run --release -- --db ./my.witnessdb serve --pg 127.0.0.1:5432
+
+# Incremental S3-layout PITR backup / verified restore, and single-file SHA-256-sealed .wdb portability
+cargo run --release -- --db ./my.witnessdb backup ./backup-mirror
+cargo run --release -- restore ./backup-mirror ./restored.witnessdb
+cargo run --release -- --db ./my.witnessdb export-wdb ./snapshot.wdb
+cargo run --release -- import-wdb ./snapshot.wdb ./imported.witnessdb
 
 # Run one-shot SQL or start the interactive SQL REPL
 cargo run --release -- --db ./my.witnessdb sql "SELECT version();"
@@ -78,6 +100,27 @@ cargo run --release -- demo
 cargo run --release -- bench
 cargo run --release -- --db ./my.witnessdb repl
 cargo run --release -- --db ./my.witnessdb mcp
+```
+
+## Example Python SDK Session (`sdks/python/witnessdb.py`)
+
+```python
+from witnessdb import SourceRef, WitnessClient
+
+with WitnessClient(host="127.0.0.1", port=5432, user="alice", role="reviewer", teams=["eng"]) as db:
+    db.branch_fork("agent/hotl-run-1", from_branch="main")
+    db.branch_use("agent/hotl-run-1")
+    src = SourceRef.adr("refund-policy-v1")
+    db.register_source(src, body="Customers receive a 30-day full refund.")
+    prop = db.propose("policy", "refund_days", 30, source_ref=src, quote="30-day full refund", lane=2)
+    db.branch_use("main")
+    db.branch_merge("agent/hotl-run-1", into="main")
+    db.accept_proposal(prop.dicts()[0]["assertion_id"])
+
+    # Live causal ripple when source changes + Forensic Audit Certificate
+    db.supersede_source(src, SourceRef.adr("refund-policy-v2"), body="Customers receive a 14-day refund.")
+    print(db.world_health())
+    print(db.audit_belief("policy", "refund_days"))
 ```
 
 ## Example WQL Session

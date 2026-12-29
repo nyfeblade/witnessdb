@@ -17,6 +17,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::thread;
 
+use crate::enterprise::ClaimMapper;
 use crate::relational::{ConcurrentRelationalDB, SessionState};
 use crate::sql::exec::{execute_sql, SqlError, SqlResultSet};
 
@@ -84,7 +85,8 @@ fn handle_connection(stream: TcpStream, db: ConcurrentRelationalDB) -> Result<()
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut writer = BufWriter::new(stream);
 
-    // 1. Startup handshake (handling optional SSLRequest first)
+    // 1. Startup handshake (handling optional SSLRequest first) + IAM claim mapping
+    let mut startup_params: Vec<(String, String)> = Vec::new();
     loop {
         let mut len_buf = [0u8; 4];
         if reader.read_exact(&mut len_buf).is_err() {
@@ -107,8 +109,28 @@ fn handle_connection(stream: TcpStream, db: ConcurrentRelationalDB) -> Result<()
         if code != PG_PROTOCOL_V3 {
             return Err(format!("unsupported protocol code {}", code));
         }
+        // Parse null-terminated key/value startup parameter pairs (user, database, options, ...)
+        let mut pos = 4usize;
+        while pos < payload.len() && payload[pos] != 0 {
+            let (k, next_p) = cstr_at(&payload, pos);
+            let (v, next_p2) = cstr_at(&payload, next_p);
+            if !k.is_empty() {
+                startup_params.push((k, v));
+            }
+            pos = next_p2;
+        }
         break;
     }
+
+    let principal = ClaimMapper::default().map_pg_startup(&startup_params);
+    db.audit_log().record(
+        &principal.subject,
+        principal.role,
+        "main",
+        "pgwire_connect",
+        &format!("clearance={:?}", principal.clearance),
+        "ok",
+    );
 
     // Send AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery
     write_msg(&mut writer, b'R', &0i32.to_be_bytes())?;
@@ -133,7 +155,12 @@ fn handle_connection(stream: TcpStream, db: ConcurrentRelationalDB) -> Result<()
     write_ready(&mut writer, b'I')?;
     writer.flush().map_err(|e| e.to_string())?;
 
-    let mut session = SessionState::default();
+    let mut session = SessionState {
+        principal: principal.subject,
+        role: principal.role,
+        clearance: principal.clearance,
+        ..SessionState::default()
+    };
     let mut prepared: HashMap<String, String> = HashMap::new();
     let mut portals: HashMap<String, String> = HashMap::new();
 
@@ -383,14 +410,23 @@ pub struct PgWireClient {
 
 impl PgWireClient {
     pub fn connect(addr: SocketAddr) -> Result<Self, String> {
+        Self::connect_with_params(addr, &[("user", "witness"), ("database", "witnessdb")])
+    }
+
+    pub fn connect_with_params(addr: SocketAddr, params: &[(&str, &str)]) -> Result<Self, String> {
         let stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
         let mut writer = BufWriter::new(stream);
 
-        // Send StartupMessage v3.0 (`user=witness`, `database=witnessdb`)
         let mut body = Vec::new();
         body.extend_from_slice(&PG_PROTOCOL_V3.to_be_bytes());
-        body.extend_from_slice(b"user\0witness\0database\0witnessdb\0\0");
+        for (k, v) in params {
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
         let len = (body.len() + 4) as u32;
         writer.write_all(&len.to_be_bytes()).map_err(|e| e.to_string())?;
         writer.write_all(&body).map_err(|e| e.to_string())?;
