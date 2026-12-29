@@ -230,6 +230,44 @@ export class WitnessClient {
     return (await this.query(q))[0];
   }
 
+  async diffBranch(base: string, head: string): Promise<RowDict[]> {
+    return resultDicts((await this.query(`DIFF BRANCH ${sqlQuote(base)} WITH ${sqlQuote(head)}`))[0]);
+  }
+
+  async showBranches(): Promise<RowDict[]> {
+    return resultDicts((await this.query("SHOW BRANCHES"))[0]);
+  }
+
+  async showTables(): Promise<RowDict[]> {
+    return resultDicts((await this.query("SHOW TABLES"))[0]);
+  }
+
+  async showViews(): Promise<RowDict[]> {
+    return resultDicts((await this.query("SHOW VIEWS"))[0]);
+  }
+
+  async showAssertions(): Promise<RowDict[]> {
+    return resultDicts((await this.query("SHOW ASSERTIONS"))[0]);
+  }
+
+  async showSources(): Promise<RowDict[]> {
+    return resultDicts((await this.query("SHOW SOURCES"))[0]);
+  }
+
+  async showLog(limit = 50): Promise<RowDict[]> {
+    return resultDicts((await this.query(`SHOW LOG LIMIT ${limit}`))[0]);
+  }
+
+  async resolveRecheck(
+    id: string,
+    verdict: "still_backed" | "refuted" | "disputed",
+    reason: string
+  ): Promise<RowDict> {
+    return resultDicts(
+      (await this.query(`RESOLVE RECHECK ${sqlQuote(id)} AS ${verdict} REASON ${sqlQuote(reason)}`))[0]
+    )[0];
+  }
+
   async registerSource(
     sourceRef: string,
     body: string,
@@ -247,14 +285,27 @@ export class WitnessClient {
     entity: string,
     attribute: string,
     value: string | number | boolean | null,
-    opts?: { sourceRef?: string; quote?: string; derivedFrom?: string[]; lane?: 0 | 1 | 2 }
+    opts?: {
+      claim?: string;
+      sourceRef?: string;
+      quote?: string;
+      derivedFrom?: string[];
+      lane?: 0 | 1 | 2;
+    }
   ): Promise<QueryResult> {
     let q = `PROPOSE ${sqlQuote(entity)} ${sqlQuote(attribute)} = ${sqlLit(value)}`;
+    if (opts?.claim) q += ` CLAIM ${sqlQuote(opts.claim)}`;
     if (opts?.sourceRef) q += ` SOURCE ${sqlQuote(opts.sourceRef)}`;
     if (opts?.quote) q += ` QUOTE ${sqlQuote(opts.quote)}`;
     for (const dep of opts?.derivedFrom ?? []) q += ` DERIVED_FROM ${sqlQuote(dep)}`;
     q += ` LANE ${opts?.lane ?? 2}`;
     return (await this.query(q))[0];
+  }
+
+  async replaceAssertion(oldId: string, newId: string): Promise<RowDict> {
+    return resultDicts(
+      (await this.query(`REPLACE ASSERTION ${sqlQuote(oldId)} WITH ${sqlQuote(newId)}`))[0]
+    )[0];
   }
 
   async showProposals(): Promise<RowDict[]> {

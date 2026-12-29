@@ -160,6 +160,17 @@ impl Parser {
                     Ok(SqlStmt::ShowViews)
                 } else if self.eat_kw("PROPOSALS") {
                     Ok(SqlStmt::ShowProposals)
+                } else if self.eat_kw("ASSERTIONS") || self.eat_kw("BELIEFS") {
+                    Ok(SqlStmt::ShowAssertions)
+                } else if self.eat_kw("SOURCES") {
+                    Ok(SqlStmt::ShowSources)
+                } else if self.eat_kw("LOG") || self.eat_kw("HISTORY") {
+                    let limit = if self.eat_kw("LIMIT") {
+                        self.parse_i64()?.clamp(1, 500) as usize
+                    } else {
+                        50
+                    };
+                    Ok(SqlStmt::ShowLog { limit })
                 } else if self.eat_kw("METRICS") {
                     Ok(SqlStmt::ShowMetrics)
                 } else {
@@ -294,12 +305,15 @@ impl Parser {
                 let (entity, attribute) = self.parse_entity_attr()?;
                 self.expect_tok(SqlTok::Eq)?;
                 let value = self.parse_scalar_literal()?;
+                let mut claim = None;
                 let mut source_ref = None;
                 let mut quote = None;
                 let mut derived_from = Vec::new();
                 let mut lane = 2u8;
                 loop {
-                    if self.eat_kw("SOURCE") {
+                    if self.eat_kw("CLAIM") {
+                        claim = Some(self.expect_string()?);
+                    } else if self.eat_kw("SOURCE") {
                         source_ref = Some(self.expect_string()?);
                     } else if self.eat_kw("QUOTE") {
                         quote = Some(self.expect_string()?);
@@ -315,11 +329,20 @@ impl Parser {
                     entity,
                     attribute,
                     value,
+                    claim,
                     source_ref,
                     quote,
                     derived_from,
                     lane,
                 })
+            }
+            "REPLACE" => {
+                self.next();
+                let _ = self.eat_kw("ASSERTION");
+                let old_id = self.parse_branch_name()?;
+                self.expect_kw("WITH")?;
+                let new_id = self.parse_branch_name()?;
+                Ok(SqlStmt::ReplaceAssertion { old_id, new_id })
             }
             "ACCEPT" => {
                 self.next();

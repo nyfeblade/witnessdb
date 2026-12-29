@@ -525,15 +525,63 @@ fn exec_one(
         }
         SqlStmt::DiffBranch { base, head } => {
             let mut guard = db.write().map_err(SqlError::runtime)?;
+            let _rlock = guard
+                .store_mut()
+                .repo_mut()
+                .acquire_read_lock()
+                .map_err(SqlError::runtime)?;
             let diff = guard.diff_branches(&base, &head).map_err(SqlError::runtime)?;
+            let total = diff.len();
+            let rows: Vec<Vec<Option<String>>> = diff
+                .into_iter()
+                .map(|d| {
+                    let (op, key_bytes) = match d {
+                        crate::storage::DiffEntry::Added { key, .. } => ("added", key),
+                        crate::storage::DiffEntry::Removed { key, .. } => ("removed", key),
+                        crate::storage::DiffEntry::Modified { key, .. } => ("modified", key),
+                    };
+                    let key_str = String::from_utf8_lossy(&key_bytes).replace('\0', " / ");
+                    let kind = if key_str.starts_with("a/") {
+                        "assertion"
+                    } else if key_str.starts_with("src/") {
+                        "source"
+                    } else if key_str.starts_with("rel/row/") {
+                        "table_row"
+                    } else if key_str.starts_with("rel/meta/") {
+                        "table_schema"
+                    } else if key_str.starts_with("idx/") {
+                        "index"
+                    } else if key_str.starts_with("tok/") || key_str.starts_with("doclen/") {
+                        "bm25"
+                    } else {
+                        "meta"
+                    };
+                    vec![
+                        Some(op.to_string()),
+                        Some(kind.to_string()),
+                        Some(key_str),
+                        Some(total.to_string()),
+                    ]
+                })
+                .collect();
             Ok(SqlResultSet {
-                columns: vec!["changed_keys".into()],
-                rows: vec![vec![Some(diff.len().to_string())]],
-                command_tag: "DIFF BRANCH".into(),
+                columns: vec![
+                    "op".into(),
+                    "kind".into(),
+                    "key".into(),
+                    "changed_keys".into(),
+                ],
+                rows,
+                command_tag: format!("DIFF BRANCH {}", total),
             })
         }
         SqlStmt::ShowBranches => {
-            let guard = db.read().map_err(SqlError::runtime)?;
+            let mut guard = db.write().map_err(SqlError::runtime)?;
+            let _rlock = guard
+                .store_mut()
+                .repo_mut()
+                .acquire_read_lock()
+                .map_err(SqlError::runtime)?;
             let rows = guard
                 .store()
                 .repo()
@@ -596,6 +644,229 @@ fn exec_one(
                 ],
                 rows,
                 command_tag: "SHOW VIEWS".into(),
+            })
+        }
+        SqlStmt::ShowAssertions => {
+            let mut guard = db.write().map_err(SqlError::runtime)?;
+            let _rlock = guard
+                .store_mut()
+                .repo_mut()
+                .acquire_read_lock()
+                .map_err(SqlError::runtime)?;
+            let tree = guard
+                .store_mut()
+                .branch_tree_checkpointed(&session.branch)
+                .map_err(SqlError::runtime)?;
+            let mut assertions =
+                crate::engine::resolver::load_all_assertions(&tree).map_err(SqlError::runtime)?;
+            assertions.retain(|a| session.clearance.can_read(&a.confidentiality));
+            assertions.sort_by(|a, b| a.id.cmp(&b.id));
+            let rows: Vec<Vec<Option<String>>> = assertions
+                .into_iter()
+                .map(|a| {
+                    let quote = a.grounding.quote_text().map(|s| s.to_string());
+                    let clause_text = a.clause_anchor.as_ref().map(|c| c.clause_text.clone());
+                    let clause_hash = a
+                        .clause_anchor
+                        .as_ref()
+                        .map(|c| c.clause_hash.to_hex());
+                    let recheck_json = a
+                        .needs_recheck
+                        .as_ref()
+                        .map(|r| r.to_json().to_compact_string());
+                    let hedged_str = match &a.hedged {
+                        crate::model::TriState::AttestedTrue { .. } => "true",
+                        crate::model::TriState::AttestedFalse { .. } => "false",
+                        crate::model::TriState::Unattested => "unattested",
+                    };
+                    vec![
+                        Some(a.id),
+                        Some(a.entity),
+                        Some(a.attribute),
+                        Some(a.value.to_string()),
+                        Some(a.claim),
+                        Some(a.status.as_str().to_string()),
+                        Some(a.lane.as_str().to_string()),
+                        Some(a.author),
+                        quote,
+                        Some(a.source_ids.join(", ")),
+                        Some(a.derived_from.join(", ")),
+                        clause_text,
+                        clause_hash,
+                        recheck_json,
+                        a.premise_tainted,
+                        a.recheck_resolution,
+                        Some(a.conflicts_with.join(", ")),
+                        Some(hedged_str.to_string()),
+                        Some(a.clocks.tx_time_ms.to_string()),
+                    ]
+                })
+                .collect();
+            let n = rows.len();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "id".into(),
+                    "entity".into(),
+                    "attribute".into(),
+                    "value".into(),
+                    "claim".into(),
+                    "status".into(),
+                    "lane".into(),
+                    "author".into(),
+                    "quote".into(),
+                    "source_ids".into(),
+                    "derived_from".into(),
+                    "clause_text".into(),
+                    "clause_hash".into(),
+                    "needs_recheck_json".into(),
+                    "premise_tainted".into(),
+                    "recheck_resolution".into(),
+                    "conflicts_with".into(),
+                    "hedged".into(),
+                    "tx_time_ms".into(),
+                ],
+                rows,
+                command_tag: format!("SHOW ASSERTIONS {}", n),
+            })
+        }
+        SqlStmt::ShowSources => {
+            let mut guard = db.write().map_err(SqlError::runtime)?;
+            let _rlock = guard
+                .store_mut()
+                .repo_mut()
+                .acquire_read_lock()
+                .map_err(SqlError::runtime)?;
+            let tree = guard
+                .store_mut()
+                .branch_tree_checkpointed(&session.branch)
+                .map_err(SqlError::runtime)?;
+            let cas = guard.store().repo().cas().clone();
+            let ks = db
+                .keystore()
+                .lock()
+                .map_err(|_| SqlError::runtime("keystore lock poisoned"))?;
+
+            // Build supersession map (`idx/src_repl/<old>\0<new>`) and citing counts (`idx/src/<src>\0<aid>`).
+            let mut superseded_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (k, _) in tree.scan_prefix(b"idx/src_repl/").map_err(SqlError::runtime)? {
+                if let Some(rest) = k.strip_prefix(b"idx/src_repl/") {
+                    if let Some(nul) = rest.iter().position(|&b| b == 0) {
+                        let old_id = String::from_utf8_lossy(&rest[..nul]).to_string();
+                        let new_id = String::from_utf8_lossy(&rest[nul + 1..]).to_string();
+                        superseded_by.entry(old_id).or_default().push(new_id);
+                    }
+                }
+            }
+            let mut citing_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for (k, _) in tree.scan_prefix(b"idx/src/").map_err(SqlError::runtime)? {
+                if let Some(rest) = k.strip_prefix(b"idx/src/") {
+                    if let Some(nul) = rest.iter().position(|&b| b == 0) {
+                        let sid = String::from_utf8_lossy(&rest[..nul]).to_string();
+                        *citing_counts.entry(sid).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            let mut rows = Vec::new();
+            for (_, raw) in tree.scan_prefix(b"src/").map_err(SqlError::runtime)? {
+                let s = std::str::from_utf8(&raw).map_err(|e| SqlError::runtime(e.to_string()))?;
+                let j = crate::json::Json::parse(s).map_err(SqlError::runtime)?;
+                let src = crate::model::SourceArtifact::from_json(&j).map_err(SqlError::runtime)?;
+                if !session.clearance.can_read(&src.confidentiality) {
+                    continue;
+                }
+                let body = if src.content_hash.is_zero() || !cas.has(&src.content_hash) {
+                    String::new()
+                } else {
+                    match cas.get(&src.content_hash) {
+                        Ok(bytes) => match ks.decrypt_bytes(&bytes) {
+                            Ok(crate::crypto::DecryptedPayload::Plaintext(pt)) => {
+                                String::from_utf8_lossy(&pt).to_string()
+                            }
+                            Ok(crate::crypto::DecryptedPayload::Redacted { .. }) => {
+                                "[REDACTED: GDPR crypto-shredded]".to_string()
+                            }
+                            Err(_) => String::from_utf8_lossy(&bytes).to_string(),
+                        },
+                        Err(_) => String::new(),
+                    }
+                };
+                let repl = superseded_by
+                    .get(&src.id)
+                    .map(|v| v.join(", "))
+                    .unwrap_or_default();
+                let cites = citing_counts.get(&src.id).copied().unwrap_or(0);
+                rows.push(vec![
+                    Some(src.id),
+                    Some(src.name),
+                    Some(src.url),
+                    Some(src.source_type.as_str().to_string()),
+                    Some(src.content_hash.to_hex()),
+                    Some(body),
+                    Some(repl),
+                    Some(cites.to_string()),
+                ]);
+            }
+            let n = rows.len();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "id".into(),
+                    "name".into(),
+                    "url".into(),
+                    "source_type".into(),
+                    "content_hash".into(),
+                    "body".into(),
+                    "superseded_by".into(),
+                    "citing_count".into(),
+                ],
+                rows,
+                command_tag: format!("SHOW SOURCES {}", n),
+            })
+        }
+        SqlStmt::ShowLog { limit } => {
+            let mut guard = db.write().map_err(SqlError::runtime)?;
+            let _rlock = guard
+                .store_mut()
+                .repo_mut()
+                .acquire_read_lock()
+                .map_err(SqlError::runtime)?;
+            let log = guard
+                .store()
+                .repo()
+                .log(&session.branch, limit)
+                .map_err(SqlError::runtime)?;
+            let rows: Vec<Vec<Option<String>>> = log
+                .into_iter()
+                .map(|(hash, c)| {
+                    let parents: Vec<String> = c.parents.iter().map(|p| p.short()).collect();
+                    vec![
+                        Some(hash.to_hex()),
+                        Some(hash.short()),
+                        Some(c.tree_root.to_hex()),
+                        Some(parents.join(", ")),
+                        Some(c.author),
+                        Some(c.role),
+                        Some(c.message),
+                        Some(c.timestamp_ms.to_string()),
+                        Some(c.branch),
+                    ]
+                })
+                .collect();
+            let n = rows.len();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "commit_hash".into(),
+                    "short_hash".into(),
+                    "tree_root".into(),
+                    "parents".into(),
+                    "author".into(),
+                    "role".into(),
+                    "message".into(),
+                    "timestamp_ms".into(),
+                    "branch".into(),
+                ],
+                rows,
+                command_tag: format!("SHOW LOG {}", n),
             })
         }
         SqlStmt::SetSession { key, value } => {
@@ -841,6 +1112,7 @@ fn exec_one(
             entity,
             attribute,
             value,
+            claim,
             source_ref,
             quote,
             derived_from,
@@ -889,12 +1161,15 @@ fn exec_one(
                     }
                 }
             }
+            let claim_text = claim.unwrap_or_else(|| {
+                format!("{}.{} = {}", entity, attribute, format_scalar_plain(&value))
+            });
             let input = crate::engine::ProposalInput {
                 entity: entity.clone(),
                 attribute: attribute.clone(),
                 value: mval,
                 polarity: crate::model::Polarity::Positive,
-                claim: format!("{}.{} = {}", entity, attribute, format_scalar_plain(&value)),
+                claim: claim_text,
                 particulars: None,
                 kind: "fact".into(),
                 provenance: prov,
@@ -927,6 +1202,45 @@ fn exec_one(
                     Some(a.lane.as_str().into()),
                 ]],
                 command_tag: "PROPOSE".into(),
+            })
+        }
+        SqlStmt::ReplaceAssertion { old_id, new_id } => {
+            let mut h = crate::unified::WitnessHarness::from_db(db.clone());
+            h.session_mut().branch = session.branch.clone();
+            h.session_mut().clearance = session.clearance.clone();
+            h.session_mut().principal = session.principal.clone();
+            h.session_mut().role = session.role;
+            let resolve_id = |raw: String| -> Result<String, SqlError> {
+                if h.get_assertion(&raw).map_err(SqlError::runtime)?.is_some() {
+                    return Ok(raw);
+                }
+                if let Some(num_str) = raw.strip_prefix("A-") {
+                    if let Ok(num) = num_str.parse::<u64>() {
+                        let padded = format!("A-{:04}", num);
+                        if h.get_assertion(&padded).map_err(SqlError::runtime)?.is_some() {
+                            return Ok(padded);
+                        }
+                    }
+                }
+                Ok(raw)
+            };
+            let old_res = resolve_id(old_id)?;
+            let new_res = resolve_id(new_id)?;
+            let taint = h
+                .record_replacement(&old_res, &new_res, session.role, &session.principal)
+                .map_err(|e| SqlError::runtime(e.to_string()))?;
+            Ok(SqlResultSet {
+                columns: vec![
+                    "old_id".into(),
+                    "new_id".into(),
+                    "tainted_downstream".into(),
+                ],
+                rows: vec![vec![
+                    Some(old_res),
+                    Some(new_res),
+                    Some(taint.tainted_downstream.join(", ")),
+                ]],
+                command_tag: "REPLACE ASSERTION".into(),
             })
         }
         SqlStmt::ShowProposals => {
@@ -1170,6 +1484,7 @@ fn exec_one(
                     "sources".into(),
                     "verified_quotes".into(),
                     "certificate_hash".into(),
+                    "certificate_json".into(),
                 ],
                 rows: vec![vec![
                     Some(cert.verdict.as_str().into()),
@@ -1179,6 +1494,7 @@ fn exec_one(
                     Some(srcs.join(", ")),
                     Some(quotes.join(" | ")),
                     Some(cert.certificate_hash.to_hex()),
+                    Some(cert.to_json().to_compact_string()),
                 ]],
                 command_tag: "AUDIT BELIEF".into(),
             })

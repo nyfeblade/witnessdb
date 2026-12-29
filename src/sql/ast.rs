@@ -69,6 +69,11 @@ pub enum SqlStmt {
     ShowBranches,
     ShowTables,
     ShowViews,
+    ShowAssertions,
+    ShowSources,
+    ShowLog {
+        limit: usize,
+    },
     SetSession {
         key: String,
         value: String,
@@ -106,10 +111,15 @@ pub enum SqlStmt {
         entity: String,
         attribute: String,
         value: Scalar,
+        claim: Option<String>,
         source_ref: Option<String>,
         quote: Option<String>,
         derived_from: Vec<String>,
         lane: u8,
+    },
+    ReplaceAssertion {
+        old_id: String,
+        new_id: String,
     },
     ShowProposals,
     AcceptProposal {

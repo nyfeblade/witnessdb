@@ -461,6 +461,7 @@ impl WitnessHarness {
             .ok_or_else(|| CommitError::NotFound(new_id.to_string()))?;
         validate_maintainer_replacement(&old, &new, role)?;
         old.status = Status::Replaced;
+        let cleared_recheck = old.needs_recheck.take().is_some();
         if !old.replaced_by.contains(&new.id) {
             old.replaced_by.push(new.id.clone());
         }
@@ -470,6 +471,9 @@ impl WitnessHarness {
 
         let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
         let mut edits = BTreeMap::new();
+        if cleared_recheck {
+            edits.insert(format!("idx/recheck/{}", old.id).into_bytes(), None);
+        }
         put_assertion_with_indexes(&mut edits, &old, &key_specs);
         put_assertion_with_indexes(&mut edits, &new, &key_specs);
         let taint = propagate_taint(&tree, &old.id, &format!("replaced by {}", new.id), &mut edits)
@@ -726,9 +730,13 @@ impl WitnessHarness {
             .ok_or_else(|| CommitError::NotFound(assertion_id.to_string()))?;
         a.status = Status::Rejected;
         a.reject_reason = Some(reason.to_string());
+        let cleared_recheck = a.needs_recheck.take().is_some();
 
         let key_specs = load_key_specs(&tree).map_err(CommitError::Storage)?;
         let mut edits = BTreeMap::new();
+        if cleared_recheck {
+            edits.insert(format!("idx/recheck/{}", a.id).into_bytes(), None);
+        }
         put_assertion_with_indexes(&mut edits, &a, &key_specs);
         let _ = propagate_taint(&tree, &a.id, &format!("rejected: {}", reason), &mut edits)
             .map_err(CommitError::Storage)?;
