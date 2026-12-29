@@ -20,6 +20,7 @@ impl Value {
         match self {
             Value::Int(n) => Some(*n as f64),
             Value::Float(f) if f.is_finite() => Some(*f),
+            Value::Str(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
             _ => None,
         }
     }

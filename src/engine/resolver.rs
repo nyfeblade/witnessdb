@@ -1063,8 +1063,11 @@ fn consider_active(
     if matches!(a.grounding, EvidenceGrounding::MarkedMissingQuote) {
         return;
     }
-    // Source-link rule: non-axiomatic rows without any linked source do not count as stated.
-    if !matches!(a.grounding, EvidenceGrounding::Axiomatic { .. }) && a.source_ids.is_empty() {
+    // Source-link rule: non-axiomatic rows without any linked source OR causal parent do not count as stated.
+    if !matches!(a.grounding, EvidenceGrounding::Axiomatic { .. })
+        && a.source_ids.is_empty()
+        && a.derived_from.is_empty()
+    {
         return;
     }
 

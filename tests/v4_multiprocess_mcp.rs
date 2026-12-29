@@ -557,3 +557,147 @@ fn mcp_ingested_repo_source_tracked_by_sync_git_and_returns_needs_recheck_on_ask
     agent.close();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_derived_fact_readable_numeric_string_sum_and_gemini_array_items_schema() {
+    let dir = temp_dir("mcp_three_fixes");
+    let db_dir = dir.join("witness.db");
+    let mut agent = McpClient::spawn(&db_dir, Some("reviewer"));
+
+    // 1. Verify EVERY array property in `tools/list` includes `"items": {"type": "string"}` (Gemini strict schema!)
+    let id = agent.next_id;
+    agent.next_id += 1;
+    let list_req = Json::obj(vec![
+        ("id", Json::Int(id)),
+        ("jsonrpc", Json::str("2.0")),
+        ("method", Json::str("tools/list")),
+    ]);
+    let stdin = agent.child.stdin.as_mut().unwrap();
+    writeln!(stdin, "{}", list_req.to_compact_string()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    agent.reader.read_line(&mut line).unwrap();
+    let list_resp = Json::parse(line.trim()).unwrap();
+    let tools = list_resp
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let mut checked_arrays = 0usize;
+    for t in tools {
+        let props = t
+            .get("inputSchema")
+            .unwrap()
+            .get("properties")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        for (pname, pschema) in props {
+            if pschema.get("type").and_then(|v| v.as_str()) == Some("array") {
+                let item_ty = pschema
+                    .get("items")
+                    .and_then(|i| i.get("type"))
+                    .and_then(|v| v.as_str());
+                assert_eq!(
+                    item_ty,
+                    Some("string"),
+                    "array property '{}' must specify items.type = 'string' for Gemini/Antigravity",
+                    pname
+                );
+                checked_arrays += 1;
+            }
+        }
+    }
+    assert_eq!(checked_arrays, 2, "expected source_ids and derived_from array schemas");
+
+    // 2. Seed one source + base fact A-0001, then save derived fact A-0002 with derived_from ONLY (no quote, no source_ids)!
+    let (s_err, s_txt) = agent.call_tool(
+        "ingest_source",
+        Json::obj(vec![
+            ("body", Json::str("Refund window is 30 days for US and 30 days for EU.")),
+            ("name", Json::str("Refund Doc")),
+        ]),
+    );
+    assert!(!s_err, "{}", s_txt);
+    let sid = Json::parse(&s_txt).unwrap().get("id").unwrap().as_str().unwrap().to_string();
+
+    let (a1_err, a1_txt) = agent.call_tool(
+        "assert_fact",
+        Json::obj(vec![
+            ("attribute", Json::str("refund_days")),
+            ("entity", Json::str("us_region")),
+            ("lane", Json::str("lane1_autonomous")),
+            ("quote", Json::str("30 days for US")),
+            ("source_ids", Json::Array(vec![Json::str(&sid)])),
+            ("value", Json::str("30")),
+        ]),
+    );
+    assert!(!a1_err, "{}", a1_txt);
+    let a1_id = Json::parse(&a1_txt).unwrap().get("id").unwrap().as_str().unwrap().to_string();
+
+    let (a2_err, a2_txt) = agent.call_tool(
+        "assert_fact",
+        Json::obj(vec![
+            ("attribute", Json::str("refund_days")),
+            ("entity", Json::str("eu_region")),
+            ("lane", Json::str("lane1_autonomous")),
+            ("quote", Json::str("30 days for EU")),
+            ("source_ids", Json::Array(vec![Json::str(&sid)])),
+            ("value", Json::str("30")),
+        ]),
+    );
+    assert!(!a2_err, "{}", a2_txt);
+
+    // Derived fact citing ONLY derived_from: [a1_id] (no source_ids, no quote)
+    let (der_err, der_txt) = agent.call_tool(
+        "assert_fact",
+        Json::obj(vec![
+            ("attribute", Json::str("qualifies")),
+            ("derived_from", Json::Array(vec![Json::str(&a1_id)])),
+            ("entity", Json::str("cust_derived")),
+            ("lane", Json::str("lane1_autonomous")),
+            ("value", Json::str("true")),
+        ]),
+    );
+    assert!(!der_err, "derived assert_fact failed: {}", der_txt);
+
+    // Must read back as YES (not NOT_STATED!)
+    let (get_err, get_txt) = agent.call_tool(
+        "get",
+        Json::obj(vec![
+            ("attribute", Json::str("qualifies")),
+            ("entity", Json::str("cust_derived")),
+        ]),
+    );
+    assert!(!get_err, "{}", get_txt);
+    let get_j = Json::parse(&get_txt).unwrap();
+    assert_eq!(
+        get_j.get("verdict").unwrap().as_str().unwrap(),
+        "YES",
+        "derived fact with no quote must be readable (not NOT_STATED): {}",
+        get_txt
+    );
+
+    // 3. SUM over two string-encoded numbers ("30" + "30") MUST equal 60 (NOT 0!)
+    let (sum_err, sum_txt) = agent.call_tool(
+        "aggregate",
+        Json::obj(vec![
+            ("attribute", Json::str("refund_days")),
+            ("op", Json::str("SUM")),
+        ]),
+    );
+    assert!(!sum_err, "{}", sum_txt);
+    let sum_j = Json::parse(&sum_txt).unwrap();
+    let confirmed = sum_j.get("confirmed_value").unwrap().as_f64().unwrap();
+    assert!(
+        (confirmed - 60.0).abs() < 1e-6,
+        "SUM of \"30\" + \"30\" must be 60.0, got {}: {}",
+        confirmed,
+        sum_txt
+    );
+
+    agent.close();
+    let _ = fs::remove_dir_all(&dir);
+}

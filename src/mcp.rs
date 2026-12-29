@@ -476,7 +476,15 @@ fn tool_catalog() -> Json {
     let tool = |name: &str, desc: &str, props: Vec<(&str, &str)>, req: Vec<&str>| {
         let mut pmap = BTreeMap::new();
         for (k, ty) in props {
-            pmap.insert(k.to_string(), Json::obj(vec![("type", Json::str(ty))]));
+            let schema = if ty == "array" {
+                Json::obj(vec![
+                    ("items", Json::obj(vec![("type", Json::str("string"))])),
+                    ("type", Json::str("array")),
+                ])
+            } else {
+                Json::obj(vec![("type", Json::str(ty))])
+            };
+            pmap.insert(k.to_string(), schema);
         }
         Json::obj(vec![
             ("description", Json::str(desc)),
