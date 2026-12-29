@@ -13,6 +13,6 @@ pub use source_ref::{ResolvedSourceRef, SourceRef};
 pub use types::{
     add_days_ymd, AgreementState, Clock4, CommitLane, ConflictClass, EpistemicState,
     EvidenceGrounding, EvidenceLevel, EvidenceType, FreshnessState, LifecycleState, MemoryTier,
-    MergePolicy, MountAccess, NoReason, Polarity, Provenance, Role, ScopeKind, SourceType, Status,
-    TriState, ValidWindow, Value, Verdict, Warning,
+    MergePolicy, MountAccess, NoReason, Polarity, Provenance, Role, ScopeKind, SourceTrust,
+    SourceType, Status, TriState, ValidWindow, Value, Verdict, Warning,
 };

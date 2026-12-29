@@ -1,7 +1,7 @@
 //! WitnessDB CLI entrypoint: init, exec, repl, demo, bench, mcp.
 
 use std::env;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process;
 
@@ -19,7 +19,11 @@ use witnessdb::git_sync::{
 };
 use witnessdb::mcp::{run_mcp_stdio_with_policy, McpPolicy};
 use witnessdb::memory::{
-    generate_harness_setup, RecallRequest, ScopeMountSpec, ScopeMountStack, SetupOptions,
+    build_recall_packet_from_result, detect_git_branch_readonly, gc_archive_stale_claims,
+    generate_harness_setup, get_session_compliance, ingest_session_into_db,
+    list_session_compliance, resolve_default_agent, resolve_default_session_id, run_doctor,
+    IngestSessionOptions, RecallPacketOptions, RecallRequest, ScopeMountSpec, ScopeMountStack,
+    SetupOptions,
 };
 use witnessdb::model::{Role, ScopeKind, Value};
 use witnessdb::pgwire::PgWireServer;
@@ -60,8 +64,14 @@ fn run() -> Result<(), String> {
     let mut as_of_ms: Option<u64> = None;
     let mut setup_format: String = "all".to_string();
     let mut write_skill_path: Option<PathBuf> = None;
+    let mut write_stub_path: Option<PathBuf> = None;
+    let mut session_id_arg: Option<String> = None;
+    let mut agent_arg: Option<String> = None;
+    let mut input_file_arg: Option<PathBuf> = None;
+    let mut limit_arg: usize = 25;
     let mut session_ttl_ms: u64 = 3_600_000;
     let mut include_shadowed = false;
+    let mut fix_mode = false;
     let mut dry_run = false;
     let mut quiet = false;
     let mut json_mode = false;
@@ -161,7 +171,7 @@ fn run() -> Result<(), String> {
                 i += 1;
                 let f = args
                     .get(i)
-                    .ok_or("--format requires all | mcp | skill | t3")?;
+                    .ok_or("--format requires all | mcp | skill | stub | hooks | t3")?;
                 setup_format = f.to_ascii_lowercase();
             }
             "--write-skill" => {
@@ -170,6 +180,53 @@ fn run() -> Result<(), String> {
                     .get(i)
                     .ok_or("--write-skill requires an output file path")?;
                 write_skill_path = Some(PathBuf::from(p));
+            }
+            "--write-stub" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or("--write-stub requires an output file path (e.g. ./CLAUDE.md or ./AGENTS.md)")?;
+                write_stub_path = Some(PathBuf::from(p));
+            }
+            "--for-session" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-')
+                        && !matches!(
+                            next.as_str(),
+                            "recall-packet" | "ingest-session" | "sessions" | "setup" | "mcp"
+                        )
+                    {
+                        i += 1;
+                        session_id_arg = Some(next.to_string());
+                    } else if session_id_arg.is_none() {
+                        session_id_arg = Some(resolve_default_session_id());
+                    }
+                } else if session_id_arg.is_none() {
+                    session_id_arg = Some(resolve_default_session_id());
+                }
+            }
+            "--session" => {
+                i += 1;
+                let s = args.get(i).ok_or("--session requires a session id")?;
+                session_id_arg = Some(s.to_string());
+            }
+            "--agent" => {
+                i += 1;
+                let a = args.get(i).ok_or("--agent requires an agent name")?;
+                agent_arg = Some(a.to_string());
+            }
+            "--file" | "-f" => {
+                i += 1;
+                let p = args.get(i).ok_or("--file requires an input file path")?;
+                input_file_arg = Some(PathBuf::from(p));
+            }
+            "--limit" => {
+                i += 1;
+                let n = args.get(i).ok_or("--limit requires a positive integer")?;
+                limit_arg = n
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit '{}'", n))?
+                    .max(1);
             }
             "--ttl-ms" => {
                 i += 1;
@@ -182,6 +239,7 @@ fn run() -> Result<(), String> {
                     .max(1);
             }
             "--include-shadowed" => include_shadowed = true,
+            "--fix" => fix_mode = true,
             "--dry-run" => dry_run = true,
             "--quiet" | "-q" => quiet = true,
             "--json" => json_mode = true,
@@ -483,25 +541,267 @@ fn run() -> Result<(), String> {
                     eprintln!("Wrote portable SKILL.md to {:?}", out_path);
                 }
             }
+            if let Some(out_path) = write_stub_path {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                std::fs::write(&out_path, &bundle.bootstrap_stub_md).map_err(|e| e.to_string())?;
+                if !json_mode {
+                    eprintln!("Wrote thin authority bootstrap stub to {:?}", out_path);
+                }
+            }
             if json_mode {
                 println!("{}", bundle.to_json().to_pretty_string());
             } else {
                 match setup_format.as_str() {
                     "mcp" => println!("{}", bundle.mcp_config_json),
+                    "stub" | "agents" | "claude" => print!("{}", bundle.bootstrap_stub_md),
+                    "hooks" => println!("{}", bundle.lifecycle_hooks_json),
                     "skill" => print!("{}", bundle.skill_md),
                     "t3" => print!("{}", bundle.t3_worktree_preset),
                     "all" => {
-                        println!("## 1. MCP Config JSON (least-privilege --role {})\n```json\n{}\n```\n", opts.role.as_str(), bundle.mcp_config_json);
-                        println!("## 2. Portable SKILL.md\n{}", bundle.skill_md);
-                        println!("## 3. Optional T3 Code Worktree Preset (zero core coupling)\n{}", bundle.t3_worktree_preset);
+                        println!("## 1. MCP Config JSON (least-privilege --role {})\n```json\n{}\n```\n", opts.role.as_str().to_ascii_lowercase(), bundle.mcp_config_json);
+                        println!("## 2. Thin CLAUDE.md / AGENTS.md Bootstrap Stub (~10 lines)\n{}", bundle.bootstrap_stub_md);
+                        println!("## 3. Automatic Harness Lifecycle Hooks\n```json\n{}\n```\n", bundle.lifecycle_hooks_json);
+                        println!("## 4. Portable SKILL.md\n{}", bundle.skill_md);
+                        println!("## 5. Optional T3 Code Worktree Preset (zero core coupling)\n{}", bundle.t3_worktree_preset);
                     }
                     other => {
                         return Err(format!(
-                            "unknown --format '{}': expected all | mcp | skill | t3",
+                            "unknown --format '{}': expected all | mcp | stub | hooks | skill | t3",
                             other
                         ));
                     }
                 }
+            }
+            Ok(())
+        }
+        "recall-packet" => {
+            let sid = session_id_arg.unwrap_or_else(resolve_default_session_id);
+            let agent = agent_arg.unwrap_or_else(|| resolve_default_agent("hook-session-start"));
+            let query = positional[1..].join(" ");
+            let hint_dir = repo_dir.as_deref().or(db_path.as_deref());
+            let git_branch = git_branch_filter
+                .or_else(|| detect_git_branch_readonly(hint_dir));
+            let opts = RecallPacketOptions {
+                session_id: sid,
+                agent,
+                query,
+                token_budget: fit_tokens,
+                hop_depth,
+                git_branch,
+                env: env_filter,
+                as_of_ms,
+            };
+            let req = opts.to_recall_request();
+
+            let (res, stats_db_dir): (_, Option<PathBuf>) = if !mount_specs.is_empty() {
+                let mut stack = ScopeMountStack::new();
+                let mut first_disk: Option<PathBuf> = None;
+                for s in &mount_specs {
+                    let spec = ScopeMountSpec::parse(s).map_err(|e| e.to_string())?;
+                    if first_disk.is_none() {
+                        first_disk = Some(PathBuf::from(&spec.db_path));
+                    }
+                    stack.mount_spec(&spec).map_err(|e| e.to_string())?;
+                }
+                let r = stack.recall(&req).map_err(|e| e.to_string())?;
+                (r, db_path.or(first_disk))
+            } else {
+                let target_db = db_path.unwrap_or_else(|| {
+                    let legacy = PathBuf::from(".witnessdb");
+                    if legacy.exists() {
+                        legacy
+                    } else {
+                        PathBuf::from(".witness")
+                    }
+                });
+                let harness = WitnessHarness::open_disk(&target_db)?;
+                let r = harness.recall(&req).map_err(|e| e.to_string())?;
+                (r, Some(target_db))
+            };
+
+            let pkt = build_recall_packet_from_result(res, &opts, stats_db_dir.as_deref())
+                .map_err(|e| e.to_string())?;
+            if json_mode {
+                println!("{}", pkt.to_json().to_pretty_string());
+            } else {
+                println!("{}", pkt.packet);
+            }
+            Ok(())
+        }
+        "ingest-session" => {
+            let sid = session_id_arg.unwrap_or_else(resolve_default_session_id);
+            let agent = agent_arg.unwrap_or_else(|| resolve_default_agent("hook-ingest-session"));
+            let target_db = db_path.unwrap_or_else(|| {
+                let legacy = PathBuf::from(".witnessdb");
+                if legacy.exists() {
+                    legacy
+                } else {
+                    PathBuf::from(".witness")
+                }
+            });
+            let hint_dir = repo_dir.as_deref().or(Some(target_db.as_path()));
+            let git_branch = git_branch_filter
+                .or_else(|| detect_git_branch_readonly(hint_dir));
+
+            let raw_text = if let Some(ref fpath) = input_file_arg {
+                std::fs::read_to_string(fpath)
+                    .map_err(|e| format!("failed to read {:?}: {}", fpath, e))?
+            } else {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read stdin: {}", e))?;
+                buf
+            };
+
+            let mut db = WitnessDB::open(&target_db)?;
+            let opts = IngestSessionOptions {
+                session_id: sid,
+                agent,
+                git_branch,
+                env: env_filter,
+                lease_ttl_ms: session_ttl_ms.max(60_000),
+                max_candidates: 20,
+            };
+            let rep = ingest_session_into_db(&mut db, &raw_text, &opts)
+                .map_err(|e| e.to_string())?;
+            if json_mode {
+                println!("{}", rep.to_json().to_pretty_string());
+            } else {
+                println!(
+                    "INGESTED session={} scope={} | staged={} (inferred) skipped_protected={} handoff={}",
+                    rep.session_id,
+                    rep.scope,
+                    rep.staged.len(),
+                    rep.skipped_protected.len(),
+                    rep.handoff_claim_id.as_deref().unwrap_or("none")
+                );
+            }
+            Ok(())
+        }
+        "sessions" => {
+            let target_db = db_path.unwrap_or_else(|| {
+                let legacy = PathBuf::from(".witnessdb");
+                if legacy.exists() {
+                    legacy
+                } else {
+                    PathBuf::from(".witness")
+                }
+            });
+            if let Some(ref sid) = session_id_arg {
+                let st = get_session_compliance(Some(&target_db), sid)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        st.map(|s| s.to_json())
+                            .unwrap_or(witnessdb::json::Json::Null)
+                            .to_pretty_string()
+                    );
+                } else if let Some(s) = st {
+                    println!(
+                        "{} | agent={} branch={} | recalled={} written={} stale_seen={} handoff={} | status={}",
+                        s.session_id,
+                        s.agent,
+                        s.git_branch.as_deref().unwrap_or("-"),
+                        s.recalled_count,
+                        s.claims_written,
+                        s.stale_flags_seen,
+                        s.handoff_written,
+                        s.status()
+                    );
+                } else {
+                    println!("No compliance record found for session '{}'", sid);
+                }
+            } else {
+                let all = list_session_compliance(Some(&target_db))?;
+                if json_mode {
+                    let j = witnessdb::json::Json::obj(vec![
+                        ("count", witnessdb::json::Json::Int(all.len().min(limit_arg) as i64)),
+                        (
+                            "sessions",
+                            witnessdb::json::Json::Array(
+                                all.into_iter().take(limit_arg).map(|s| s.to_json()).collect(),
+                            ),
+                        ),
+                    ]);
+                    println!("{}", j.to_pretty_string());
+                } else if all.is_empty() {
+                    println!("No sessions recorded yet in {:?}", target_db);
+                } else {
+                    println!(
+                        "{:<24} {:<16} {:<14} {:>8} {:>7} {:>5} {:<7} {}",
+                        "SESSION", "AGENT", "BRANCH", "RECALLED", "WRITTEN", "STALE", "HANDOFF", "STATUS"
+                    );
+                    for s in all.into_iter().take(limit_arg) {
+                        println!(
+                            "{:<24} {:<16} {:<14} {:>8} {:>7} {:>5} {:<7} {}",
+                            s.session_id,
+                            s.agent,
+                            s.git_branch.as_deref().unwrap_or("-"),
+                            s.recalled_count,
+                            s.claims_written,
+                            s.stale_flags_seen,
+                            if s.handoff_written { "yes" } else { "no" },
+                            s.status()
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        "gc" => {
+            let target_db = db_path
+                .or_else(|| positional.get(1).map(PathBuf::from))
+                .unwrap_or_else(|| {
+                    let legacy = PathBuf::from(".witnessdb");
+                    if legacy.exists() {
+                        legacy
+                    } else {
+                        PathBuf::from(".witness")
+                    }
+                });
+            let mut db = WitnessDB::open(&target_db)?;
+            let rep = gc_archive_stale_claims(&mut db, dry_run, as_of_ms)?;
+            if json_mode {
+                println!("{}", rep.to_json().to_pretty_string());
+            } else {
+                println!(
+                    "GC{} {:?} | scanned={} archived={} index_keys_pruned={} (full Merkle history preserved)",
+                    if rep.dry_run { " [dry-run]" } else { "" },
+                    target_db,
+                    rep.scanned_assertions,
+                    rep.archived_count,
+                    rep.index_keys_pruned
+                );
+            }
+            Ok(())
+        }
+        "doctor" => {
+            let target_db = db_path
+                .or_else(|| positional.get(1).map(PathBuf::from))
+                .unwrap_or_else(|| {
+                    let legacy = PathBuf::from(".witnessdb");
+                    if legacy.exists() {
+                        legacy
+                    } else {
+                        PathBuf::from(".witness")
+                    }
+                });
+            let rep = run_doctor(&target_db, fix_mode)?;
+            if json_mode {
+                println!("{}", rep.to_json().to_pretty_string());
+            } else {
+                println!("{}", rep.format_human());
+            }
+            if !rep.healthy {
+                return Err(format!(
+                    "witness doctor found {} integrity error(s)",
+                    rep.errors.len()
+                ));
             }
             Ok(())
         }
@@ -510,8 +810,20 @@ fn run() -> Result<(), String> {
                 .or_else(|| env::var("WITNESS_ROLE").ok())
                 .unwrap_or_else(|| "contributor".to_string());
             let pinned_role = Role::parse(&role_str)?;
+            let hint_dir = repo_dir.as_deref().or(db_path.as_deref());
+            let auto_branch = git_branch_filter
+                .or_else(|| hint_dir.and_then(|d| detect_git_branch_readonly(Some(d))));
+            let mut policy = McpPolicy::pinned(pinned_role)
+                .with_repo_dir(repo_dir)
+                .with_git_branch(auto_branch);
+            if let Some(sid) = session_id_arg {
+                policy = policy.with_session(sid);
+            }
+            if let Some(ag) = agent_arg {
+                policy = policy.with_agent(ag);
+            }
             let mut db = open_or_mem(db_path)?;
-            run_mcp_stdio_with_policy(&mut db, McpPolicy::pinned(pinned_role))
+            run_mcp_stdio_with_policy(&mut db, policy)
         }
         "sync" | "sync-git" => {
             let repo = repo_dir
@@ -854,8 +1166,18 @@ fn print_usage() {
     println!("                                              Batch exit commit for an ephemeral TTL-leased session scope");
     println!("  witness [--db <dir>] [--role contributor|reviewer|maintainer|owner] mcp");
     println!("                                              Run local JSON-RPC 2.0 MCP server over stdio (default: contributor)");
-    println!("  witness [--db <dir>] [--role contributor|reviewer] [--mount ...] [--format all|mcp|skill|t3] [--write-skill <path>] [--json] setup");
-    println!("                                              Emit least-privilege MCP config, portable SKILL.md, & optional T3 Code worktree preset");
+    println!("  witness [--db <dir>] [--mount ...] [--fit <N>] [--for-session [id]] [--git-branch <br>] [--json] recall-packet [query]");
+    println!("                                              Hook-ready session-start packet: pinned invariants, stale/disputed warnings, & recent handoff");
+    println!("  witness [--db <dir>] [--session <id>] [--file <path>] [--git-branch <br>] [--json] ingest-session");
+    println!("                                              Hook-ready pre-compact/session-end staging: strictly evidence: inferred (never overwrites verified)");
+    println!("  witness [--db <dir>] [--session <id>] [--limit <N>] [--json] sessions");
+    println!("                                              Show per-session compliance counters (recalled_count, claims_written, stale_flags_seen, handoff_written)");
+    println!("  witness [--db <dir>] [--dry-run] [--json] gc");
+    println!("                                              Archive superseded/expired claims out of active recall indexes (preserves full history)");
+    println!("  witness [--db <dir>] [--fix] [--json] doctor");
+    println!("                                              Verify Prolly Merkle integrity, index/BM25 consistency, lock cleanliness, & dangling refs");
+    println!("  witness [--db <dir>] [--role contributor|reviewer] [--mount ...] [--format all|mcp|stub|hooks|skill|t3] [--write-stub <path>] [--write-skill <path>] [--json] setup");
+    println!("                                              Emit MCP config, thin ~10-line CLAUDE.md/AGENTS.md stub, lifecycle hooks, SKILL.md, & T3 preset");
     println!("  witness [--db <dir>] [--json] sync-git [--repo <git>] [--from <rev>] [--to <rev>] [--dry-run] [--quiet]");
     println!("                                              Read-only Git listener: invalidates stale direct, structural, empirical & derived claims");
     println!("  witness [--db <dir>] install-git-hook [--repo <git>]   Install opt-in non-blocking post-commit & post-merge hooks");

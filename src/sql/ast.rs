@@ -175,6 +175,8 @@ pub enum SqlStmt {
         subject: String,
     },
     ShowMetrics,
+    /// Per-session compliance telemetry (recalled_count, claims_written, stale_flags_seen, handoff_written).
+    ShowSessions,
 }
 
 #[derive(Clone, Debug)]

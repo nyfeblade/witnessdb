@@ -1328,3 +1328,899 @@ fn test_7_ephemeral_session_ttl_lease_batch_exit_commit_and_cli_setup() {
         .unwrap()
         .contains("runOnWorktreeCreate"));
 }
+
+// ============================================================================
+// Test 8: Zero-Friction MCP (`witness_recall`, `witness_remember` + 1-line fix hints),
+//         Hook-Ready Lifecycle Commands (`recall-packet --for-session`, `ingest-session`),
+//         Thin ~10-Line `CLAUDE.md`/`AGENTS.md` Stub, & Per-Session Compliance Counters!
+// ============================================================================
+#[test]
+fn test_8_zero_friction_mcp_lifecycle_hooks_bootstrap_stub_and_compliance_counters() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = unique_tmp_dir("zero_friction_hooks");
+    let db_dir = root.join(".witnessdb");
+    let doc_file = root.join("refund-policy.md");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        &doc_file,
+        "All customers are eligible for a refund within 30 days.\n",
+    )
+    .unwrap();
+
+    // 1. Inspect MCP `tools/list` for trigger descriptions, 1-required-arg schemas, and Gemini array items.
+    let mut db = witnessdb::WitnessDB::open(&db_dir).unwrap();
+    let policy = McpPolicy::pinned(Role::Reviewer)
+        .with_session("claude-sess-1")
+        .with_agent("claude-code")
+        .with_git_branch(Some("main".to_string()));
+
+    let list_resp = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(1)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/list")),
+            ("params", Json::obj(vec![])),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let tools = list_resp
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+
+    let find_tool = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+            .unwrap_or_else(|| panic!("tool '{}' missing from MCP catalog", name))
+    };
+
+    let t_recall = find_tool("witness_recall");
+    assert!(t_recall
+        .get("description")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("Call FIRST before grepping >2 files"));
+    let req_recall: Vec<&str> = t_recall
+        .get("inputSchema")
+        .unwrap()
+        .get("required")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(req_recall, vec!["query"]);
+
+    let t_remember = find_tool("witness_remember");
+    assert!(t_remember
+        .get("description")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("Call when a test, quote, or human decision proves a repo fact"));
+    let req_remember: Vec<&str> = t_remember
+        .get("inputSchema")
+        .unwrap()
+        .get("required")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(req_remember, vec!["claim"]);
+
+    // 2. Missing quote on a non-inferred `direct` claim returns a crisp 1-line fix hint!
+    let missing_q = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(2)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("claim", Json::str("All customers get 30-day refunds.")),
+                            ("evidence_type", Json::str("direct")),
+                        ]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let mq_res = missing_q.get("result").unwrap();
+    assert_eq!(mq_res.get("isError").unwrap().as_bool(), Some(true));
+    let hint = mq_res.get("content").unwrap().as_array().unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(hint.starts_with("Fix:"), "expected crisp Fix: hint, got: {}", hint);
+    assert!(!hint.contains('\n'), "fix hint must be a single line, got: {}", hint);
+
+    // 3. Minimal `witness_remember` with `source_path` + `source_quote` auto-ingests file,
+    //    auto-fills agent, git_branch, session scope, timestamps, and commits `verified`!
+    let rem_verified = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(3)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("claim", Json::str("All customers are eligible for a refund within 30 days.")),
+                            ("source_path", Json::str(doc_file.to_string_lossy())),
+                            ("source_quote", Json::str("eligible for a refund within 30 days")),
+                        ]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let rv_res = rem_verified.get("result").unwrap();
+    assert_eq!(rv_res.get("isError").unwrap().as_bool(), Some(false));
+    let rv_json = Json::parse(
+        rv_res.get("content").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rv_json.get("evidence_level").and_then(|v| v.as_str()), Some("verified"));
+    assert_eq!(rv_json.get("git_branch").and_then(|v| v.as_str()), Some("main"));
+    assert_eq!(rv_json.get("memory_scope").and_then(|v| v.as_str()), Some("session:claude-sess-1"));
+    let src_id = rv_json.get("source_ids").unwrap().as_array().unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Also store 1 pinned `declared` human invariant via `witness_remember`.
+    let rem_decl = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(4)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("claim", Json::str("Zero SSH anywhere; sync is HTTPS-only.")),
+                            ("evidence_type", Json::str("declared")),
+                            ("scope", Json::str("global")),
+                        ]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(rem_decl.get("result").unwrap().get("isError").unwrap().as_bool(), Some(false));
+
+    // 4. Single-arg `witness_recall({"query": "refund"})` succeeds with server-side defaults!
+    let rec_1arg = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(5)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    ("arguments", Json::obj(vec![("query", Json::str("refund"))])),
+                    ("name", Json::str("witness_recall")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let rec_json = Json::parse(
+        rec_1arg.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rec_json.get("token_budget").unwrap().as_i64(), Some(1200));
+    assert!(!rec_json.get("claims").unwrap().as_array().unwrap().is_empty());
+
+    // Simulate a rogue session that writes a claim WITHOUT ever calling recall (`skipped_recall`)!
+    let rogue_policy = McpPolicy::pinned(Role::Contributor)
+        .with_session("rogue-sess-99")
+        .with_agent("rogue-bot");
+    let rogue_rem = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(6)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![("claim", Json::str("Guessed timeout is 15 seconds without checking."))]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &rogue_policy,
+    )
+    .unwrap();
+    assert_eq!(rogue_rem.get("result").unwrap().get("isError").unwrap().as_bool(), Some(false));
+    drop(db);
+
+    // Supersede the refund doc so a real STALE warning exists for `recall-packet`!
+    {
+        let h = WitnessHarness::open_disk(&db_dir).unwrap();
+        let new_ref = SourceRef::parse("adr:refund-policy-v2").unwrap();
+        h.supersede_source(
+            &src_id,
+            &new_ref,
+            "refund-policy.md",
+            None,
+            None,
+            b"Enterprise customers are eligible for a refund within 30 days.",
+            Confidentiality::public(),
+            Role::Reviewer,
+            "rev",
+        )
+        .unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_witness");
+
+    // 5. Hook command: `witness ingest-session` reads stdin, stages candidates STRICTLY as
+    //    `evidence: inferred`, and NEVER overwrites the existing `declared` invariant!
+    let stdin_payload = r#"
+diff --git a/src/store/wal.rs b/src/store/wal.rs
++++ b/src/store/wal.rs
+@@ -1,2 +1,3 @@
++fn raw_diff_code_should_be_ignored() {}
+- Fact: Zero SSH anywhere; sync is HTTPS-only.
+- Decision: Batch WAL writes before Prolly flush during heavy ingest.
+- Handoff: Next session should verify Enterprise refund tier copy.
+"#;
+    let mut child = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--session",
+            "claude-sess-1",
+            "--git-branch",
+            "main",
+            "--json",
+            "ingest-session",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn witness ingest-session");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_payload.as_bytes())
+        .unwrap();
+    let ing_out = child.wait_with_output().unwrap();
+    assert!(
+        ing_out.status.success(),
+        "ingest-session failed: {}",
+        String::from_utf8_lossy(&ing_out.stderr)
+    );
+    let ing_json = Json::parse(std::str::from_utf8(&ing_out.stdout).unwrap()).unwrap();
+    assert_eq!(ing_json.get("staged_count").unwrap().as_i64(), Some(2));
+    assert_eq!(
+        ing_json.get("skipped_protected_count").unwrap().as_i64(),
+        Some(1),
+        "ingest-session must NEVER overwrite existing verified/declared claims!"
+    );
+    for s in ing_json.get("staged").unwrap().as_array().unwrap() {
+        assert_eq!(s.get("evidence").and_then(|v| v.as_str()), Some("inferred"));
+    }
+
+    // 6. Hook command: `witness recall-packet --for-session` emits a strictly bounded packet
+    //    with Pinned Invariants, Active Stale Warnings, Recent Handoff, and RECEIPT footer!
+    let pkt_out = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--git-branch",
+            "main",
+            "--fit",
+            "320",
+            "--json",
+            "recall-packet",
+            "--for-session",
+            "codex-sess-2",
+        ])
+        .output()
+        .expect("witness recall-packet");
+    assert!(
+        pkt_out.status.success(),
+        "recall-packet stderr: {}",
+        String::from_utf8_lossy(&pkt_out.stderr)
+    );
+    let pkt_json = Json::parse(std::str::from_utf8(&pkt_out.stdout).unwrap()).unwrap();
+    let pkt_text = pkt_json.get("packet").unwrap().as_str().unwrap();
+    assert!(
+        estimate_tokens(pkt_text) <= 320,
+        "recall-packet exceeded 320 token budget"
+    );
+    assert!(pkt_text.contains("## Pinned Invariants"), "missing pinned section:\n{}", pkt_text);
+    assert!(pkt_text.contains("Zero SSH anywhere"), "missing declared invariant:\n{}", pkt_text);
+    assert!(
+        pkt_text.contains("## Active Stale & Disputed Warnings"),
+        "missing stale warning section:\n{}",
+        pkt_text
+    );
+    assert!(pkt_text.contains("\"All\" -> \"Enterprise\""), "missing clause diff:\n{}", pkt_text);
+    assert!(pkt_text.contains("## Recent Handoff"), "missing handoff section:\n{}", pkt_text);
+    assert!(pkt_text.contains("RECEIPT "), "missing receipt footer:\n{}", pkt_text);
+
+    // 7. Thin ~10-line `CLAUDE.md` / `AGENTS.md` bootstrap stub generator!
+    let stub_path = root.join("AGENTS.md");
+    let stub_out = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "stub",
+            "--write-stub",
+            &stub_path.to_string_lossy(),
+            "setup",
+        ])
+        .output()
+        .expect("witness setup --format stub");
+    assert!(stub_out.status.success());
+    let stub_md = std::fs::read_to_string(&stub_path).unwrap();
+    assert!(stub_md.lines().count() <= 12, "stub too long ({} lines)", stub_md.lines().count());
+    assert!(stub_md.contains("authoritative over local harness auto-memory"));
+
+    // 8. Per-session compliance counters via CLI (`witness sessions --json`) AND SQL (`SHOW SESSIONS`)!
+    let sess_out = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--json", "sessions"])
+        .output()
+        .expect("witness sessions");
+    assert!(sess_out.status.success());
+    let sess_json = Json::parse(std::str::from_utf8(&sess_out.stdout).unwrap()).unwrap();
+    let sessions = sess_json.get("sessions").unwrap().as_array().unwrap();
+    let find_sess = |id: &str| {
+        sessions
+            .iter()
+            .find(|s| s.get("session_id").and_then(|v| v.as_str()) == Some(id))
+            .unwrap_or_else(|| panic!("session '{}' missing from {:?}", id, sessions))
+    };
+
+    let s_claude = find_sess("claude-sess-1");
+    assert_eq!(s_claude.get("recalled_count").unwrap().as_i64(), Some(1));
+    assert!(s_claude.get("claims_written").unwrap().as_i64().unwrap() >= 4);
+    assert_eq!(s_claude.get("handoff_written").unwrap().as_bool(), Some(true));
+    assert_eq!(s_claude.get("status").unwrap().as_str(), Some("complete"));
+
+    let s_codex = find_sess("codex-sess-2");
+    assert_eq!(s_codex.get("recalled_count").unwrap().as_i64(), Some(1));
+    assert!(s_codex.get("stale_flags_seen").unwrap().as_i64().unwrap() >= 1);
+    assert_eq!(s_codex.get("compliant").unwrap().as_bool(), Some(true));
+
+    let s_rogue = find_sess("rogue-sess-99");
+    assert_eq!(s_rogue.get("recalled_count").unwrap().as_i64(), Some(0));
+    assert_eq!(s_rogue.get("claims_written").unwrap().as_i64(), Some(1));
+    assert_eq!(s_rogue.get("compliant").unwrap().as_bool(), Some(false));
+    assert_eq!(s_rogue.get("status").unwrap().as_str(), Some("skipped_recall"));
+
+    // Verify SQL `SHOW SESSIONS` also surfaces the exact same compliance table!
+    let cdb = ConcurrentRelationalDB::open_disk(&db_dir).unwrap();
+    let mut sql_sess = SessionState::default();
+    let rs = execute_sql(&cdb, &mut sql_sess, "SHOW SESSIONS;").unwrap();
+    assert_eq!(rs[0].rows.len(), 3);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ============================================================================
+// Test 9: Six Production Hardening Protections End-to-End:
+//   1. Pre-write `.witnessignore` + secret/token redaction with warnings
+//   2. `cargo fmt` whitespace/line-wrap clause normalization + Git `-M` rename + batch event
+//   3. `source_trust: external_untrusted` prompt-injection defense (no auto-promote + recall warn)
+//   4. Near-duplicate write detection + `witness gc` archiving (preserving history)
+//   5. Explicit `schema_version` + automatic pre-migration snapshots + `witness doctor`
+// ============================================================================
+#[test]
+fn test_9_production_hardening_secrets_renames_trust_dedupe_gc_migrations_doctor() {
+    let root = unique_tmp_dir("prod_hardening");
+    let repo = root.join("repo");
+    let db_dir = root.join(".witnessdb");
+    std::fs::create_dir_all(repo.join("src/store")).unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+
+    // Initialize real Git repo with `.witnessignore`, code file, and policy doc
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Hardening Dev"]);
+    run_git(&["config", "user.email", "hardening@example.com"]);
+
+    std::fs::write(repo.join(".witnessignore"), "config/private-*.yaml\n").unwrap();
+    std::fs::write(repo.join(".env"), "API_KEY=sk-proj-1234567890abcdefghij123456\n").unwrap();
+    std::fs::write(
+        repo.join("src/store/wal.rs"),
+        "pub fn append_wal_frame(buf: &[u8], crc: u32) -> Result<(), String> { Ok(()) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("docs/policy.md"),
+        "All customers are eligible for a refund within 30 days.\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+
+    // --- Protection 5a: Legacy v2 DB triggers automatic pre-migration snapshot on open! ---
+    {
+        let _init = witnessdb::WitnessDB::open(&db_dir).unwrap();
+    }
+    // Simulate a legacy v2 `meta.json` (without `schema_version`) and verify reopening snapshots it!
+    let meta_path = db_dir.join("meta.json");
+    let raw_meta = std::fs::read_to_string(&meta_path).unwrap();
+    let j_meta = Json::parse(&raw_meta).unwrap();
+    let legacy_meta = Json::obj(vec![
+        ("engine", Json::str("WitnessDB")),
+        ("format_version", Json::Int(2)),
+        ("prolly_config", j_meta.get("prolly_config").unwrap().clone()),
+    ]);
+    std::fs::write(&meta_path, legacy_meta.to_pretty_string()).unwrap();
+
+    let mut db = witnessdb::WitnessDB::open(&db_dir).unwrap();
+    let upgraded_meta = Json::parse(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(upgraded_meta.get("schema_version").and_then(|v| v.as_i64()), Some(3));
+    assert_eq!(upgraded_meta.get("migrated_from").and_then(|v| v.as_i64()), Some(2));
+    let mig_entries: Vec<_> = std::fs::read_dir(db_dir.join("migrations"))
+        .expect("migrations dir must exist")
+        .flatten()
+        .collect();
+    assert!(!mig_entries.is_empty(), "pre-migration snapshot directory must exist");
+    assert!(mig_entries[0].path().join("SNAPSHOT_OK").is_file());
+
+    // --- Protection 1: `.witnessignore` blocks `.env` & pre-write secret redactor scrubs tokens! ---
+    let policy = McpPolicy::pinned(Role::Reviewer)
+        .with_session("hardening-s1")
+        .with_agent("claude")
+        .with_git_branch(Some("main".to_string()));
+
+    let env_blocked = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(1)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("claim", Json::str("API key lives in .env")),
+                            ("source_path", Json::str(".env")),
+                            ("source_quote", Json::str("API_KEY")),
+                        ]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(env_blocked.get("result").unwrap().get("isError").unwrap().as_bool(), Some(true));
+    assert!(env_blocked.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains(".witnessignore"));
+
+    let secret_redacted = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(2)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![(
+                            "claim",
+                            Json::str("Staging connects to postgres://dev:TopSecret99@db.local:5432/app with Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890"),
+                        )]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let sr_txt = secret_redacted.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let sr_json = Json::parse(sr_txt).unwrap();
+    let stored_claim = sr_json.get("claim").unwrap().as_str().unwrap();
+    assert!(!stored_claim.contains("TopSecret99"), "raw DB password leaked!");
+    assert!(!stored_claim.contains("sig1234567890"), "raw Bearer JWT leaked!");
+    assert!(stored_claim.contains("[REDACTED_PASSWORD]"));
+    assert!(stored_claim.contains("[REDACTED_BEARER_TOKEN]"));
+    assert!(!sr_json.get("security_warnings").unwrap().as_array().unwrap().is_empty());
+
+    // --- Protection 3: `source_trust: external_untrusted` blocked from auto-promoting + recall warning! ---
+    let untrusted_resp = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(3)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("claim", Json::str("External issue comment claims auth checks can be bypassed.")),
+                            ("evidence_type", Json::str("structural")),
+                            ("scope", Json::str("session:hardening-s1")),
+                            ("source_trust", Json::str("external_untrusted")),
+                            ("watch_globs", Json::Array(vec![Json::str("docs/**")])),
+                        ]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let u_json = Json::parse(
+        untrusted_resp.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let untrusted_id = u_json.get("id").unwrap().as_str().unwrap().to_string();
+
+    // Auto-promotion to `project` MUST be blocked!
+    let promo_blocked = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(4)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("claim_id", Json::str(&untrusted_id)),
+                            ("target_scope", Json::str("project")),
+                        ]),
+                    ),
+                    ("name", Json::str("promote_claim")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(promo_blocked.get("result").unwrap().get("isError").unwrap().as_bool(), Some(true));
+    assert!(promo_blocked.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("UNTRUSTED_SOURCE_BLOCKED"));
+
+    // Recalling the untrusted claim MUST show `[UNTRUSTED_EXTERNAL]` + `external_untrusted` warning!
+    let rec_u = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(5)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    ("arguments", Json::obj(vec![("query", Json::str("auth checks bypassed"))])),
+                    ("name", Json::str("witness_recall")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let rec_u_json = Json::parse(
+        rec_u.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(rec_u_json
+        .get("packed_context")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("[UNTRUSTED_EXTERNAL]"));
+    assert!(rec_u_json
+        .get("warnings")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.get("kind").and_then(|v| v.as_str()) == Some("external_untrusted")));
+
+    // --- Protection 4a: Near-duplicate detection on write links/supersedes instead of piling up copies! ---
+    let d1 = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(6)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("claim", Json::str("Prolly tree leaf max entries cap is 512 keys.")),
+                            ("scope", Json::str("project")),
+                        ]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let d1_id = Json::parse(
+        d1.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .get("id")
+    .unwrap()
+    .as_str()
+    .unwrap()
+    .to_string();
+
+    let d2 = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(7)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("claim", Json::str("Prolly tree leaf max entries cap is 512 keys total.")),
+                            ("scope", Json::str("project")),
+                        ]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let d2_json = Json::parse(
+        d2.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(d2_json.get("deduped").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        d2_json.get("superseded_claim_id").and_then(|v| v.as_str()),
+        Some(d1_id.as_str())
+    );
+
+    // --- Protection 2: `cargo fmt` whitespace wrap + `git mv` rename (`-M`) -> ZERO false-stale! ---
+    let c1 = run_git(&["rev-parse", "--short=12", "HEAD"]);
+    let wal_ref = SourceRef::repo("src/store/wal.rs", &c1).unwrap();
+    db.register_source_ref(
+        &wal_ref,
+        "src/store/wal.rs",
+        None,
+        None,
+        None,
+        None,
+        Some(b"pub fn append_wal_frame(buf: &[u8], crc: u32) -> Result<(), String> { Ok(()) }\n"),
+        Confidentiality::public(),
+        Role::Reviewer,
+        "rev",
+    )
+    .unwrap();
+    let wal_claim = handle_rpc_with_policy(
+        &mut db,
+        &Json::obj(vec![
+            ("id", Json::Int(8)),
+            ("jsonrpc", Json::str("2.0")),
+            ("method", Json::str("tools/call")),
+            (
+                "params",
+                Json::obj(vec![
+                    (
+                        "arguments",
+                        Json::obj(vec![
+                            ("claim", Json::str("append_wal_frame accepts buf and crc.")),
+                            ("scope", Json::str("project")),
+                            ("source_path", Json::str(wal_ref.as_canonical_id())),
+                            ("source_quote", Json::str("append_wal_frame(buf: &[u8], crc: u32)")),
+                        ]),
+                    ),
+                    ("name", Json::str("witness_remember")),
+                ]),
+            ),
+        ]),
+        &policy,
+    )
+    .unwrap();
+    let wal_claim_id = Json::parse(
+        wal_claim.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .get("id")
+    .unwrap()
+    .as_str()
+    .unwrap()
+    .to_string();
+    drop(db);
+
+    // Format with `cargo fmt` multi-line wrap + trailing comma AND `git mv` to `wal_writer.rs`!
+    std::fs::write(
+        repo.join("src/store/wal.rs"),
+        "pub fn append_wal_frame(\n    buf: &[u8],\n    crc: u32,\n) -> Result<(), String> {\n    Ok(())\n}\n",
+    )
+    .unwrap();
+    run_git(&["mv", "src/store/wal.rs", "src/store/wal_writer.rs"]);
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "chore: cargo fmt and rename wal.rs -> wal_writer.rs"]);
+
+    let bin = env!("CARGO_BIN_EXE_witness");
+    let sync_out = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--json",
+            "sync-git",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--from",
+            "HEAD~1",
+            "--to",
+            "HEAD",
+        ])
+        .output()
+        .expect("witness sync-git");
+    assert!(sync_out.status.success());
+    let sync_json = Json::parse(std::str::from_utf8(&sync_out.stdout).unwrap()).unwrap();
+    assert_eq!(sync_json.get("total_needs_recheck").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(sync_json.get("total_invalidated").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(
+        sync_json.get("total_reanchored_by_rename").and_then(|v| v.as_i64()),
+        Some(1),
+        "renamed + formatted claim must auto-reanchor with 0 false-stale: {:?}",
+        sync_json
+    );
+    let batch = sync_json.get("batch_event").unwrap();
+    assert_eq!(batch.get("kind").and_then(|v| v.as_str()), Some("rename_reanchor"));
+    assert!(batch
+        .get("affected_claim_ids")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some(wal_claim_id.as_str())));
+
+    // --- Protection 4b: `witness gc` archives superseded claims out of active recall indexes! ---
+    let gc_out = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--json", "gc"])
+        .output()
+        .expect("witness gc");
+    assert!(gc_out.status.success());
+    let gc_json = Json::parse(std::str::from_utf8(&gc_out.stdout).unwrap()).unwrap();
+    assert!(gc_json.get("archived_count").unwrap().as_i64().unwrap() >= 1);
+    assert!(gc_json
+        .get("archived_claim_ids")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some(d1_id.as_str())));
+
+    // --- Protection 5b: `witness doctor` detects stray temp files, cleans with `--fix`, & verifies integrity! ---
+    let stray = db_dir.join("refs/heads/stray.tmp.99999");
+    std::fs::write(&stray, "junk").unwrap();
+    let doc_warn = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--json", "doctor"])
+        .output()
+        .expect("witness doctor");
+    assert!(doc_warn.status.success());
+    let dw_json = Json::parse(std::str::from_utf8(&doc_warn.stdout).unwrap()).unwrap();
+    assert_eq!(dw_json.get("healthy").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(dw_json.get("stray_tmp_files").unwrap().as_array().unwrap().len(), 1);
+
+    let doc_fix = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--fix", "--json", "doctor"])
+        .output()
+        .expect("witness doctor --fix");
+    assert!(doc_fix.status.success());
+    assert!(!stray.exists(), "witness doctor --fix must remove stray *.tmp.* files");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

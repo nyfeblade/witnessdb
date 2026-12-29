@@ -127,6 +127,93 @@ impl GitGlobInvalidation {
 }
 
 #[derive(Clone, Debug)]
+pub struct GitRenamedSource {
+    pub old_path: String,
+    pub new_path: String,
+    pub similarity_score: u8,
+    pub old_source_id: String,
+    pub new_source_id: String,
+    pub reanchored: Vec<String>,
+    pub needs_recheck: Vec<NeedsRecheckItem>,
+    pub directly_invalidated: Vec<String>,
+    pub cascaded_stale: Vec<CascadedStaleNode>,
+}
+
+impl GitRenamedSource {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            (
+                "cascaded_stale",
+                Json::Array(self.cascaded_stale.iter().map(|c| c.to_json()).collect()),
+            ),
+            (
+                "directly_invalidated",
+                Json::Array(self.directly_invalidated.iter().map(Json::str).collect()),
+            ),
+            (
+                "needs_recheck",
+                Json::Array(self.needs_recheck.iter().map(|n| n.to_json()).collect()),
+            ),
+            ("new_path", Json::str(&self.new_path)),
+            ("new_source_id", Json::str(&self.new_source_id)),
+            ("old_path", Json::str(&self.old_path)),
+            ("old_source_id", Json::str(&self.old_source_id)),
+            (
+                "reanchored",
+                Json::Array(self.reanchored.iter().map(Json::str).collect()),
+            ),
+            ("similarity_score", Json::Int(self.similarity_score as i64)),
+        ])
+    }
+}
+
+/// Collapsible bulk invalidation/re-anchoring summary for a single Git commit or refactor.
+#[derive(Clone, Debug)]
+pub struct GitSyncBatchEvent {
+    pub batch_id: String,
+    pub commit: String,
+    pub kind: String,
+    pub affected_count: usize,
+    pub reanchored_count: usize,
+    pub renamed_files_count: usize,
+    pub needs_recheck_count: usize,
+    pub invalidated_count: usize,
+    pub cascaded_stale_count: usize,
+    pub summary: String,
+    pub affected_claim_ids: Vec<String>,
+}
+
+impl GitSyncBatchEvent {
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            (
+                "affected_claim_ids",
+                Json::Array(self.affected_claim_ids.iter().map(Json::str).collect()),
+            ),
+            ("affected_count", Json::Int(self.affected_count as i64)),
+            ("batch_id", Json::str(&self.batch_id)),
+            (
+                "cascaded_stale_count",
+                Json::Int(self.cascaded_stale_count as i64),
+            ),
+            ("commit", Json::str(&self.commit)),
+            ("invalidated_count", Json::Int(self.invalidated_count as i64)),
+            ("kind", Json::str(&self.kind)),
+            (
+                "needs_recheck_count",
+                Json::Int(self.needs_recheck_count as i64),
+            ),
+            ("reanchored_count", Json::Int(self.reanchored_count as i64)),
+            (
+                "renamed_files_count",
+                Json::Int(self.renamed_files_count as i64),
+            ),
+            ("summary", Json::str(&self.summary)),
+        ])
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct GitSyncReport {
     pub repo_root: String,
     pub from_commit: Option<String>,
@@ -134,7 +221,9 @@ pub struct GitSyncReport {
     pub tracked_sources_checked: usize,
     pub changed_files_scanned: usize,
     pub superseded: Vec<GitSyncedSource>,
+    pub renamed_reanchored: Vec<GitRenamedSource>,
     pub glob_invalidated: Vec<GitGlobInvalidation>,
+    pub batch_event: Option<GitSyncBatchEvent>,
     pub skipped_unchanged: usize,
     pub dry_run: bool,
 }
@@ -144,7 +233,12 @@ impl GitSyncReport {
         self.superseded
             .iter()
             .map(|s| s.directly_invalidated.len())
-            .sum()
+            .sum::<usize>()
+            + self
+                .renamed_reanchored
+                .iter()
+                .map(|r| r.directly_invalidated.len())
+                .sum::<usize>()
     }
 
     pub fn total_needs_recheck(&self) -> usize {
@@ -152,6 +246,11 @@ impl GitSyncReport {
             .iter()
             .map(|s| s.needs_recheck.len())
             .sum::<usize>()
+            + self
+                .renamed_reanchored
+                .iter()
+                .map(|r| r.needs_recheck.len())
+                .sum::<usize>()
             + self.glob_invalidated.len()
     }
 
@@ -161,14 +260,33 @@ impl GitSyncReport {
             .map(|s| s.cascaded_stale.len())
             .sum::<usize>()
             + self
+                .renamed_reanchored
+                .iter()
+                .map(|r| r.cascaded_stale.len())
+                .sum::<usize>()
+            + self
                 .glob_invalidated
                 .iter()
                 .map(|g| g.cascaded_stale.len())
                 .sum::<usize>()
     }
 
+    pub fn total_reanchored_by_rename(&self) -> usize {
+        self.renamed_reanchored
+            .iter()
+            .map(|r| r.reanchored.len())
+            .sum()
+    }
+
     pub fn to_json(&self) -> Json {
         Json::obj(vec![
+            (
+                "batch_event",
+                self.batch_event
+                    .as_ref()
+                    .map(|b| b.to_json())
+                    .unwrap_or(Json::Null),
+            ),
             (
                 "changed_files_scanned",
                 Json::Int(self.changed_files_scanned as i64),
@@ -184,6 +302,10 @@ impl GitSyncReport {
             (
                 "glob_invalidated",
                 Json::Array(self.glob_invalidated.iter().map(|g| g.to_json()).collect()),
+            ),
+            (
+                "renamed_reanchored",
+                Json::Array(self.renamed_reanchored.iter().map(|r| r.to_json()).collect()),
             ),
             ("repo_root", Json::str(&self.repo_root)),
             ("skipped_unchanged", Json::Int(self.skipped_unchanged as i64)),
@@ -205,6 +327,10 @@ impl GitSyncReport {
                 Json::Int(self.total_needs_recheck() as i64),
             ),
             (
+                "total_reanchored_by_rename",
+                Json::Int(self.total_reanchored_by_rename() as i64),
+            ),
+            (
                 "tracked_sources_checked",
                 Json::Int(self.tracked_sources_checked as i64),
             ),
@@ -212,14 +338,18 @@ impl GitSyncReport {
     }
 
     /// Compact 1-line summary suitable for `--quiet` hook alerts (prints only when beliefs break)
-    /// or full summary for manual `witness sync`.
+    /// or full summary for manual `witness sync`. Collapses bulk refactors (`>= 6` claims) into
+    /// one batch line to avoid flooding review feeds.
     pub fn format_summary(&self) -> String {
         let prefix = if self.dry_run {
             "[witnessdb dry-run]"
         } else {
             "[witnessdb]"
         };
-        if self.superseded.is_empty() && self.glob_invalidated.is_empty() {
+        if self.superseded.is_empty()
+            && self.renamed_reanchored.is_empty()
+            && self.glob_invalidated.is_empty()
+        {
             return format!(
                 "{} sync @{}: up to date (tracked_sources={}, changed_files={}, skipped={})",
                 prefix,
@@ -230,20 +360,41 @@ impl GitSyncReport {
             );
         }
         let mut lines = Vec::new();
+        if let Some(ref batch) = self.batch_event {
+            if batch.affected_count >= 6 {
+                lines.push(format!("{} BATCH {} — {}", prefix, batch.batch_id, batch.summary));
+                return lines.join("\n");
+            }
+        }
         let inv = self.total_invalidated();
         let rec = self.total_needs_recheck();
         let casc = self.total_cascaded_stale();
-        let paths: Vec<&str> = self.superseded.iter().map(|s| s.path.as_str()).collect();
+        let paths: Vec<&str> = self
+            .superseded
+            .iter()
+            .map(|s| s.path.as_str())
+            .chain(self.renamed_reanchored.iter().map(|r| r.new_path.as_str()))
+            .collect();
         lines.push(format!(
             "{} sync @{}: {} source(s) superseded ({}) -> {} needs_recheck, {} invalidated, {} cascaded stale",
             prefix,
             self.to_commit,
-            self.superseded.len(),
+            self.superseded.len() + self.renamed_reanchored.len(),
             paths.join(", "),
             rec,
             inv,
             casc
         ));
+        for r in &self.renamed_reanchored {
+            lines.push(format!(
+                "  - [rename R{}] {} -> {} | reanchored=[{}] | needs_recheck={}",
+                r.similarity_score,
+                r.old_path,
+                r.new_path,
+                r.reanchored.join(", "),
+                r.needs_recheck.len()
+            ));
+        }
         for s in &self.superseded {
             let del = if s.deleted_in_git { " [DELETED]" } else { "" };
             let mut detail = format!("  - {} -> {}{}", s.old_source_id, s.new_source_id, del);
@@ -335,24 +486,26 @@ pub fn sync_from_git(
             tracked_sources_checked: 0,
             changed_files_scanned: 0,
             superseded: Vec::new(),
+            renamed_reanchored: Vec::new(),
             glob_invalidated: Vec::new(),
+            batch_event: None,
             skipped_unchanged: 0,
             dry_run: opts.dry_run,
         });
     }
 
-    // 2. Narrow candidate paths via read-only `git diff-tree` when `from_rev` is provided,
-    //    or check every tracked active `repo:` path against `to_full` when running full sync.
-    //    Also capture the full `all_changed_files` set for `structural` / `empirical` glob matching!
-    let (resolved_from, candidate_paths, all_changed_files, changed_files_scanned) = match &opts.from_rev {
+    // 2. Narrow candidate paths via read-only `git diff-tree -M` (with rename detection!)
+    //    when `from_rev` is provided, or check every tracked active `repo:` path against `to_full`.
+    let (resolved_from, candidate_paths, renames, all_changed_files, changed_files_scanned) = match &opts.from_rev {
         Some(from_rev) => {
             if let Ok(from_full) = git_stdout(
                 &repo_root_path,
                 &["rev-parse", "--verify", &format!("{}^{{commit}}", from_rev)],
             ) {
-                let changed = git_diff_paths(&repo_root_path, Some(&from_full), &to_full)?;
-                let scanned = changed.len();
-                let filtered: Vec<String> = changed
+                let diff = git_diff_changes(&repo_root_path, Some(&from_full), &to_full)?;
+                let scanned = diff.changed_paths.len() + diff.renames.len();
+                let filtered: Vec<String> = diff
+                    .changed_paths
                     .iter()
                     .filter(|p| active_by_path.contains_key(p.as_str()))
                     .cloned()
@@ -360,48 +513,122 @@ pub fn sync_from_git(
                 let from_short =
                     git_stdout(&repo_root_path, &["rev-parse", "--short=12", &from_full])
                         .unwrap_or(from_full);
-                (Some(from_short), filtered, changed, scanned)
+                (Some(from_short), filtered, diff.renames, diff.changed_paths, scanned)
             } else if from_rev == "HEAD~1" {
-                let changed = git_diff_paths(&repo_root_path, None, &to_full)?;
-                let scanned = changed.len();
-                let filtered: Vec<String> = changed
+                let diff = git_diff_changes(&repo_root_path, None, &to_full)?;
+                let scanned = diff.changed_paths.len() + diff.renames.len();
+                let filtered: Vec<String> = diff
+                    .changed_paths
                     .iter()
                     .filter(|p| active_by_path.contains_key(p.as_str()))
                     .cloned()
                     .collect();
-                (None, filtered, changed, scanned)
+                (None, filtered, diff.renames, diff.changed_paths, scanned)
             } else {
                 let all_paths: Vec<String> = active_by_path.keys().cloned().collect();
                 let n = all_paths.len();
-                (None, all_paths, Vec::new(), n)
+                (None, all_paths, Vec::new(), Vec::new(), n)
             }
         }
         None => {
             let all_paths: Vec<String> = active_by_path.keys().cloned().collect();
             let prev_commit = read_last_sync_commit(harness).ok().flatten();
-            let glob_changed = if let Some(ref prev) = prev_commit {
+            let diff = if let Some(ref prev) = prev_commit {
                 if prev == &to_full {
-                    Vec::new()
+                    GitDiffChanges::default()
                 } else {
-                    git_diff_paths(&repo_root_path, Some(prev), &to_full).unwrap_or_default()
+                    git_diff_changes(&repo_root_path, Some(prev), &to_full).unwrap_or_default()
                 }
             } else if let Ok(parent_full) = git_stdout(
                 &repo_root_path,
                 &["rev-parse", "--verify", &format!("{}~1^{{commit}}", to_full)],
             ) {
-                git_diff_paths(&repo_root_path, Some(&parent_full), &to_full).unwrap_or_default()
+                git_diff_changes(&repo_root_path, Some(&parent_full), &to_full).unwrap_or_default()
             } else {
-                git_diff_paths(&repo_root_path, None, &to_full).unwrap_or_default()
+                git_diff_changes(&repo_root_path, None, &to_full).unwrap_or_default()
             };
-            let n = all_paths.len().max(glob_changed.len());
-            (None, all_paths, glob_changed, n)
+            let renamed_old: BTreeSet<&str> = diff.renames.iter().map(|(o, _, _)| o.as_str()).collect();
+            let non_renamed_paths: Vec<String> = all_paths
+                .into_iter()
+                .filter(|p| !renamed_old.contains(p.as_str()))
+                .collect();
+            let n = non_renamed_paths.len().max(diff.changed_paths.len() + diff.renames.len());
+            (None, non_renamed_paths, diff.renames, diff.changed_paths, n)
         }
     };
 
     let mut superseded = Vec::new();
+    let mut renamed_reanchored = Vec::new();
     let mut skipped_unchanged = 0usize;
 
+    // 2a. Auto-reanchor renamed files detected via read-only `git diff-tree -M` so moving a file
+    //     does NOT trigger false-stale storms on unchanged claims!
+    let mut renamed_old_paths: BTreeSet<String> = BTreeSet::new();
+    for (old_path, new_path, sim_score) in &renames {
+        let Some(old_sources) = active_by_path.get(old_path) else {
+            continue;
+        };
+        renamed_old_paths.insert(old_path.clone());
+        let (deleted_in_git, new_body) = git_read_blob_at(&repo_root_path, &to_full, new_path)?;
+        if deleted_in_git {
+            continue;
+        }
+        let Ok(new_ref) = SourceRef::repo(new_path, &to_short) else {
+            continue;
+        };
+        let new_id = new_ref.as_canonical_id();
+        for (_, old_src) in old_sources {
+            if encrypted_ids.contains(&old_src.id) {
+                skipped_unchanged += 1;
+                continue;
+            }
+            if opts.dry_run {
+                renamed_reanchored.push(GitRenamedSource {
+                    old_path: old_path.clone(),
+                    new_path: new_path.clone(),
+                    similarity_score: *sim_score,
+                    old_source_id: old_src.id.clone(),
+                    new_source_id: new_id.clone(),
+                    reanchored: Vec::new(),
+                    needs_recheck: Vec::new(),
+                    directly_invalidated: Vec::new(),
+                    cascaded_stale: Vec::new(),
+                });
+                continue;
+            }
+            let url = format!("git://{}/{}", to_short, new_path);
+            let ripple = harness
+                .supersede_source(
+                    &old_src.id,
+                    &new_ref,
+                    new_path,
+                    Some(&url),
+                    Some(SourceType::OfficialDoc),
+                    &new_body,
+                    old_src.confidentiality.clone(),
+                    Role::Maintainer,
+                    "git-sync-rename",
+                )
+                .map_err(|e| e.to_string())?;
+            renamed_reanchored.push(GitRenamedSource {
+                old_path: old_path.clone(),
+                new_path: new_path.clone(),
+                similarity_score: *sim_score,
+                old_source_id: ripple.old_source_id,
+                new_source_id: ripple.new_source_id,
+                reanchored: ripple.still_backed,
+                needs_recheck: ripple.needs_recheck,
+                directly_invalidated: ripple.directly_invalidated,
+                cascaded_stale: ripple.cascaded_stale,
+            });
+        }
+    }
+
+    // 2b. Process non-renamed modified/deleted tracked files.
     for path in candidate_paths {
+        if renamed_old_paths.contains(&path) {
+            continue;
+        }
         let Some(old_sources) = active_by_path.get(&path) else {
             continue;
         };
@@ -477,11 +704,16 @@ pub fn sync_from_git(
         }
     }
 
-    // 3. Evaluate `structural` and `empirical` claims with watched globs against ALL changed files
-    //    (including files superseded above), cascading `derived` dependents and skipping `declared`!
+    // 3. Evaluate `structural` and `empirical` claims with watched globs against changed files
+    //    (skipping 100%-identical pure renames so moving a file doesn't cause false glob storms).
     let mut combined_changed: BTreeSet<String> = all_changed_files.into_iter().collect();
     for s in &superseded {
         combined_changed.insert(s.path.clone());
+    }
+    for (_, new_p, score) in &renames {
+        if *score < 100 {
+            combined_changed.insert(new_p.clone());
+        }
     }
     let changed_list: Vec<String> = combined_changed.into_iter().collect();
     let glob_invalidated = if has_watch_globs && !changed_list.is_empty() {
@@ -494,6 +726,9 @@ pub fn sync_from_git(
         let _ = write_last_sync_commit(harness, &to_full);
     }
 
+    // 4. Build one collapsible bulk batch event grouping all affected/reanchored claims for this commit.
+    let batch_event = build_sync_batch_event(&to_short, &superseded, &renamed_reanchored, &glob_invalidated);
+
     Ok(GitSyncReport {
         repo_root,
         from_commit: resolved_from,
@@ -501,9 +736,111 @@ pub fn sync_from_git(
         tracked_sources_checked,
         changed_files_scanned,
         superseded,
+        renamed_reanchored,
         glob_invalidated,
+        batch_event,
         skipped_unchanged,
         dry_run: opts.dry_run,
+    })
+}
+
+fn build_sync_batch_event(
+    to_commit: &str,
+    superseded: &[GitSyncedSource],
+    renamed: &[GitRenamedSource],
+    glob_inv: &[GitGlobInvalidation],
+) -> Option<GitSyncBatchEvent> {
+    let mut affected_ids: BTreeSet<String> = BTreeSet::new();
+    let mut reanchored_count = 0usize;
+    let mut needs_recheck_count = 0usize;
+    let mut invalidated_count = 0usize;
+    let mut cascaded_stale_count = 0usize;
+
+    for s in superseded {
+        for n in &s.needs_recheck {
+            affected_ids.insert(n.assertion_id.clone());
+            needs_recheck_count += 1;
+        }
+        for d in &s.directly_invalidated {
+            affected_ids.insert(d.clone());
+            invalidated_count += 1;
+        }
+        for c in &s.cascaded_stale {
+            affected_ids.insert(c.assertion_id.clone());
+            cascaded_stale_count += 1;
+        }
+    }
+    for r in renamed {
+        for id in &r.reanchored {
+            affected_ids.insert(id.clone());
+            reanchored_count += 1;
+        }
+        for n in &r.needs_recheck {
+            affected_ids.insert(n.assertion_id.clone());
+            needs_recheck_count += 1;
+        }
+        for d in &r.directly_invalidated {
+            affected_ids.insert(d.clone());
+            invalidated_count += 1;
+        }
+        for c in &r.cascaded_stale {
+            affected_ids.insert(c.assertion_id.clone());
+            cascaded_stale_count += 1;
+        }
+    }
+    for g in glob_inv {
+        affected_ids.insert(g.assertion_id.clone());
+        needs_recheck_count += 1;
+        for c in &g.cascaded_stale {
+            affected_ids.insert(c.assertion_id.clone());
+            cascaded_stale_count += 1;
+        }
+    }
+
+    if affected_ids.is_empty() {
+        return None;
+    }
+
+    let stale_total = needs_recheck_count + invalidated_count + cascaded_stale_count;
+    let kind = if !renamed.is_empty() && stale_total == 0 {
+        "rename_reanchor"
+    } else if !renamed.is_empty() || stale_total >= 4 {
+        "refactor_batch"
+    } else {
+        "source_update"
+    };
+    let summary = if kind == "rename_reanchor" {
+        format!(
+            "{} claim(s) auto-reanchored by {} renamed file(s) @{} (0 false-stale)",
+            reanchored_count,
+            renamed.len(),
+            to_commit
+        )
+    } else {
+        format!(
+            "{} claim(s) affected by {} @{} ({} needs_recheck, {} invalidated, {} cascaded stale, {} reanchored)",
+            affected_ids.len(),
+            if !renamed.is_empty() { "rename/refactor" } else { "refactor/commit" },
+            to_commit,
+            needs_recheck_count,
+            invalidated_count,
+            cascaded_stale_count,
+            reanchored_count
+        )
+    };
+
+    Some(GitSyncBatchEvent {
+        batch_id: format!("sync-{}", to_commit),
+        commit: to_commit.to_string(),
+        kind: kind.to_string(),
+        affected_count: affected_ids.len(),
+        reanchored_count,
+        renamed_files_count: renamed.len(),
+        needs_recheck_count,
+        invalidated_count,
+        cascaded_stale_count,
+        summary,
+        affected_claim_ids: affected_ids.into_iter().collect(),
     })
 }
 
@@ -838,17 +1175,26 @@ fn git_stdout(repo_dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Read-only `git diff-tree -z --no-commit-id --name-status --no-renames -r` returning
-/// normalized relative paths touched between `from_commit` (or `--root`) and `to_commit`.
-fn git_diff_paths(
+#[derive(Clone, Debug, Default)]
+struct GitDiffChanges {
+    changed_paths: Vec<String>,
+    /// `(old_path, new_path, similarity_score_0_to_100)` detected via read-only `git diff-tree -M`.
+    renames: Vec<(String, String, u8)>,
+}
+
+/// Read-only `git diff-tree -z --no-commit-id --name-status -M -r` returning modified/deleted
+/// paths AND detected renames (`R<score>`) between `from_commit` (or `--root`) and `to_commit`.
+/// Also detects whitespace-reformatted renames (`cargo fmt` + `git mv` on tiny files where Git's
+/// line-diff similarity drops below 50%) by comparing formatting-normalized file content.
+fn git_diff_changes(
     repo_root: &Path,
     from_commit: Option<&str>,
     to_commit: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<GitDiffChanges, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo_root)
-        .args(["diff-tree", "-z", "--no-commit-id", "--name-status", "--no-renames", "-r"]);
+        .args(["diff-tree", "-z", "--no-commit-id", "--name-status", "-M", "-r"]);
     if let Some(from) = from_commit {
         cmd.arg(from).arg(to_commit);
     } else {
@@ -864,20 +1210,89 @@ fn git_diff_paths(
         ));
     }
 
-    let mut paths = BTreeSet::new();
+    let mut changed = BTreeSet::new();
+    let mut added = Vec::new();
+    let mut deleted = Vec::new();
+    let mut renames = Vec::new();
     let mut parts = out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
-    while let Some(_status) = parts.next() {
-        if let Some(path_bytes) = parts.next() {
+    while let Some(status_bytes) = parts.next() {
+        let status = String::from_utf8_lossy(status_bytes);
+        if status.starts_with('R') || status.starts_with('C') {
+            let score = status[1..].parse::<u8>().unwrap_or(100);
+            if let (Some(old_b), Some(new_b)) = (parts.next(), parts.next()) {
+                let old_p = String::from_utf8_lossy(old_b)
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .to_string();
+                let new_p = String::from_utf8_lossy(new_b)
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .to_string();
+                if status.starts_with('R') && !old_p.is_empty() && !new_p.is_empty() {
+                    renames.push((old_p, new_p, score));
+                } else if !new_p.is_empty() {
+                    changed.insert(new_p);
+                }
+            }
+        } else if let Some(path_bytes) = parts.next() {
             let p = String::from_utf8_lossy(path_bytes)
                 .trim_start_matches("./")
                 .trim_start_matches('/')
                 .to_string();
             if !p.is_empty() {
-                paths.insert(p);
+                if status.starts_with('A') {
+                    added.push(p.clone());
+                } else if status.starts_with('D') {
+                    deleted.push(p.clone());
+                }
+                changed.insert(p);
             }
         }
     }
-    Ok(paths.into_iter().collect())
+
+    // Whitespace/formatting-normalized rename fallback: catches `cargo fmt` + `git mv` even on
+    // small 1-line files where Git's line-based `-M` drops below 50% similarity!
+    if let Some(from) = from_commit {
+        if !deleted.is_empty() && !added.is_empty() && deleted.len() * added.len() <= 64 {
+            let mut matched_added: BTreeSet<String> = BTreeSet::new();
+            for del_p in &deleted {
+                let Ok((false, old_bytes)) = git_read_blob_at(repo_root, from, del_p) else {
+                    continue;
+                };
+                let Ok(old_txt) = std::str::from_utf8(&old_bytes) else {
+                    continue;
+                };
+                let old_norm = crate::engine::world::normalize_clause_for_hash(old_txt);
+                if old_norm.is_empty() {
+                    continue;
+                }
+                for add_p in &added {
+                    if matched_added.contains(add_p) {
+                        continue;
+                    }
+                    let Ok((false, new_bytes)) = git_read_blob_at(repo_root, to_commit, add_p) else {
+                        continue;
+                    };
+                    let Ok(new_txt) = std::str::from_utf8(&new_bytes) else {
+                        continue;
+                    };
+                    let new_norm = crate::engine::world::normalize_clause_for_hash(new_txt);
+                    if new_norm == old_norm {
+                        renames.push((del_p.clone(), add_p.clone(), 100));
+                        matched_added.insert(add_p.clone());
+                        changed.remove(del_p);
+                        changed.remove(add_p);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(GitDiffChanges {
+        changed_paths: changed.into_iter().collect(),
+        renames,
+    })
 }
 
 /// Read file bytes at `<commit>:<path>` via read-only `git show`.

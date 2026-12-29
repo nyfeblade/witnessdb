@@ -36,8 +36,8 @@ use crate::model::{
     AgreementState, ApprovalRecord, Assertion, CommitLane, CompletenessWitness, Confidentiality,
     EvidenceGrounding, EvidenceLevel, EvidenceType, FreshnessState, GapEvent, KeySpec,
     LifecycleState, MemoryTier, MergePolicy, MountAccess, Polarity, PrecedenceRule, Procedure,
-    Provenance, Role, ScopeKind, SourceArtifact, SourceRef, SourceType, Status, TriState,
-    ValidWindow, Value, WatchEvent, WatchSpec,
+    Provenance, Role, ScopeKind, SourceArtifact, SourceRef, SourceTrust, SourceType, Status,
+    TriState, ValidWindow, Value, WatchEvent, WatchSpec,
 };
 use crate::storage::repo::now_ms;
 use crate::storage::{Commit, DeltaBundle, DiffEntry, ProllyTree, Repo};
@@ -70,6 +70,10 @@ impl WitnessDB {
 
     pub fn repo(&self) -> &Repo {
         &self.repo
+    }
+
+    pub fn repo_mut(&mut self) -> &mut Repo {
+        &mut self.repo
     }
 
     /// Refresh on-disk CAS segments and branch refs under a shared cross-process lock.
@@ -156,6 +160,16 @@ impl WitnessDB {
                 state,
             });
         }
+        let trust = src_assertion.effective_source_trust();
+        if trust == SourceTrust::ExternalUntrusted
+            && matches!(target_scope, ScopeKind::Project | ScopeKind::Global)
+        {
+            return Err(MemoryError::UntrustedSourceBlocked {
+                claim_id: claim_id.to_string(),
+                reason: "external_untrusted source cannot auto-promote to project/global invariant"
+                    .to_string(),
+            });
+        }
         let ev_type = src_assertion.effective_evidence_type();
         let upgraded_tier = match src_assertion.effective_tier() {
             MemoryTier::Pinned => MemoryTier::Pinned,
@@ -228,6 +242,7 @@ impl WitnessDB {
             agreement: Some(AgreementState::Uncontested),
             lifecycle: Some(LifecycleState::Active),
             evidence_type: Some(ev_type),
+            source_trust: Some(trust),
             watch_globs: src_assertion.watch_globs.clone(),
             git_branch: src_assertion.git_branch.clone(),
             env: src_assertion.env.clone(),
@@ -312,6 +327,12 @@ impl WitnessDB {
                     skipped.push(SessionExitSkipped {
                         claim_id: cid,
                         reason: format!("not promotable ({})", state.summary()),
+                    });
+                }
+                Err(MemoryError::UntrustedSourceBlocked { reason, .. }) => {
+                    skipped.push(SessionExitSkipped {
+                        claim_id: cid,
+                        reason,
                     });
                 }
                 Err(MemoryError::NotFound(msg)) => {
@@ -459,6 +480,7 @@ impl WitnessDB {
             Some(bytes) if !bytes.is_empty() => self.repo.cas().put(bytes)?,
             _ => ContentHash::ZERO,
         };
+        let inferred_trust = SourceTrust::infer_from_ref(&id, url);
         let src = SourceArtifact {
             id: id.clone(),
             name: name.to_string(),
@@ -469,6 +491,7 @@ impl WitnessDB {
             content_hash,
             confidentiality,
             notes: None,
+            source_trust: Some(inferred_trust),
         };
         let mut edits = BTreeMap::new();
         edits.insert(b"meta/seq".to_vec(), Some(seq_bytes));
@@ -542,6 +565,7 @@ impl WitnessDB {
         let resolved_url = url
             .map(|u| u.to_string())
             .unwrap_or_else(|| source_ref.default_url());
+        let inferred_trust = SourceTrust::infer_from_ref(&id, &resolved_url);
         let src = SourceArtifact {
             id: id.clone(),
             name: name.to_string(),
@@ -552,6 +576,7 @@ impl WitnessDB {
             content_hash,
             confidentiality,
             notes: None,
+            source_trust: Some(inferred_trust),
         };
         let mut edits = BTreeMap::new();
         edits.insert(
@@ -871,6 +896,7 @@ impl WitnessDB {
             || meta.agreement.is_some()
             || meta.lifecycle.is_some()
             || meta.evidence_type.is_some()
+            || meta.source_trust.is_some()
             || !meta.watch_globs.is_empty()
             || meta.git_branch.is_some()
             || meta.env.is_some()
@@ -878,7 +904,17 @@ impl WitnessDB {
             || meta.tier.is_some()
             || meta.ttl_ms.is_some()
             || meta.half_life_ms.is_some();
-        if has_mem_meta {
+        // Propagate `external_untrusted` taint from ANY cited SourceArtifact automatically!
+        let mut inherited_untrusted = false;
+        for sid in &assertion.source_ids {
+            if let Ok(Some(src)) = crate::engine::commit::load_source(&tree, sid) {
+                if src.effective_source_trust() == SourceTrust::ExternalUntrusted {
+                    inherited_untrusted = true;
+                    break;
+                }
+            }
+        }
+        if has_mem_meta || inherited_untrusted {
             assertion.memory_scope = meta.scope;
             assertion.memory_tier = meta.tier;
             assertion.ttl_ms = meta.ttl_ms;
@@ -887,6 +923,11 @@ impl WitnessDB {
             assertion.git_branch = meta.git_branch;
             assertion.env = meta.env;
             assertion.evidence_type = meta.evidence_type;
+            assertion.source_trust = if inherited_untrusted {
+                Some(SourceTrust::ExternalUntrusted)
+            } else {
+                meta.source_trust
+            };
 
             let ev_type = assertion.effective_evidence_type();
             let resolved_evidence = match meta.evidence {

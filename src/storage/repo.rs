@@ -83,6 +83,11 @@ impl Commit {
     }
 }
 
+/// Current on-disk metadata schema version (`meta.json`).
+/// Opening an older DB triggers an automatic pre-migration snapshot under `<db_dir>/migrations/`
+/// before atomically upgrading `meta.json`.
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+
 /// Portable content-addressed chunk bundle for local-first peer delta replication.
 #[derive(Clone, Debug)]
 pub struct DeltaBundle {
@@ -168,18 +173,35 @@ impl Repo {
         let _init_lock = DbFileLock::exclusive(&dir)?;
         let cas = CasStore::open_disk(&dir)?;
 
-        // Load persisted ProllyConfig (including the repository's 128-bit SipHash boundary seed)
-        // from `meta.json`, or initialize a fresh cryptographic seed on new databases!
+        // Load persisted ProllyConfig + explicit `schema_version` from `meta.json`.
+        // If an existing DB has an older `schema_version`, create an automatic pre-migration
+        // snapshot backup under `<db_dir>/migrations/` BEFORE upgrading `meta.json`!
         let meta_path = dir.join("meta.json");
         let prolly_config = if meta_path.exists() {
             let txt = fs::read_to_string(&meta_path)
                 .map_err(|e| format!("failed to read meta.json: {}", e))?;
             let j = Json::parse(&txt)?;
-            if let Some(pc) = j.get("prolly_config") {
+            let stored_schema = j
+                .get("schema_version")
+                .or_else(|| j.get("format_version"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(2) as u32;
+            if stored_schema > CURRENT_SCHEMA_VERSION {
+                return Err(format!(
+                    "database schema_version {} is newer than this witness binary (supports up to {}); please upgrade witness",
+                    stored_schema, CURRENT_SCHEMA_VERSION
+                ));
+            }
+            let cfg = if let Some(pc) = j.get("prolly_config") {
                 ProllyConfig::from_json(pc)?
             } else {
                 explicit_cfg.unwrap_or_default()
+            };
+            if stored_schema < CURRENT_SCHEMA_VERSION {
+                create_pre_migration_snapshot(&dir, stored_schema, CURRENT_SCHEMA_VERSION)?;
+                write_meta_atomic_with_migration(&meta_path, &cfg, Some(stored_schema))?;
             }
+            cfg
         } else {
             let cfg = explicit_cfg.unwrap_or_else(ProllyConfig::with_random_seed);
             write_meta_atomic(&meta_path, &cfg)?;
@@ -685,12 +707,26 @@ impl Repo {
 }
 
 fn write_meta_atomic(meta_path: &Path, cfg: &ProllyConfig) -> Result<(), String> {
+    write_meta_atomic_with_migration(meta_path, cfg, None)
+}
+
+fn write_meta_atomic_with_migration(
+    meta_path: &Path,
+    cfg: &ProllyConfig,
+    migrated_from: Option<u32>,
+) -> Result<(), String> {
     use std::io::Write;
-    let meta = Json::obj(vec![
+    let mut fields = vec![
         ("engine", Json::str("WitnessDB")),
         ("format_version", Json::Int(2)),
         ("prolly_config", cfg.to_json()),
-    ]);
+        ("schema_version", Json::Int(CURRENT_SCHEMA_VERSION as i64)),
+    ];
+    if let Some(old_v) = migrated_from {
+        fields.push(("migrated_from", Json::Int(old_v as i64)));
+        fields.push(("migrated_at_ms", Json::Int(now_ms() as i64)));
+    }
+    let meta = Json::obj(fields);
     let tmp = meta_path.with_extension(format!("json.tmp.{}", std::process::id()));
     {
         let mut f = fs::File::create(&tmp).map_err(|e| format!("create meta tmp: {}", e))?;
@@ -702,6 +738,56 @@ fn write_meta_atomic(meta_path: &Path, cfg: &ProllyConfig) -> Result<(), String>
     if let Some(parent) = meta_path.parent() {
         if let Ok(df) = fs::File::open(parent) {
             let _ = df.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Automatically copy `meta.json`, `HEAD`, `refs/`, `objects/`, and `wal/` into a crash-safe
+/// pre-migration snapshot directory before upgrading an older DB schema version!
+fn create_pre_migration_snapshot(
+    db_dir: &Path,
+    from_ver: u32,
+    to_ver: u32,
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let snap_dir = db_dir
+        .join("migrations")
+        .join(format!("pre-v{}-to-v{}-{}", from_ver, to_ver, now_ms()));
+    fs::create_dir_all(&snap_dir)
+        .map_err(|e| format!("create pre-migration snapshot dir {:?}: {}", snap_dir, e))?;
+
+    for file_name in ["meta.json", "HEAD"] {
+        let src = db_dir.join(file_name);
+        if src.is_file() {
+            fs::copy(&src, snap_dir.join(file_name))
+                .map_err(|e| format!("snapshot copy {}: {}", file_name, e))?;
+        }
+    }
+    for sub_dir in ["refs", "objects", "wal"] {
+        let src = db_dir.join(sub_dir);
+        if src.is_dir() {
+            copy_dir_recursive(&src, &snap_dir.join(sub_dir))?;
+        }
+    }
+    let marker = snap_dir.join("SNAPSHOT_OK");
+    let mut f = fs::File::create(&marker).map_err(|e| format!("write SNAPSHOT_OK: {}", e))?;
+    writeln!(f, "pre-migration snapshot v{} -> v{}", from_ver, to_ver)
+        .map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    Ok(snap_dir)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {:?}: {}", dst, e))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("readdir {:?}: {}", src, e))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else if sp.is_file() {
+            fs::copy(&sp, &dp).map_err(|e| format!("copy {:?} -> {:?}: {}", sp, dp, e))?;
         }
     }
     Ok(())

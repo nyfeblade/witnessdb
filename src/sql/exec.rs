@@ -920,6 +920,7 @@ fn exec_one(
                 agreement: None,
                 lifecycle: None,
                 evidence_type: parsed_ev_type,
+                source_trust: None,
                 watch_globs,
                 git_branch,
                 env,
@@ -1407,6 +1408,47 @@ fn exec_one(
                     Some(m.shred_events.to_string()),
                 ]],
                 command_tag: "SHOW METRICS".into(),
+            })
+        }
+        SqlStmt::ShowSessions => {
+            let db_dir = {
+                let guard = db.read().map_err(SqlError::runtime)?;
+                guard.store().repo().root_dir().map(|p| p.to_path_buf())
+            };
+            let sessions = crate::memory::list_session_compliance(db_dir.as_deref())
+                .map_err(SqlError::runtime)?;
+            let rows = sessions
+                .into_iter()
+                .map(|s| {
+                    vec![
+                        Some(s.session_id.clone()),
+                        Some(s.agent.clone()),
+                        s.git_branch.clone(),
+                        Some(s.recalled_count.to_string()),
+                        Some(s.claims_written.to_string()),
+                        Some(s.stale_flags_seen.to_string()),
+                        Some(s.handoff_written.to_string()),
+                        Some(s.compliant().to_string()),
+                        Some(s.status().to_string()),
+                        Some(s.last_activity_ms.to_string()),
+                    ]
+                })
+                .collect();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "session_id".into(),
+                    "agent".into(),
+                    "git_branch".into(),
+                    "recalled_count".into(),
+                    "claims_written".into(),
+                    "stale_flags_seen".into(),
+                    "handoff_written".into(),
+                    "compliant".into(),
+                    "status".into(),
+                    "last_activity_ms".into(),
+                ],
+                rows,
+                command_tag: "SHOW SESSIONS".into(),
             })
         }
     }

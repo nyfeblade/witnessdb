@@ -242,6 +242,7 @@ impl WitnessHarness {
         let resolved_url = url
             .map(|u| u.to_string())
             .unwrap_or_else(|| source_ref.default_url());
+        let inferred_trust = crate::model::SourceTrust::infer_from_ref(&id, &resolved_url);
         let src = SourceArtifact {
             id: id.clone(),
             name: name.to_string(),
@@ -252,6 +253,7 @@ impl WitnessHarness {
             content_hash,
             confidentiality,
             notes: None,
+            source_trust: Some(inferred_trust),
         };
 
         let mut edits = BTreeMap::new();
@@ -397,6 +399,7 @@ impl WitnessHarness {
             || meta.agreement.is_some()
             || meta.lifecycle.is_some()
             || meta.evidence_type.is_some()
+            || meta.source_trust.is_some()
             || !meta.watch_globs.is_empty()
             || meta.git_branch.is_some()
             || meta.env.is_some()
@@ -404,7 +407,16 @@ impl WitnessHarness {
             || meta.tier.is_some()
             || meta.ttl_ms.is_some()
             || meta.half_life_ms.is_some();
-        if has_mem_meta {
+        let mut inherited_untrusted = false;
+        for sid in &assertion.source_ids {
+            if let Ok(Some(src)) = crate::engine::commit::load_source(&tree, sid) {
+                if src.effective_source_trust() == crate::model::SourceTrust::ExternalUntrusted {
+                    inherited_untrusted = true;
+                    break;
+                }
+            }
+        }
+        if has_mem_meta || inherited_untrusted {
             assertion.memory_scope = meta.scope;
             assertion.memory_tier = meta.tier;
             assertion.ttl_ms = meta.ttl_ms;
@@ -413,6 +425,11 @@ impl WitnessHarness {
             assertion.git_branch = meta.git_branch;
             assertion.env = meta.env;
             assertion.evidence_type = meta.evidence_type;
+            assertion.source_trust = if inherited_untrusted {
+                Some(crate::model::SourceTrust::ExternalUntrusted)
+            } else {
+                meta.source_trust
+            };
 
             let ev_type = assertion.effective_evidence_type();
             let resolved_evidence = match meta.evidence {

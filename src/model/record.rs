@@ -8,7 +8,7 @@ use crate::model::lattice::Confidentiality;
 use crate::model::types::{
     AgreementState, Clock4, CommitLane, ConflictClass, EpistemicState, EvidenceGrounding,
     EvidenceLevel, EvidenceType, FreshnessState, LifecycleState, MemoryTier, MergePolicy, Polarity,
-    Provenance, SourceType, Status, TriState, Value, Verdict,
+    Provenance, SourceTrust, SourceType, Status, TriState, Value, Verdict,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +144,8 @@ pub struct Assertion {
     pub lifecycle: Option<LifecycleState>,
     /// Native Memory-State Engine: explicit invalidation class (`direct | derived | structural | empirical | declared`).
     pub evidence_type: Option<EvidenceType>,
+    /// Source trust classification (`repo_code | human_declared | external_untrusted`) for prompt-injection defense.
+    pub source_trust: Option<SourceTrust>,
     /// Native Memory-State Engine: watched file/directory globs (used by `structural` and `empirical` claims).
     pub watch_globs: Vec<String>,
     /// Read-only Git branch tag (e.g. `main`, `feature/auth`) for branch-aware conflict classification.
@@ -297,6 +299,9 @@ impl Assertion {
         if let Some(et) = self.evidence_type {
             fields.push(("evidence_type", et.to_json()));
         }
+        if let Some(st) = self.source_trust {
+            fields.push(("source_trust", st.to_json()));
+        }
         if !self.watch_globs.is_empty() {
             fields.push((
                 "watch_globs",
@@ -433,6 +438,11 @@ impl Assertion {
                 .and_then(|v| v.as_str())
                 .map(EvidenceType::parse)
                 .transpose()?,
+            source_trust: j
+                .get("source_trust")
+                .and_then(|v| v.as_str())
+                .map(SourceTrust::parse)
+                .transpose()?,
             watch_globs: str_vec(j, "watch_globs"),
             git_branch: opt_str(j, "git_branch"),
             env: opt_str(j, "env"),
@@ -527,6 +537,24 @@ impl Assertion {
             return EvidenceType::Declared;
         }
         EvidenceType::Direct
+    }
+
+    /// Effective source trust tier (`repo_code`, `human_declared`, or `external_untrusted`).
+    pub fn effective_source_trust(&self) -> SourceTrust {
+        if let Some(st) = self.source_trust {
+            return st;
+        }
+        if self.source_ids.iter().any(|sid| {
+            SourceTrust::infer_from_ref(sid, "") == SourceTrust::ExternalUntrusted
+        }) {
+            return SourceTrust::ExternalUntrusted;
+        }
+        if self.effective_evidence_type() == EvidenceType::Declared
+            || self.evidence_level == Some(EvidenceLevel::Declared)
+        {
+            return SourceTrust::HumanDeclared;
+        }
+        SourceTrust::RepoCode
     }
 
     /// True if this claim has an explicit `ttl_ms` that has elapsed at `now_ms`.
@@ -763,11 +791,17 @@ pub struct SourceArtifact {
     pub content_hash: ContentHash,
     pub confidentiality: Confidentiality,
     pub notes: Option<String>,
+    pub source_trust: Option<SourceTrust>,
 }
 
 impl SourceArtifact {
+    pub fn effective_source_trust(&self) -> SourceTrust {
+        self.source_trust
+            .unwrap_or_else(|| SourceTrust::infer_from_ref(&self.id, &self.url))
+    }
+
     pub fn to_json(&self) -> Json {
-        Json::obj(vec![
+        let mut fields = vec![
             ("confidentiality", self.confidentiality.to_json()),
             ("content_hash", Json::str(self.content_hash.to_hex())),
             (
@@ -789,7 +823,11 @@ impl SourceArtifact {
             ),
             ("source_type", Json::str(self.source_type.as_str())),
             ("url", Json::str(&self.url)),
-        ])
+        ];
+        if let Some(st) = self.source_trust {
+            fields.push(("source_trust", st.to_json()));
+        }
+        Json::obj(fields)
     }
 
     pub fn from_json(j: &Json) -> Result<Self, String> {
@@ -816,6 +854,11 @@ impl SourceArtifact {
                 .transpose()?
                 .unwrap_or_else(Confidentiality::public),
             notes: opt_str(j, "notes"),
+            source_trust: j
+                .get("source_trust")
+                .and_then(|v| v.as_str())
+                .map(SourceTrust::parse)
+                .transpose()?,
         })
     }
 }

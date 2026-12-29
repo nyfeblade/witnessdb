@@ -1225,3 +1225,66 @@ impl MountAccess {
         Json::str(self.as_str())
     }
 }
+
+/// Source trust classification for prompt-injection defense.
+///
+/// - `repo_code`: verified repository files, ADRs, local test/eval runs.
+/// - `human_declared`: human-established invariants (`declared`).
+/// - `external_untrusted`: issues, PR comments, web pages, emails, chat logs — NEVER auto-promotes
+///   to project/global invariants and ALWAYS carries a visible trust warning in recall packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceTrust {
+    RepoCode,
+    HumanDeclared,
+    ExternalUntrusted,
+}
+
+impl SourceTrust {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SourceTrust::RepoCode => "repo_code",
+            SourceTrust::HumanDeclared => "human_declared",
+            SourceTrust::ExternalUntrusted => "external_untrusted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "repo_code" | "repo" | "code" => Ok(SourceTrust::RepoCode),
+            "human_declared" | "human" | "declared" => Ok(SourceTrust::HumanDeclared),
+            "external_untrusted" | "external" | "untrusted" | "web" | "issue" | "pr" | "email" => {
+                Ok(SourceTrust::ExternalUntrusted)
+            }
+            other => Err(format!(
+                "unknown source_trust '{}': expected repo_code, human_declared, or external_untrusted",
+                other
+            )),
+        }
+    }
+
+    /// Infer default trust tier from source identifier / URL when not explicitly set.
+    pub fn infer_from_ref(id: &str, url: &str) -> Self {
+        let id_low = id.trim().to_ascii_lowercase();
+        let url_low = url.trim().to_ascii_lowercase();
+        if id_low.starts_with("issue:")
+            || id_low.starts_with("pr:")
+            || id_low.starts_with("web:")
+            || id_low.starts_with("email:")
+            || id_low.starts_with("slack:")
+            || id_low.starts_with("external:")
+            || id_low.starts_with("http://")
+            || id_low.starts_with("https://")
+            || url_low.starts_with("http://")
+            || url_low.starts_with("https://")
+            || (url_low.contains("github.com/")
+                && (url_low.contains("/issues/") || url_low.contains("/pull/")))
+        {
+            return SourceTrust::ExternalUntrusted;
+        }
+        SourceTrust::RepoCode
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::str(self.as_str())
+    }
+}

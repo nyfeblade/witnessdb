@@ -690,6 +690,7 @@ pub fn build_assertion(
         agreement: None,
         lifecycle: None,
         evidence_type: None,
+        source_trust: None,
         watch_globs: Vec::new(),
         git_branch: None,
         env: None,

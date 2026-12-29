@@ -162,6 +162,8 @@ impl Parser {
                     Ok(SqlStmt::ShowProposals)
                 } else if self.eat_kw("METRICS") {
                     Ok(SqlStmt::ShowMetrics)
+                } else if self.eat_kw("SESSIONS") {
+                    Ok(SqlStmt::ShowSessions)
                 } else {
                     // Postgres driver introspection: `SHOW server_version` etc.
                     let var = self.expect_ident()?;

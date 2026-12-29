@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::engine::commit::{load_source, CommitError};
 use crate::memory::types::{MemoryClaimInput, MemoryError, PromoteReport};
-use crate::model::{CommitLane, MemoryTier, Role, ScopeKind, SourceRef, Value};
+use crate::model::{CommitLane, MemoryTier, Role, ScopeKind, SourceRef, SourceTrust, Value};
 use crate::storage::repo::now_ms;
 use crate::unified::WitnessHarness;
 
@@ -57,6 +57,16 @@ pub fn promote_between_harnesses(
         return Err(MemoryError::NotPromotable {
             claim_id: claim_id.to_string(),
             state,
+        });
+    }
+    let trust = src_assertion.effective_source_trust();
+    if trust == SourceTrust::ExternalUntrusted
+        && matches!(dst_scope, ScopeKind::Project | ScopeKind::Global)
+    {
+        return Err(MemoryError::UntrustedSourceBlocked {
+            claim_id: claim_id.to_string(),
+            reason: "external_untrusted source cannot auto-promote to project/global invariant"
+                .to_string(),
         });
     }
     let ev_type = src_assertion.effective_evidence_type();
@@ -147,6 +157,7 @@ pub fn promote_between_harnesses(
         tier: upgraded_tier,
         evidence: Some(state.evidence),
         evidence_type: ev_type,
+        source_trust: Some(trust),
         watch_globs: src_assertion.watch_globs.clone(),
         git_branch: src_assertion.git_branch.clone(),
         env: src_assertion.env.clone(),
@@ -225,6 +236,16 @@ pub fn promote_in_single_harness(
             state,
         });
     }
+    let trust = src_assertion.effective_source_trust();
+    if trust == SourceTrust::ExternalUntrusted
+        && matches!(target_scope, ScopeKind::Project | ScopeKind::Global)
+    {
+        return Err(MemoryError::UntrustedSourceBlocked {
+            claim_id: claim_id.to_string(),
+            reason: "external_untrusted source cannot auto-promote to project/global invariant"
+                .to_string(),
+        });
+    }
     let ev_type = src_assertion.effective_evidence_type();
 
     {
@@ -286,6 +307,7 @@ pub fn promote_in_single_harness(
         tier: upgraded_tier,
         evidence: Some(state.evidence),
         evidence_type: ev_type,
+        source_trust: Some(trust),
         watch_globs: src_assertion.watch_globs.clone(),
         git_branch: src_assertion.git_branch.clone(),
         env: src_assertion.env.clone(),

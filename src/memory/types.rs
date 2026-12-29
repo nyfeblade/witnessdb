@@ -15,7 +15,8 @@ use crate::json::Json;
 use crate::model::{
     AgreementState, ClauseAnchor, Clearance, CommitLane, Confidentiality, EpistemicState,
     EvidenceGrounding, EvidenceLevel, EvidenceType, FreshnessState, LifecycleState, MemoryTier,
-    MountAccess, Polarity, Provenance, RecheckPending, ScopeKind, TriState, ValidWindow, Value,
+    MountAccess, Polarity, Provenance, RecheckPending, ScopeKind, SourceTrust, TriState,
+    ValidWindow, Value,
 };
 
 /// Derive a deterministic 16-hex cryptographic `store_id` (`wdb_<hex>`) from a DB's 128-bit
@@ -39,6 +40,10 @@ pub enum MemoryError {
     NotPromotable {
         claim_id: String,
         state: EpistemicState,
+    },
+    UntrustedSourceBlocked {
+        claim_id: String,
+        reason: String,
     },
     InvalidPromotionDirection {
         from_scope: ScopeKind,
@@ -72,6 +77,11 @@ impl fmt::Display for MemoryError {
                 state.freshness.as_str(),
                 state.agreement.as_str(),
                 state.lifecycle.as_str()
+            ),
+            MemoryError::UntrustedSourceBlocked { claim_id, reason } => write!(
+                f,
+                "UNTRUSTED_SOURCE_BLOCKED: claim '{}' cannot auto-promote ({})",
+                claim_id, reason
             ),
             MemoryError::InvalidPromotionDirection {
                 from_scope,
@@ -109,6 +119,7 @@ pub struct MemoryMeta {
     pub agreement: Option<AgreementState>,
     pub lifecycle: Option<LifecycleState>,
     pub evidence_type: Option<EvidenceType>,
+    pub source_trust: Option<SourceTrust>,
     pub watch_globs: Vec<String>,
     pub git_branch: Option<String>,
     pub env: Option<String>,
@@ -129,6 +140,7 @@ pub struct MemoryClaimInput {
     pub tier: MemoryTier,
     pub evidence: Option<EvidenceLevel>,
     pub evidence_type: EvidenceType,
+    pub source_trust: Option<SourceTrust>,
     pub watch_globs: Vec<String>,
     pub git_branch: Option<String>,
     pub env: Option<String>,
@@ -161,6 +173,7 @@ impl MemoryClaimInput {
             tier: MemoryTier::Durable,
             evidence: Some(EvidenceLevel::Verified),
             evidence_type: EvidenceType::Direct,
+            source_trust: None,
             watch_globs: Vec::new(),
             git_branch: None,
             env: None,
@@ -192,6 +205,7 @@ impl MemoryClaimInput {
             tier: MemoryTier::Durable,
             evidence: Some(EvidenceLevel::Inferred),
             evidence_type: EvidenceType::Derived,
+            source_trust: None,
             watch_globs: Vec::new(),
             git_branch: None,
             env: None,
@@ -223,6 +237,7 @@ impl MemoryClaimInput {
             tier: MemoryTier::Durable,
             evidence: Some(EvidenceLevel::Verified),
             evidence_type: EvidenceType::Structural,
+            source_trust: None,
             watch_globs,
             git_branch: None,
             env: None,
@@ -257,6 +272,7 @@ impl MemoryClaimInput {
             tier: MemoryTier::Durable,
             evidence: Some(EvidenceLevel::Verified),
             evidence_type: EvidenceType::Empirical,
+            source_trust: None,
             watch_globs,
             git_branch: None,
             env: None,
@@ -290,6 +306,7 @@ impl MemoryClaimInput {
             tier: MemoryTier::Pinned,
             evidence: Some(EvidenceLevel::Declared),
             evidence_type: EvidenceType::Declared,
+            source_trust: Some(SourceTrust::HumanDeclared),
             watch_globs: Vec::new(),
             git_branch: None,
             env: None,
@@ -338,6 +355,7 @@ impl MemoryClaimInput {
             tier: MemoryTier::SessionScratch,
             evidence: Some(EvidenceLevel::Inferred),
             evidence_type: EvidenceType::Direct,
+            source_trust: None,
             watch_globs: Vec::new(),
             git_branch: None,
             env: None,
@@ -369,6 +387,11 @@ impl MemoryClaimInput {
 
     pub fn with_evidence_type(mut self, evidence_type: EvidenceType) -> Self {
         self.evidence_type = evidence_type;
+        self
+    }
+
+    pub fn with_source_trust(mut self, source_trust: SourceTrust) -> Self {
+        self.source_trust = Some(source_trust);
         self
     }
 
@@ -437,6 +460,7 @@ impl MemoryClaimInput {
             agreement: Some(AgreementState::Uncontested),
             lifecycle: Some(LifecycleState::Active),
             evidence_type: Some(self.evidence_type),
+            source_trust: self.source_trust,
             watch_globs: self.watch_globs,
             git_branch: self.git_branch,
             env: self.env,
@@ -537,6 +561,7 @@ pub struct RecalledClaim {
     pub agreement: AgreementState,
     pub lifecycle: LifecycleState,
     pub evidence_type: EvidenceType,
+    pub source_trust: SourceTrust,
     pub watch_globs: Vec<String>,
     pub git_branch: Option<String>,
     pub env: Option<String>,
@@ -598,6 +623,7 @@ impl RecalledClaim {
             ("evidence", self.evidence.to_json()),
             ("evidence_type", self.evidence_type.to_json()),
             ("freshness", self.freshness.to_json()),
+            ("source_trust", self.source_trust.to_json()),
             (
                 "git_branch",
                 self.git_branch

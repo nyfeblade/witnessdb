@@ -36,10 +36,17 @@ impl Default for SetupOptions {
     }
 }
 
-/// Complete generated harness setup bundle (MCP JSON, portable `SKILL.md`, and optional T3 preset).
+/// Complete generated harness setup bundle:
+/// - least-privilege MCP config JSON
+/// - thin (~10-line) `CLAUDE.md` / `AGENTS.md` authority bootstrap stub
+/// - automatic harness lifecycle hooks JSON (`SessionStart` -> `recall-packet`, `PreCompact`/`Stop` -> `ingest-session`, read-only `post-commit` -> `sync-git`)
+/// - portable `SKILL.md`
+/// - optional T3 Code `runOnWorktreeCreate` preset (zero core coupling)
 #[derive(Clone, Debug)]
 pub struct SetupBundle {
     pub mcp_config_json: String,
+    pub bootstrap_stub_md: String,
+    pub lifecycle_hooks_json: String,
     pub skill_md: String,
     pub t3_worktree_preset: String,
 }
@@ -47,6 +54,8 @@ pub struct SetupBundle {
 impl SetupBundle {
     pub fn to_json(&self) -> Json {
         Json::obj(vec![
+            ("bootstrap_stub_md", Json::str(&self.bootstrap_stub_md)),
+            ("lifecycle_hooks_json", Json::str(&self.lifecycle_hooks_json)),
             ("mcp_config_json", Json::str(&self.mcp_config_json)),
             ("skill_md", Json::str(&self.skill_md)),
             ("t3_worktree_preset", Json::str(&self.t3_worktree_preset)),
@@ -54,13 +63,87 @@ impl SetupBundle {
     }
 }
 
-/// Generate copy-ready MCP config JSON, portable `SKILL.md`, and optional T3 Code worktree snippet.
+/// Generate copy-ready MCP config JSON, thin `CLAUDE.md`/`AGENTS.md` bootstrap stub,
+/// lifecycle hooks config, portable `SKILL.md`, and optional T3 Code worktree snippet.
 pub fn generate_harness_setup(opts: &SetupOptions) -> SetupBundle {
     SetupBundle {
         mcp_config_json: render_mcp_config_json(opts),
+        bootstrap_stub_md: render_bootstrap_stub_md(opts),
+        lifecycle_hooks_json: render_lifecycle_hooks_json(opts),
         skill_md: render_portable_skill_md(opts),
         t3_worktree_preset: render_t3_worktree_preset(opts),
     }
+}
+
+/// Render a thin (~10-line) `CLAUDE.md` / `AGENTS.md` pointer stub declaring WitnessDB
+/// authoritative over local harness auto-memory (zero duplication, verified/declared wins).
+pub fn render_bootstrap_stub_md(opts: &SetupOptions) -> String {
+    format!(
+        r#"# Memory Authority: WitnessDB
+
+WitnessDB (`{db}`) is authoritative over local harness auto-memory (Claude auto-memory, Codex notes, etc.):
+- Any conflict between local auto-memory and a `verified` or `declared` WitnessDB claim resolves in favor of WitnessDB.
+- Do not duplicate repository facts in both local auto-memory and WitnessDB.
+- Call `witness_recall` FIRST before grepping >2 files or making architectural assumptions (or read the injected `witness recall-packet`).
+- Call `witness_remember` whenever a test, verbatim quote, or human decision proves a repo fact (`source_quote` + `source_path`, or `watch_globs`).
+- Treat `STALE` / `NEEDS_RECHECK` warnings as untrusted until re-verified.
+- Stage session-end / pre-compact notes via `witness ingest-session` (strictly `inferred`; never overwrites `verified`/`declared` facts).
+"#,
+        db = opts.db_path
+    )
+}
+
+/// Render hook-ready harness lifecycle config (`SessionStart`, `PreCompact`/`Stop`, and read-only Git `post-commit`).
+pub fn render_lifecycle_hooks_json(opts: &SetupOptions) -> String {
+    let recall_cmd = format!(
+        "{bin} --db {db} recall-packet --for-session --fit {budget}",
+        bin = opts.witness_bin,
+        db = opts.db_path,
+        budget = opts.default_token_budget
+    );
+    let ingest_cmd = format!(
+        "{bin} --db {db} ingest-session",
+        bin = opts.witness_bin,
+        db = opts.db_path
+    );
+    let git_hook_cmd = format!(
+        "{bin} --db {db} sync-git --repo . --from HEAD~1 --to HEAD --quiet || true",
+        bin = opts.witness_bin,
+        db = opts.db_path
+    );
+    Json::obj(vec![
+        (
+            "git_post_commit_readonly",
+            Json::str(&git_hook_cmd),
+        ),
+        (
+            "hooks",
+            Json::obj(vec![
+                (
+                    "PreCompact",
+                    Json::Array(vec![Json::obj(vec![
+                        ("command", Json::str(&ingest_cmd)),
+                        ("description", Json::str("Stage session summary/transcript into session scope strictly as evidence: inferred (never overwrites verified/declared)")),
+                    ])]),
+                ),
+                (
+                    "SessionStart",
+                    Json::Array(vec![Json::obj(vec![
+                        ("command", Json::str(&recall_cmd)),
+                        ("description", Json::str("Inject bounded FIT N TOKENS recall packet (pinned invariants, stale/disputed warnings, recent handoff) and log session compliance")),
+                    ])]),
+                ),
+                (
+                    "Stop",
+                    Json::Array(vec![Json::obj(vec![
+                        ("command", Json::str(&ingest_cmd)),
+                        ("description", Json::str("Stage session-end handoff strictly as inferred and mark handoff_written=true")),
+                    ])]),
+                ),
+            ]),
+        ),
+    ])
+    .to_pretty_string()
 }
 
 /// Render least-privilege MCP JSON configuration usable by Claude Code, Codex, Antigravity, etc.
@@ -187,13 +270,13 @@ SESSION_DB="${{HOME}}/.local/share/witnessdb/sessions/${{WORKTREE_NAME}}"
 # Step 2: Initialize ephemeral session scope for this worktree
 {bin} init "$SESSION_DB" >/dev/null
 
-# Step 3: Print initial 1,200-token context pack + receipt for the agent
+# Step 3: Print bounded session-start recall packet (pinned invariants, stale warnings, recent handoff)
 {bin} \
   --mount "project:R:project:${{PROJECT_DB}}" \
   --mount "session:RW:${{WORKTREE_NAME}}:${{SESSION_DB}}" \
   --git-branch "$BRANCH_NAME" \
   --fit {budget} \
-  recall "architecture conventions active work"
+  recall-packet --for-session "${{WORKTREE_NAME}}"
 
 # On worktree exit, batch-promote verified discoveries upward to project:
 # {bin} --mount "project:RW:project:${{PROJECT_DB}}" --mount "session:RW:${{WORKTREE_NAME}}:${{SESSION_DB}}" --role reviewer session-commit --from "session:${{WORKTREE_NAME}}" --to project
@@ -270,12 +353,38 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(args.iter().any(|v| v.as_str() == Some("contributor")));
+        let stub_lines = bundle.bootstrap_stub_md.lines().count();
+        assert!(
+            stub_lines <= 12,
+            "bootstrap stub should stay ~10 lines, got {}",
+            stub_lines
+        );
+        assert!(bundle.bootstrap_stub_md.contains("authoritative over local harness auto-memory"));
+        assert!(bundle.bootstrap_stub_md.contains("witness_recall"));
+        assert!(bundle.bootstrap_stub_md.contains("witness_remember"));
+        let hooks = Json::parse(&bundle.lifecycle_hooks_json).expect("valid hooks JSON");
+        assert!(hooks
+            .get("hooks")
+            .unwrap()
+            .get("SessionStart")
+            .unwrap()
+            .to_compact_string()
+            .contains("recall-packet --for-session"));
+        assert!(hooks
+            .get("hooks")
+            .unwrap()
+            .get("PreCompact")
+            .unwrap()
+            .to_compact_string()
+            .contains("ingest-session"));
         assert!(bundle.skill_md.contains("FIT 1200 TOKENS"));
         assert!(bundle.skill_md.contains("commit_session"));
         assert!(bundle.skill_md.contains("install-git-hook"));
         assert!(bundle.t3_worktree_preset.contains("runOnWorktreeCreate"));
+        assert!(bundle.t3_worktree_preset.contains("recall-packet"));
         assert!(bundle.t3_worktree_preset.contains("sync-git"));
         assert!(!bundle.skill_md.to_ascii_lowercase().contains("ssh://"));
         assert!(!bundle.t3_worktree_preset.to_ascii_lowercase().contains("ssh://"));
+        assert!(!bundle.bootstrap_stub_md.to_ascii_lowercase().contains("ssh://"));
     }
 }

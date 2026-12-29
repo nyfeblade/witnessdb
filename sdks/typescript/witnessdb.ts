@@ -545,4 +545,12 @@ export class WitnessClient {
   async showMetrics(): Promise<RowDict> {
     return resultDicts((await this.query("SHOW METRICS"))[0])[0];
   }
+
+  /**
+   * Fetch per-session WitnessDB compliance counters for Git client History / Runs views:
+   * `recalled_count`, `claims_written`, `stale_flags_seen`, `handoff_written`, `compliant`, `status`.
+   */
+  async showSessions(): Promise<RowDict[]> {
+    return resultDicts((await this.query("SHOW SESSIONS"))[0]);
+  }
 }

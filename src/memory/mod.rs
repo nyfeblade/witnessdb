@@ -18,8 +18,13 @@
 //! 5. **Layered, Forkable Scope Mounts (`ScopeMountStack`) & Upward `promote`:** priority stack
 //!    `global -> project -> subproject -> agent -> session` with explicit `R` / `RW` flags.
 
+pub mod compliance;
+pub mod doctor;
+pub mod gc;
 pub mod glob;
+pub mod guard;
 pub mod harness_setup;
+pub mod lifecycle;
 pub mod mounts;
 pub mod promote;
 pub mod recall;
@@ -27,10 +32,24 @@ pub mod seams;
 pub mod tokens;
 pub mod types;
 
+pub use compliance::{
+    detect_git_branch_readonly, detect_git_repo_and_head_readonly, get_session_compliance,
+    list_session_compliance, record_session_compliance, resolve_default_agent,
+    resolve_default_session_id, ComplianceDelta, SessionComplianceStats,
+};
+pub use doctor::{run_doctor, DoctorCheck, DoctorReport};
+pub use gc::{gc_archive_stale_claims, MemoryGcReport};
 pub use glob::{glob_match, matches_any_glob, normalize_rel_path};
+pub use guard::{redact_secrets, IgnoreMatcher, RedactionResult, DEFAULT_IGNORE_PATTERNS};
 pub use harness_setup::{
-    generate_harness_setup, render_mcp_config_json, render_portable_skill_md,
-    render_t3_worktree_preset, SetupBundle, SetupOptions,
+    generate_harness_setup, render_bootstrap_stub_md, render_lifecycle_hooks_json,
+    render_mcp_config_json, render_portable_skill_md, render_t3_worktree_preset, SetupBundle,
+    SetupOptions,
+};
+pub use lifecycle::{
+    build_recall_packet_from_result, extract_session_candidates, ingest_session_into_db,
+    IngestSessionOptions, IngestSessionReport, RecallPacketOptions, RecallPacketResult,
+    StagedSessionCandidate,
 };
 pub use mounts::{ScopeMount, ScopeMountSpec, ScopeMountStack};
 pub use promote::{promote_between_harnesses, promote_in_single_harness};

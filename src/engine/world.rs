@@ -267,6 +267,7 @@ pub fn plan_source_supersede_ripple(
         content_hash: new_hash,
         confidentiality,
         notes: Some(format!("supersedes {}", old_source_id)),
+        source_trust: old_src.source_trust,
     };
 
     let mut edits: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
@@ -328,7 +329,9 @@ pub fn plan_source_supersede_ripple(
             Some(q) => {
                 !new_text.is_empty()
                     && (new_text.contains(q)
-                        || collapse_ws(new_text).contains(&collapse_ws(q)))
+                        || collapse_ws(new_text).contains(&collapse_ws(q))
+                        || normalize_clause_for_hash(new_text)
+                            .contains(&normalize_clause_for_hash(q)))
             }
             None => false, // Unquoted/axiomatic claim referencing superseded source is treated as needing re-verification
         };
@@ -350,7 +353,9 @@ pub fn plan_source_supersede_ripple(
             );
 
             let clause_changed = match (&old_clause_pair, &new_clause_pair) {
-                (Some((_, old_h)), Some((_, new_h))) => old_h != new_h,
+                (Some((old_c, _)), Some((new_c, _))) => {
+                    normalize_clause_for_hash(old_c) != normalize_clause_for_hash(new_c)
+                }
                 _ => false,
             };
 
@@ -791,6 +796,11 @@ pub fn extract_governing_clause(
         }
     }
     if matches.is_empty() {
+        if let Some(span) = find_norm_formatted_span(source_text, q) {
+            matches.push(span);
+        }
+    }
+    if matches.is_empty() {
         return None;
     }
 
@@ -798,7 +808,7 @@ pub fn extract_governing_clause(
         .into_iter()
         .map(|(s, e)| {
             let clause = expand_clause_span(source_text, s, e);
-            let hash = ContentHash::of(collapse_ws(&clause).as_bytes());
+            let hash = ContentHash::of(normalize_clause_for_hash(&clause).as_bytes());
             (clause, hash)
         })
         .collect();
@@ -808,7 +818,7 @@ pub fn extract_governing_clause(
     }
 
     if let Some(old_c) = preferred_old_clause {
-        let old_hash = ContentHash::of(collapse_ws(old_c).as_bytes());
+        let old_hash = ContentHash::of(normalize_clause_for_hash(old_c).as_bytes());
         if let Some(exact) = candidates.iter().find(|(_, h)| *h == old_hash) {
             return Some(exact.clone());
         }
@@ -853,14 +863,20 @@ fn expand_clause_span(text: &str, match_start: usize, match_end: usize) -> Strin
     const MAX_PAD: usize = 256;
     let bytes = text.as_bytes();
 
-    // Scan left for newline or sentence-ending punctuation followed by whitespace.
+    // Scan left for real semantic boundaries (paragraph blank line `\n\n`, sentence terminator
+    // `.`/`!`/`?` + whitespace, code block/statement boundary `;`/`{`/`}`, config/list/heading
+    // line boundaries), treating soft line-wraps (`cargo fmt` / `prettier` / prose reflow) as whitespace!
     let left_limit = match_start.saturating_sub(MAX_PAD);
     let mut start = match_start;
     let mut i = match_start;
     while i > left_limit {
         i -= 1;
         let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
+        if b == b'\n' && is_hard_newline_boundary(text, i) {
+            start = i + 1;
+            break;
+        }
+        if matches!(b, b';' | b'{' | b'}') {
             start = i + 1;
             break;
         }
@@ -873,19 +889,22 @@ fn expand_clause_span(text: &str, match_start: usize, match_end: usize) -> Strin
         }
         start = i;
     }
-    // Snap to valid UTF-8 char boundary if left_limit landed mid-character.
     while start < match_start && !text.is_char_boundary(start) {
         start += 1;
     }
 
-    // Scan right for newline or sentence-ending punctuation followed by whitespace/EOF.
+    // Scan right for real semantic boundaries (ignoring soft line-wraps).
     let right_limit = (match_end + MAX_PAD).min(bytes.len());
     let mut end = match_end;
     let mut j = match_end;
     while j < right_limit {
         let b = bytes[j];
-        if b == b'\n' || b == b'\r' {
+        if b == b'\n' && is_hard_newline_boundary(text, j) {
             end = j;
+            break;
+        }
+        if matches!(b, b';' | b'{' | b'}') {
+            end = j + 1;
             break;
         }
         if matches!(b, b'.' | b'!' | b'?')
@@ -902,6 +921,168 @@ fn expand_clause_span(text: &str, match_start: usize, match_end: usize) -> Strin
     }
 
     text[start..end].trim().to_string()
+}
+
+/// Distinguish hard semantic line boundaries (blank lines, TOML/config `key = val` lines,
+/// markdown headings/bullets, new code declarations) from soft formatter wraps (`cargo fmt`
+/// multi-line signatures, trailing commas, prose reflow).
+fn is_hard_newline_boundary(text: &str, nl_idx: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut prev_start = nl_idx;
+    while prev_start > 0 && bytes[prev_start - 1] != b'\n' {
+        prev_start -= 1;
+    }
+    let prev_line = text[prev_start..nl_idx].trim();
+
+    let next_start = (nl_idx + 1).min(text.len());
+    let mut next_end = next_start;
+    while next_end < bytes.len() && bytes[next_end] != b'\n' {
+        next_end += 1;
+    }
+    let next_line = text[next_start..next_end].trim();
+
+    // Blank line is always a paragraph boundary.
+    if prev_line.is_empty() || next_line.is_empty() {
+        return true;
+    }
+    // Soft formatter wrap indicators: open delimiters / comma continuation / closing delimiter.
+    if prev_line.ends_with('(')
+        || prev_line.ends_with('[')
+        || prev_line.ends_with(',')
+        || next_line.starts_with(')')
+        || next_line.starts_with(']')
+        || next_line.starts_with("->")
+    {
+        return false;
+    }
+    // Markdown headings, bullets, or new top-level code declarations start a new clause.
+    if next_line.starts_with('#')
+        || next_line.starts_with("- ")
+        || next_line.starts_with("* ")
+        || [
+            "pub ", "fn ", "let ", "const ", "struct ", "enum ", "impl ", "type ", "use ",
+            "class ", "def ", "export ", "import ",
+        ]
+        .iter()
+        .any(|kw| next_line.starts_with(kw))
+    {
+        return true;
+    }
+    // Standalone key=value config entries (TOML/INI/env-style) are separate clauses.
+    if prev_line.contains('=') || next_line.contains('=') {
+        return true;
+    }
+    false
+}
+
+/// Normalize whitespace, soft line-wrapping, bracket spacing, and formatter trailing commas
+/// so `cargo fmt`, `prettier`, and markdown line reflow produce identical clause hashes
+/// (zero false-stale storms) while real word/qualifier/type changes always flip the hash!
+pub fn normalize_clause_for_hash(s: &str) -> String {
+    let collapsed = collapse_ws(s);
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut out = String::with_capacity(collapsed.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        // Drop space immediately after opening delimiter `(`, `[` or before closing `)`, `]`, `,`, `;`
+        if ch == ' ' {
+            let prev = out.chars().last();
+            let next = chars.get(i + 1).copied();
+            if matches!(prev, Some('(' | '['))
+                || matches!(next, Some(')' | ']' | ',' | ';'))
+            {
+                i += 1;
+                continue;
+            }
+        }
+        // Drop trailing comma immediately before `)` / `]` / `}` (ignoring intermediate spaces)
+        if ch == ',' {
+            let mut k = i + 1;
+            while k < chars.len() && chars[k] == ' ' {
+                k += 1;
+            }
+            if matches!(chars.get(k), Some(')' | ']' | '}')) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+fn find_norm_formatted_span(text: &str, quote: &str) -> Option<(usize, usize)> {
+    let norm_q = normalize_clause_for_hash(quote);
+    if norm_q.is_empty() {
+        return None;
+    }
+    // Build parallel normalized string + original byte-position map.
+    let mut raw_norm = String::with_capacity(text.len());
+    let mut raw_idx: Vec<usize> = Vec::with_capacity(text.len());
+    let mut prev_ws = false;
+    for (byte_pos, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if !prev_ws && !raw_norm.is_empty() {
+                raw_norm.push(' ');
+                raw_idx.push(byte_pos);
+            }
+            prev_ws = true;
+        } else {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            raw_norm.push_str(s);
+            for off in 0..s.len() {
+                raw_idx.push(byte_pos + off);
+            }
+            prev_ws = false;
+        }
+    }
+    let chars: Vec<(char, usize)> = raw_norm
+        .char_indices()
+        .map(|(bi, ch)| (ch, raw_idx[bi]))
+        .collect();
+    let mut norm = String::with_capacity(raw_norm.len());
+    let mut orig: Vec<usize> = Vec::with_capacity(raw_norm.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (ch, bpos) = chars[i];
+        if ch == ' ' {
+            let prev = norm.chars().last();
+            let next = chars.get(i + 1).map(|x| x.0);
+            if matches!(prev, Some('(' | '[')) || matches!(next, Some(')' | ']' | ',' | ';')) {
+                i += 1;
+                continue;
+            }
+        }
+        if ch == ',' {
+            let mut k = i + 1;
+            while k < chars.len() && chars[k].0 == ' ' {
+                k += 1;
+            }
+            if matches!(chars.get(k).map(|x| x.0), Some(')' | ']' | '}')) {
+                i += 1;
+                continue;
+            }
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        norm.push_str(s);
+        for _ in 0..s.len() {
+            orig.push(bpos);
+        }
+        i += 1;
+    }
+
+    let pos = norm.find(&norm_q)?;
+    let start_byte = *orig.get(pos)?;
+    let last_byte = *orig.get(pos + norm_q.len() - 1)?;
+    let mut end_byte = last_byte + 1;
+    while end_byte < text.len() && !text.is_char_boundary(end_byte) {
+        end_byte += 1;
+    }
+    Some((start_byte, end_byte))
 }
 
 fn find_ws_collapsed_span(text: &str, quote: &str) -> Option<(usize, usize)> {

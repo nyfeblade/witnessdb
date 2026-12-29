@@ -674,6 +674,12 @@ impl ScopeMountStack {
                         reason: format!("not promotable ({})", state.summary()),
                     });
                 }
+                Err(MemoryError::UntrustedSourceBlocked { reason, .. }) => {
+                    skipped.push(SessionExitSkipped {
+                        claim_id: cid,
+                        reason,
+                    });
+                }
                 Err(MemoryError::NotFound(msg)) => {
                     skipped.push(SessionExitSkipped {
                         claim_id: cid,
