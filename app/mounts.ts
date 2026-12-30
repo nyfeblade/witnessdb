@@ -5,10 +5,14 @@
  *   global < project < subproject < agent < session
  *
  * Features:
- *   - Explicit per-mount R / RW access enforcement (HTTP 403 on write to R mount).
+ *   - Explicit per-mount R / RW access enforcement AND server-side agent perspective
+ *     narrowing (a perspective or URL parameter can ONLY narrow access, never widen it).
  *   - One live `witness serve --pg` + serialized `WitnessClient` per distinct DB directory.
  *   - Stack-order effective memory resolution: narrower (higher-order) scopes shadow
  *     broader scopes on `(entity, attribute)` while keeping shadowed facts inspectable.
+ *   - Independent 4-axis epistemic signals (`evidence`, `freshness`, `agreement`, `lifecycle`),
+ *     `proofType`, `difference` classification, source revision chains (`superseded_by`),
+ *     and durable Prolly-stored human-correction provenance & topics (zero Rust edits).
  *   - Local-first store identity (`storeId` derived from `<dbDir>/meta.json` `hash_seed`)
  *     + branch / head commit surfacing so future DeltaBundle peer sync drops in cleanly.
  */
@@ -21,9 +25,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import {
+  resultDicts,
   SourceRef,
   WitnessClient,
-  type RowDict,
 } from "../sdks/typescript/witnessdb.ts";
 
 export const SCOPE_ORDER = [
@@ -38,6 +42,19 @@ export type ScopeKind = (typeof SCOPE_ORDER)[number];
 export type MountMode = "R" | "RW";
 export type MemoryKind = "Fact" | "Decision" | "Preference";
 
+export type ProofType = "direct" | "derived" | "structural" | "empirical" | "declared";
+export type EvidenceAxis = "Verified" | "Inferred" | "Declared";
+export type FreshnessAxis = "Current" | "Stale" | "Expired";
+export type AgreementAxis = "Resolved" | "Disputed";
+export type LifecycleAxis = "Active" | "Edited" | "Proposal" | "Refuted" | "Archived";
+export type DifferenceType = "contradiction" | "branch_diff" | "historical_diff" | "env_diff";
+
+export interface DifferenceInfo {
+  type: DifferenceType;
+  left: string;
+  right: string;
+}
+
 export interface ScopeMount {
   id: string;
   label: string;
@@ -48,7 +65,11 @@ export interface ScopeMount {
   enabled: boolean;
   /** Precedence rank (higher = narrower / overrides lower ranks on same entity+attribute). */
   order: number;
+  /** Optional owner agent name for private `agent` / `session` mounts. */
+  ownerAgent?: string;
 }
+
+export type AgentMountPermission = "R" | "RW" | "NONE";
 
 export interface MountsConfigFile {
   version: 1;
@@ -56,6 +77,10 @@ export interface MountsConfigFile {
   mounts: ScopeMount[];
   /** Local UI pins keyed by `<mountId>:<assertionId>`. */
   pins: string[];
+  /** Optional server-enforced per-agent access policies (`agentName -> mountId|scope -> R|RW|NONE`). */
+  agentPolicies?: Record<string, Record<string, AgentMountPermission>>;
+  /** Optional hard-locked agent perspective (URL `?as=` cannot escape or elevate past this). */
+  lockedAgent?: string;
 }
 
 export interface NeedsRecheckInfo {
@@ -67,11 +92,100 @@ export interface NeedsRecheckInfo {
   reason: string;
 }
 
+export interface ClaimProvenance {
+  sourceId: string | null;
+  quote: string | null;
+  agent: string | null;
+  claim: string | null;
+  derivedFrom: string[];
+  revIndex?: number;
+}
+
+/** Durable Prolly-stored metadata attached to an assertion ID inside its owning WitnessDB store. */
+export interface StoredClaimMeta {
+  evidence?: EvidenceAxis;
+  proofType?: ProofType;
+  freshness?: FreshnessAxis;
+  agreement?: AgreementAxis;
+  lifecycle?: LifecycleAxis;
+  declaredAt?: number;
+  authorLabel?: string;
+  kind?: MemoryKind;
+  topic?: string;
+  section?: string;
+  watch?: string;
+  branch?: string;
+  difference?: DifferenceInfo;
+  predecessorId?: string;
+  rootClaimId?: string;
+  provenance?: ClaimProvenance;
+  promotion?: string | null;
+  pin?: boolean;
+  summary?: string;
+  trashed?: boolean;
+  disputeNote?: string;
+}
+
+export interface StoredClaimEvent {
+  id: string;
+  assertionId: string;
+  rootClaimId: string;
+  at: number;
+  action: string;
+  note: string;
+  who: string;
+  text: string;
+  evidence: EvidenceAxis;
+  proofType: ProofType;
+  sourceId: string | null;
+  quote: string | null;
+  branch: string;
+  commitHash?: string;
+}
+
+export interface StoredTopicSection {
+  id: string;
+  title: string;
+}
+
+export interface StoredTopic {
+  id: string;
+  title: string;
+  mountId: string;
+  scope: ScopeKind;
+  sections: StoredTopicSection[];
+}
+
+export interface EngineCapabilities {
+  binaryPath: string;
+  showAssertions: boolean;
+  showSources: boolean;
+  showLog: boolean;
+  auditCertificateJson: boolean;
+  replaceAssertion: boolean;
+  declaredRuleImmunity: boolean;
+  nativeRecallReceipt: boolean;
+  nativeTopics: boolean;
+  native4AxisEngineColumns: boolean;
+  swarmRunsRecorded: boolean;
+}
+
+export interface PerspectiveLayerStatus {
+  mountId: string;
+  label: string;
+  scope: ScopeKind;
+  baseMode: MountMode;
+  effectiveMode: MountMode | null;
+  excluded: boolean;
+  assertionCount: number;
+}
+
 export interface LocalStoreStatus {
   mountId: string;
   label: string;
   scope: ScopeKind;
   mode: MountMode;
+  baseMode: MountMode;
   order: number;
   enabled: boolean;
   dbPath: string;
@@ -127,11 +241,32 @@ export interface MountedAssertion {
     | "premise_tainted"
     | "proposal"
     | "rejected";
+  /** Independent 4-axis epistemic state + proofType + difference class */
+  evidence: EvidenceAxis;
+  freshness: FreshnessAxis;
+  agreement: AgreementAxis;
+  lifecycle: LifecycleAxis;
+  proofType: ProofType;
+  difference: DifferenceInfo | null;
+  topic: string | null;
+  section: string | null;
+  watch: string | null;
+  summary: string | null;
+  declaredAt: number | null;
+  predecessorId: string | null;
+  rootClaimId: string;
+  provenance: ClaimProvenance | null;
+  promotion: string | null;
+  trashed: boolean;
   lane: string;
   author: string;
   quote: string | null;
   source_ids: string[];
   derived_from: string[];
+  sourceGroupUid: string | null;
+  sourceRevIndex: number;
+  latestSourceId: string | null;
+  latestSourceRevIndex: number;
   clause_text: string | null;
   clause_hash: string | null;
   needs_recheck: NeedsRecheckInfo | null;
@@ -148,6 +283,7 @@ export interface MountedAssertion {
     mountLabel: string;
     scope: ScopeKind;
     assertionId: string;
+    uid: string;
   } | null;
 }
 
@@ -168,6 +304,27 @@ export interface MountedSource {
   citing_count: number;
 }
 
+export interface SourceRevisionEntry {
+  id: string;
+  content_hash: string;
+  body: string;
+  at: number;
+  citing_count: number;
+}
+
+export interface MountedSourceGroup {
+  uid: string;
+  rootId: string;
+  latestId: string;
+  mountId: string;
+  mountLabel: string;
+  scope: ScopeKind;
+  mode: MountMode;
+  storeId: string;
+  path: string;
+  revisions: SourceRevisionEntry[];
+}
+
 export interface MountedLogEntry {
   mountId: string;
   mountLabel: string;
@@ -184,13 +341,30 @@ export interface MountedLogEntry {
   branch: string;
 }
 
+export interface MountedClaimEvent extends StoredClaimEvent {
+  uid: string;
+  mountId: string;
+  mountLabel: string;
+  scope: ScopeKind;
+}
+
 export interface EffectiveMemoryState {
   activeProject: string;
+  perspective: {
+    activeAgent: string;
+    lockedAgent: string | null;
+    availableAgents: string[];
+    layers: PerspectiveLayerStatus[];
+  };
+  capabilities: EngineCapabilities;
   mounts: LocalStoreStatus[];
   assertions: MountedAssertion[];
   effectiveAssertions: MountedAssertion[];
   sources: MountedSource[];
+  sourceGroups: MountedSourceGroup[];
   log: MountedLogEntry[];
+  claimEvents: MountedClaimEvent[];
+  topics: StoredTopic[];
   summary: {
     totalMounts: number;
     enabledMounts: number;
@@ -229,6 +403,17 @@ export function slugify(input: string): string {
   );
 }
 
+export function canonicalAgentName(raw: string | null | undefined): string {
+  const s = (raw ?? "").trim();
+  if (!s) return "";
+  const id = s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (id === "all" || id === "allagents") return "";
+  if (id === "codex") return "Codex";
+  if (id === "claude" || id === "claudecode") return "Claude Code";
+  if (id === "cursor") return "Cursor";
+  return s;
+}
+
 export function defaultMountsConfigPath(): string {
   return path.join(os.homedir(), ".local", "share", "witnessdb", "mounts.json");
 }
@@ -260,9 +445,15 @@ export function loadMountsConfig(configPath: string): MountsConfigFile | null {
         dbPath: path.resolve(String(m.dbPath)),
         repoPath: m.repoPath ? path.resolve(String(m.repoPath)) : undefined,
         enabled: m.enabled !== false,
-        order: typeof m.order === "number" ? m.order : defaultScopeOrder((m.scope as ScopeKind) ?? "project"),
+        order:
+          typeof m.order === "number"
+            ? m.order
+            : defaultScopeOrder((m.scope as ScopeKind) ?? "project"),
+        ownerAgent: m.ownerAgent ? canonicalAgentName(String(m.ownerAgent)) : undefined,
       })),
       pins: Array.isArray(raw.pins) ? raw.pins.map(String) : [],
+      agentPolicies: raw.agentPolicies,
+      lockedAgent: raw.lockedAgent ? canonicalAgentName(String(raw.lockedAgent)) : undefined,
     };
   } catch {
     return null;
@@ -300,6 +491,10 @@ export function readLocalStoreId(dbPath: string): string {
   }
   const fallback = crypto.createHash("sha256").update(path.resolve(dbPath)).digest("hex").slice(0, 16);
   return `wdb_${fallback}`;
+}
+
+function sqlQuote(s: string): string {
+  return "'" + s.replace(/'/g, "''") + "'";
 }
 
 function pickFreePort(): Promise<number> {
@@ -420,6 +615,7 @@ interface LiveConnection {
   pgPort: number;
   proc: ChildProcess | null;
   bridge: BridgeClient;
+  tablesInitialized: boolean;
 }
 
 function parseJsonSafe<T>(raw: string | null | undefined): T | null {
@@ -468,35 +664,148 @@ export function inferMemoryKind(entity: string, attribute: string, claim: string
   return "Fact";
 }
 
-function deriveUiStatus(a: {
-  status: string;
+function extractSourcePath(src: MountedSource): string {
+  if (src.id.startsWith("repo:")) {
+    const rest = src.id.slice("repo:".length);
+    const at = rest.lastIndexOf("@");
+    if (at > 0) return rest.slice(0, at);
+    return rest;
+  }
+  if (src.name && src.name !== src.id) return src.name;
+  if (src.url && /^https?:\/\//i.test(src.url)) return src.url;
+  return src.id;
+}
+
+function deriveAxesAndStatus(opts: {
+  rawStatus: string;
+  lane: string;
+  author: string;
+  quote: string | null;
+  source_ids: string[];
+  derived_from: string[];
   needs_recheck: NeedsRecheckInfo | null;
   premise_tainted: string | null;
-}): MountedAssertion["uiStatus"] {
-  const st = a.status.toLowerCase();
-  if (st === "proposed") return "proposal";
-  if (st === "rejected") return "rejected";
-  if (st === "disputed") return "disputed";
-  if (st === "refuted" || st === "superseded" || st === "replaced") return "refuted";
-  if (a.needs_recheck) return "needs_recheck";
-  if (a.premise_tainted) return "premise_tainted";
-  return "verified";
+  recheck_resolution: string | null;
+  conflicts_with: string[];
+  meta: StoredClaimMeta | null;
+}): {
+  evidence: EvidenceAxis;
+  freshness: FreshnessAxis;
+  agreement: AgreementAxis;
+  lifecycle: LifecycleAxis;
+  proofType: ProofType;
+  uiStatus: MountedAssertion["uiStatus"];
+  trashed: boolean;
+  difference: DifferenceInfo | null;
+} {
+  const st = opts.rawStatus.toLowerCase();
+  const m = opts.meta;
+  const isLane0 = opts.lane.toLowerCase().includes("lane0") || opts.lane.toLowerCase().includes("axiomatic");
+  const isRefutedRes = Boolean(opts.recheck_resolution?.toLowerCase().startsWith("refuted"));
+  const isDisputedRes = Boolean(opts.recheck_resolution?.toLowerCase().startsWith("disputed"));
+
+  const proofType: ProofType =
+    m?.proofType ??
+    (opts.derived_from.length > 0
+      ? "derived"
+      : isLane0 && opts.source_ids.length === 0
+        ? "declared"
+        : "direct");
+
+  const evidence: EvidenceAxis =
+    m?.evidence ??
+    (proofType === "declared"
+      ? "Declared"
+      : proofType === "derived" || st === "proposed"
+        ? "Inferred"
+        : "Verified");
+
+  // Declared rules follow the engine's immunity to automatic source drift unless explicitly overridden.
+  const isDeclaredImmune = proofType === "declared" && opts.source_ids.length === 0;
+  const freshness: FreshnessAxis =
+    m?.freshness ??
+    (!isDeclaredImmune && (opts.needs_recheck || opts.premise_tainted)
+      ? "Stale"
+      : "Current");
+
+  const agreement: AgreementAxis =
+    m?.agreement ??
+    (st === "disputed" || opts.conflicts_with.length > 0 || isDisputedRes
+      ? "Disputed"
+      : "Resolved");
+
+  let lifecycle: LifecycleAxis;
+  let trashed = false;
+  if (m?.trashed === true) {
+    lifecycle = "Archived";
+    trashed = true;
+  } else if (m?.lifecycle === "Refuted" || isRefutedRes) {
+    lifecycle = "Refuted";
+    trashed = false;
+  } else if (st === "proposed") {
+    lifecycle = "Proposal";
+  } else if (st === "rejected") {
+    lifecycle = "Archived";
+    trashed = true;
+  } else if (st === "refuted") {
+    lifecycle = "Refuted";
+  } else if (m?.lifecycle === "Edited" || Boolean(m?.declaredAt)) {
+    lifecycle = "Edited";
+  } else {
+    lifecycle = "Active";
+  }
+
+  let difference: DifferenceInfo | null = m?.difference ?? null;
+  if (!difference) {
+    if (opts.needs_recheck) {
+      difference = {
+        type: "historical_diff",
+        left: opts.needs_recheck.old_clause || opts.needs_recheck.old_source_id,
+        right: opts.needs_recheck.new_clause || opts.needs_recheck.new_source_id,
+      };
+    } else if (agreement === "Disputed") {
+      difference = {
+        type: "contradiction",
+        left: opts.meta?.disputeNote ? "Recorded claim" : opts.conflicts_with[0] || "Current claim",
+        right: opts.meta?.disputeNote || opts.recheck_resolution || "Conflicting claim",
+      };
+    }
+  }
+
+  let uiStatus: MountedAssertion["uiStatus"];
+  if (lifecycle === "Proposal") uiStatus = "proposal";
+  else if (trashed) uiStatus = "rejected";
+  else if (lifecycle === "Refuted" || st === "superseded" || st === "replaced") uiStatus = "refuted";
+  else if (agreement === "Disputed") uiStatus = "disputed";
+  else if (opts.needs_recheck && !isDeclaredImmune) uiStatus = "needs_recheck";
+  else if (opts.premise_tainted && !isDeclaredImmune) uiStatus = "premise_tainted";
+  else if (lifecycle === "Edited") uiStatus = "edited";
+  else uiStatus = "verified";
+
+  return { evidence, freshness, agreement, lifecycle, proofType, uiStatus, trashed, difference };
 }
 
 function formatReadableClaim(entity: string, attribute: string, value: string, claim: string): string {
   const trimmed = claim.trim();
-  if (trimmed && !trimmed.includes(" = ")) return trimmed;
   if (trimmed) return trimmed;
   return `${entity}.${attribute} = ${value}`;
 }
 
-/** Manages live local WitnessDB processes, R/RW guards, and stack-order effective resolution. */
+/** Intersect base mount mode with an agent policy mode (can ONLY narrow, NEVER widen!). */
+function intersectAccess(base: MountMode, policy: AgentMountPermission): MountMode | null {
+  if (policy === "NONE") return null;
+  if (base === "R" || policy === "R") return "R";
+  return "RW";
+}
+
+/** Manages live local WitnessDB processes, R/RW guards, agent isolation, and stack-order effective resolution. */
 export class MountPool {
   private witnessBin: string;
   private configPath: string;
   private config: MountsConfigFile;
   private connections = new Map<string, LiveConnection>();
   private externalPgByPath = new Map<string, { host: string; port: number }>();
+  private capabilities: EngineCapabilities | null = null;
 
   constructor(opts: {
     witnessBin: string;
@@ -516,8 +825,113 @@ export class MountPool {
     return this.config;
   }
 
+  getLockedAgent(): string | null {
+    return this.config.lockedAgent ? canonicalAgentName(this.config.lockedAgent) : null;
+  }
+
+  /**
+   * Resolve the effective agent perspective.
+   * Hard security invariant: if `lockedAgent` is configured on the bridge, a URL `?as=`
+   * parameter can NEVER unlock "All agents" or switch to another agent!
+   */
+  resolveAgentPerspective(requestedAgent?: string | null): string {
+    const locked = this.getLockedAgent();
+    if (locked) return locked;
+    return canonicalAgentName(requestedAgent);
+  }
+
+  /** Determine which agent owns private `agent` / `session` mounts in this stack. */
+  private stackPrivateOwner(): string {
+    const agentMount = this.config.mounts.find((m) => m.enabled && m.scope === "agent");
+    if (agentMount) {
+      return canonicalAgentName(agentMount.ownerAgent || agentMount.label);
+    }
+    const sessionMount = this.config.mounts.find((m) => m.enabled && m.scope === "session");
+    if (sessionMount?.ownerAgent) {
+      return canonicalAgentName(sessionMount.ownerAgent);
+    }
+    return "Codex";
+  }
+
+  /**
+   * Resolve an agent's permitted access on a single mount.
+   * Can ONLY narrow access (`RW -> R -> null`), NEVER enable disabled mounts or widen `R -> RW`!
+   */
+  resolveMountAccessForAgent(mount: ScopeMount, requestedAgent?: string | null): MountMode | null {
+    if (!mount.enabled) return null;
+    const agent = this.resolveAgentPerspective(requestedAgent);
+    if (!agent) return mount.mode;
+
+    // 1. Check explicit server policy in mounts.json (`agentPolicies`)
+    const policies = this.config.agentPolicies;
+    if (policies) {
+      const policyMap =
+        policies[agent] ??
+        policies[agent.toLowerCase()] ??
+        Object.entries(policies).find(
+          ([k]) => canonicalAgentName(k).toLowerCase() === agent.toLowerCase()
+        )?.[1];
+      if (policyMap) {
+        const explicit = policyMap[mount.id] ?? policyMap[mount.scope];
+        if (explicit) {
+          return intersectAccess(mount.mode, explicit);
+        }
+      }
+    }
+
+    // 2. Default least-privilege perspective rules:
+    //    - Private `agent` / `session` mounts are strictly isolated to their owning agent.
+    if (mount.scope === "agent" || mount.scope === "session") {
+      const owner = canonicalAgentName(
+        mount.ownerAgent || (mount.scope === "agent" ? mount.label : this.stackPrivateOwner())
+      );
+      if (owner.toLowerCase() !== agent.toLowerCase()) {
+        return null;
+      }
+      return mount.mode;
+    }
+
+    //    - Shared layers (`global`, `project`, `subproject`): apply standard perspective narrowing
+    //      while never widening `mount.mode`.
+    if (agent === "Claude Code" && mount.scope === "subproject") {
+      return intersectAccess(mount.mode, "R");
+    }
+    if (agent === "Cursor" && mount.scope === "project") {
+      return intersectAccess(mount.mode, "R");
+    }
+    if (agent !== "Codex" && agent !== "Claude Code" && agent !== "Cursor") {
+      // Unknown / untrusted agent defaults to Read-Only on shared layers!
+      return intersectAccess(mount.mode, "R");
+    }
+    return mount.mode;
+  }
+
+  listAvailableAgents(): string[] {
+    const locked = this.getLockedAgent();
+    if (locked) return [locked];
+    const candidates = new Set<string>([this.stackPrivateOwner(), "Codex", "Claude Code", "Cursor"]);
+    if (this.config.agentPolicies) {
+      for (const k of Object.keys(this.config.agentPolicies)) {
+        const norm = canonicalAgentName(k);
+        if (norm) candidates.add(norm);
+      }
+    }
+    return [...candidates].filter((agent) =>
+      this.listMounts().some((m) => this.resolveMountAccessForAgent(m, agent) !== null)
+    );
+  }
+
   listMounts(): ScopeMount[] {
     return [...this.config.mounts].sort((a, b) => a.order - b.order);
+  }
+
+  listMountsForAgent(requestedAgent?: string | null): Array<ScopeMount & { effectiveMode: MountMode }> {
+    const out: Array<ScopeMount & { effectiveMode: MountMode }> = [];
+    for (const m of this.listMounts()) {
+      const eff = this.resolveMountAccessForAgent(m, requestedAgent);
+      if (eff) out.push({ ...m, effectiveMode: eff });
+    }
+    return out;
   }
 
   getMount(mountId: string): ScopeMount {
@@ -526,18 +940,34 @@ export class MountPool {
     return m;
   }
 
-  assertWritable(mountId: string): ScopeMount {
+  assertReadable(mountId: string, requestedAgent?: string | null): { mount: ScopeMount; effectiveMode: MountMode } {
     const m = this.getMount(mountId);
     if (!m.enabled) {
       throw new MountAccessError(`Mount "${m.label}" (${m.id}) is disabled.`, 403);
     }
-    if (m.mode !== "RW") {
+    const eff = this.resolveMountAccessForAgent(m, requestedAgent);
+    if (!eff) {
+      const agent = this.resolveAgentPerspective(requestedAgent) || "caller";
       throw new MountAccessError(
-        `Mount "${m.label}" (${m.scope}) is mounted Read-Only (R). Switch it to RW or target a writable scope.`,
+        `Mount "${m.label}" (${m.id}) is outside ${agent}'s authorized scope.`,
         403
       );
     }
-    return m;
+    return { mount: m, effectiveMode: eff };
+  }
+
+  assertWritable(mountId: string, requestedAgent?: string | null): ScopeMount {
+    const { mount, effectiveMode } = this.assertReadable(mountId, requestedAgent);
+    if (effectiveMode !== "RW") {
+      const agent = this.resolveAgentPerspective(requestedAgent);
+      throw new MountAccessError(
+        agent
+          ? `Mount "${mount.label}" (${mount.scope}) is Read-Only (R) for ${agent}.`
+          : `Mount "${mount.label}" (${mount.scope}) is mounted Read-Only (R). Switch it to RW or target a writable scope.`,
+        403
+      );
+    }
+    return mount;
   }
 
   private persist(): void {
@@ -579,15 +1009,185 @@ export class MountPool {
       pgPort,
       proc,
       bridge: new BridgeClient(pgHost, pgPort),
+      tablesInitialized: false,
     };
     this.connections.set(normPath, conn);
+    if (!this.capabilities) {
+      await this.probeCapabilities(conn);
+    }
     return conn;
   }
 
-  async getBridge(mountId: string): Promise<{ mount: ScopeMount; bridge: BridgeClient; pgPort: number }> {
-    const mount = this.getMount(mountId);
+  private async probeCapabilities(conn: LiveConnection): Promise<EngineCapabilities> {
+    if (this.capabilities) return this.capabilities;
+    const caps: EngineCapabilities = {
+      binaryPath: this.witnessBin,
+      showAssertions: true,
+      showSources: true,
+      showLog: true,
+      auditCertificateJson: true,
+      replaceAssertion: true,
+      declaredRuleImmunity: true,
+      nativeRecallReceipt: false,
+      nativeTopics: false,
+      native4AxisEngineColumns: false,
+      swarmRunsRecorded: false,
+    };
+    try {
+      await conn.bridge.run(async (c) => {
+        try {
+          const r = await c.query("SHOW TOPICS");
+          caps.nativeTopics = Boolean(r[0]?.columns?.includes("active_count"));
+        } catch {
+          caps.nativeTopics = false;
+        }
+        try {
+          const r = await c.query("RECALL '' FIT 100 TOKENS");
+          caps.nativeRecallReceipt = Boolean(r[0]?.columns?.includes("receipt_json"));
+        } catch {
+          caps.nativeRecallReceipt = false;
+        }
+        try {
+          const r = await c.query("SHOW ASSERTIONS");
+          const cols = r[0]?.columns ?? [];
+          caps.native4AxisEngineColumns =
+            cols.includes("evidence") && cols.includes("freshness") && cols.includes("evidence_type");
+        } catch {
+          caps.showAssertions = false;
+        }
+      });
+    } catch {
+      // keep safe conservative defaults
+    }
+    this.capabilities = caps;
+    return caps;
+  }
+
+  getCapabilities(): EngineCapabilities {
+    return (
+      this.capabilities ?? {
+        binaryPath: this.witnessBin,
+        showAssertions: true,
+        showSources: true,
+        showLog: true,
+        auditCertificateJson: true,
+        replaceAssertion: true,
+        declaredRuleImmunity: true,
+        nativeRecallReceipt: false,
+        nativeTopics: false,
+        native4AxisEngineColumns: false,
+        swarmRunsRecorded: false,
+      }
+    );
+  }
+
+  /** Lazily ensure WitnessDB Prolly relational metadata tables exist on a writable mount. */
+  async ensureAppTables(mountId: string, c: WitnessClient): Promise<void> {
+    const m = this.getMount(mountId);
+    const conn = this.connections.get(path.resolve(m.dbPath));
+    if (conn?.tablesInitialized) return;
+    const existing = new Set(
+      (await c.showTables()).map((t) => String(t.table ?? t.table_name ?? t.name ?? ""))
+    );
+    let created = false;
+    if (!existing.has("wdb_claim_meta")) {
+      await c.query("CREATE TABLE wdb_claim_meta (id TEXT PRIMARY KEY, payload TEXT)");
+      created = true;
+    }
+    if (!existing.has("wdb_claim_events")) {
+      await c.query("CREATE TABLE wdb_claim_events (id TEXT PRIMARY KEY, payload TEXT)");
+      created = true;
+    }
+    if (!existing.has("wdb_topics")) {
+      await c.query("CREATE TABLE wdb_topics (id TEXT PRIMARY KEY, payload TEXT)");
+      created = true;
+    }
+    if (created) {
+      await c.query("CHECKPOINT");
+    }
+    if (conn) conn.tablesInitialized = true;
+  }
+
+  async saveClaimMeta(mountId: string, c: WitnessClient, id: string, meta: StoredClaimMeta): Promise<void> {
+    await this.ensureAppTables(mountId, c);
+    await c.query(
+      `INSERT INTO wdb_claim_meta VALUES (${sqlQuote(id)}, ${sqlQuote(JSON.stringify(meta))})`
+    );
+    await c.query("CHECKPOINT");
+  }
+
+  async readClaimMetaMap(c: WitnessClient): Promise<Map<string, StoredClaimMeta>> {
+    const map = new Map<string, StoredClaimMeta>();
+    const tables = new Set(
+      (await c.showTables()).map((t) => String(t.table ?? t.table_name ?? t.name ?? ""))
+    );
+    if (!tables.has("wdb_claim_meta")) return map;
+    const res = await c.query("SELECT id, payload FROM wdb_claim_meta");
+    for (const row of resultDicts(res[0])) {
+      const id = row.id ?? "";
+      const parsed = parseJsonSafe<StoredClaimMeta>(row.payload);
+      if (id && parsed) map.set(id, parsed);
+    }
+    return map;
+  }
+
+  async appendClaimEvent(mountId: string, c: WitnessClient, evt: StoredClaimEvent): Promise<void> {
+    await this.ensureAppTables(mountId, c);
+    await c.query(
+      `INSERT INTO wdb_claim_events VALUES (${sqlQuote(evt.id)}, ${sqlQuote(JSON.stringify(evt))})`
+    );
+    await c.query("CHECKPOINT");
+  }
+
+  async readClaimEvents(c: WitnessClient): Promise<StoredClaimEvent[]> {
+    const tables = new Set(
+      (await c.showTables()).map((t) => String(t.table ?? t.table_name ?? t.name ?? ""))
+    );
+    if (!tables.has("wdb_claim_events")) return [];
+    const res = await c.query("SELECT id, payload FROM wdb_claim_events");
+    const out: StoredClaimEvent[] = [];
+    for (const row of resultDicts(res[0])) {
+      const parsed = parseJsonSafe<StoredClaimEvent>(row.payload);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
+  async saveTopic(mountId: string, c: WitnessClient, topic: StoredTopic): Promise<void> {
+    await this.ensureAppTables(mountId, c);
+    await c.query(
+      `INSERT INTO wdb_topics VALUES (${sqlQuote(topic.id)}, ${sqlQuote(JSON.stringify(topic))})`
+    );
+    await c.query("CHECKPOINT");
+  }
+
+  async deleteTopic(mountId: string, c: WitnessClient, topicId: string): Promise<void> {
+    await this.ensureAppTables(mountId, c);
+    await c.query(`DELETE FROM wdb_topics WHERE id = ${sqlQuote(topicId)}`);
+    await c.query("CHECKPOINT");
+  }
+
+  async readTopics(c: WitnessClient): Promise<StoredTopic[]> {
+    const tables = new Set(
+      (await c.showTables()).map((t) => String(t.table ?? t.table_name ?? t.name ?? ""))
+    );
+    if (!tables.has("wdb_topics")) return [];
+    const res = await c.query("SELECT id, payload FROM wdb_topics");
+    const out: StoredTopic[] = [];
+    for (const row of resultDicts(res[0])) {
+      const parsed = parseJsonSafe<StoredTopic>(row.payload);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
+  async getBridge(
+    mountId: string,
+    requestedAgent?: string | null
+  ): Promise<{ mount: ScopeMount; effectiveMode: MountMode; bridge: BridgeClient; pgPort: number }> {
+    const { mount, effectiveMode } = this.assertReadable(mountId, requestedAgent);
     const conn = await this.ensureConnection(mount);
-    return { mount, bridge: conn.bridge, pgPort: conn.pgPort };
+    return { mount, effectiveMode, bridge: conn.bridge, pgPort: conn.pgPort };
   }
 
   async addMount(input: {
@@ -599,16 +1199,18 @@ export class MountPool {
     repoPath?: string;
     enabled?: boolean;
     order?: number;
+    ownerAgent?: string;
   }): Promise<ScopeMount> {
+    if (this.getLockedAgent()) {
+      throw new MountAccessError("Cannot modify mounts while bridge is locked to an agent.", 403);
+    }
     if (!SCOPE_ORDER.includes(input.scope)) {
       throw new MountAccessError(`Invalid scope kind: ${input.scope}`, 400);
     }
     const mode: MountMode = input.mode === "R" ? "R" : "RW";
     const id =
       input.id?.trim() ||
-      (input.scope === "global"
-        ? "global"
-        : `${input.scope}:${slugify(input.label)}`);
+      (input.scope === "global" ? "global" : `${input.scope}:${slugify(input.label)}`);
     if (this.config.mounts.some((m) => m.id === id)) {
       throw new MountAccessError(`Mount with id "${id}" already exists.`, 409);
     }
@@ -625,6 +1227,7 @@ export class MountPool {
       repoPath: input.repoPath?.trim() ? path.resolve(input.repoPath.trim()) : undefined,
       enabled: input.enabled !== false,
       order: typeof input.order === "number" ? input.order : defaultScopeOrder(input.scope),
+      ownerAgent: input.ownerAgent ? canonicalAgentName(input.ownerAgent) : undefined,
     };
     this.config.mounts.push(mount);
     this.persist();
@@ -636,8 +1239,11 @@ export class MountPool {
 
   async updateMount(
     mountId: string,
-    patch: Partial<Pick<ScopeMount, "label" | "scope" | "mode" | "enabled" | "order" | "repoPath">>
+    patch: Partial<Pick<ScopeMount, "label" | "scope" | "mode" | "enabled" | "order" | "repoPath" | "ownerAgent">>
   ): Promise<ScopeMount> {
+    if (this.getLockedAgent()) {
+      throw new MountAccessError("Cannot modify mounts while bridge is locked to an agent.", 403);
+    }
     const m = this.getMount(mountId);
     if (patch.label !== undefined) m.label = patch.label.trim() || m.label;
     if (patch.scope !== undefined && SCOPE_ORDER.includes(patch.scope)) m.scope = patch.scope;
@@ -647,6 +1253,9 @@ export class MountPool {
     if (patch.repoPath !== undefined) {
       m.repoPath = patch.repoPath ? path.resolve(patch.repoPath) : undefined;
     }
+    if (patch.ownerAgent !== undefined) {
+      m.ownerAgent = patch.ownerAgent ? canonicalAgentName(patch.ownerAgent) : undefined;
+    }
     this.persist();
     if (m.enabled) {
       await this.ensureConnection(m);
@@ -655,6 +1264,9 @@ export class MountPool {
   }
 
   async removeMount(mountId: string): Promise<void> {
+    if (this.getLockedAgent()) {
+      throw new MountAccessError("Cannot remove mounts while bridge is locked to an agent.", 403);
+    }
     const idx = this.config.mounts.findIndex((m) => m.id === mountId);
     if (idx < 0) throw new MountAccessError(`Unknown mount: ${mountId}`, 404);
     const [removed] = this.config.mounts.splice(idx, 1);
@@ -672,7 +1284,8 @@ export class MountPool {
     }
   }
 
-  togglePin(mountId: string, assertionId: string): boolean {
+  togglePin(mountId: string, assertionId: string, requestedAgent?: string | null): boolean {
+    this.assertWritable(mountId, requestedAgent);
     const key = `${mountId}:${assertionId}`;
     const idx = this.config.pins.indexOf(key);
     let pinned: boolean;
@@ -687,49 +1300,104 @@ export class MountPool {
     return pinned;
   }
 
-  private async fetchSingleMount(mount: ScopeMount): Promise<{
+  private buildSourceGroups(
+    mount: ScopeMount,
+    effectiveMode: MountMode,
+    storeId: string,
+    sources: MountedSource[],
+    log: MountedLogEntry[]
+  ): {
+    groups: MountedSourceGroup[];
+    sourceIdToGroup: Map<string, { groupUid: string; revIndex: number; latestId: string; latestRevIndex: number }>;
+  } {
+    const byId = new Map(sources.map((s) => [s.id, s]));
+    const hasPredecessor = new Set<string>();
+    for (const s of sources) {
+      for (const nextId of s.superseded_by) {
+        if (byId.has(nextId)) hasPredecessor.add(nextId);
+      }
+    }
+
+    // Approximate revision timestamp from commit log message mentioning the source ID (newest-first log)
+    const timestampForSource = (sid: string, fallbackIndex: number): number => {
+      for (const l of log) {
+        if (l.message.includes(sid)) return l.timestamp_ms;
+      }
+      const oldest = log[log.length - 1]?.timestamp_ms ?? Date.now();
+      return oldest + fallbackIndex * 1000;
+    };
+
+    const groups: MountedSourceGroup[] = [];
+    const sourceIdToGroup = new Map<
+      string,
+      { groupUid: string; revIndex: number; latestId: string; latestRevIndex: number }
+    >();
+    const visited = new Set<string>();
+
+    const buildChain = (root: MountedSource) => {
+      if (visited.has(root.id)) return;
+      const chain: MountedSource[] = [];
+      let cur: MountedSource | undefined = root;
+      while (cur && !visited.has(cur.id)) {
+        visited.add(cur.id);
+        chain.push(cur);
+        const nextId = cur.superseded_by.find((nid) => byId.has(nid) && !visited.has(nid));
+        cur = nextId ? byId.get(nextId) : undefined;
+      }
+      const groupUid = `${mount.id}:${root.id}`;
+      const latest = chain[chain.length - 1];
+      const revisions: SourceRevisionEntry[] = chain.map((s, idx) => ({
+        id: s.id,
+        content_hash: s.content_hash,
+        body: s.body,
+        at: timestampForSource(s.id, idx),
+        citing_count: s.citing_count,
+      }));
+      groups.push({
+        uid: groupUid,
+        rootId: root.id,
+        latestId: latest.id,
+        mountId: mount.id,
+        mountLabel: mount.label,
+        scope: mount.scope,
+        mode: effectiveMode,
+        storeId,
+        path: extractSourcePath(latest),
+        revisions,
+      });
+      chain.forEach((s, idx) => {
+        sourceIdToGroup.set(s.id, {
+          groupUid,
+          revIndex: idx,
+          latestId: latest.id,
+          latestRevIndex: chain.length - 1,
+        });
+      });
+    };
+
+    // Start from roots first, then any cycle/orphan leftovers
+    for (const s of sources) {
+      if (!hasPredecessor.has(s.id)) buildChain(s);
+    }
+    for (const s of sources) {
+      if (!visited.has(s.id)) buildChain(s);
+    }
+
+    return { groups, sourceIdToGroup };
+  }
+
+  private async fetchSingleMount(
+    mount: ScopeMount,
+    effectiveMode: MountMode
+  ): Promise<{
     status: LocalStoreStatus;
     assertions: MountedAssertion[];
     sources: MountedSource[];
+    sourceGroups: MountedSourceGroup[];
     log: MountedLogEntry[];
+    claimEvents: MountedClaimEvent[];
+    topics: StoredTopic[];
   }> {
-    if (!mount.enabled) {
-      const storeId = readLocalStoreId(mount.dbPath);
-      return {
-        status: {
-          mountId: mount.id,
-          label: mount.label,
-          scope: mount.scope,
-          mode: mount.mode,
-          order: mount.order,
-          enabled: false,
-          dbPath: mount.dbPath,
-          repoPath: mount.repoPath ?? null,
-          storeId,
-          pgPort: 0,
-          branch: "main",
-          headCommit: "",
-          branches: [],
-          health: {
-            active: 0,
-            pending_proposals: 0,
-            disputed: [],
-            needs_recheck: [],
-            premise_tainted: [],
-            stale_recheck: [],
-            open_gaps: 0,
-          },
-          assertionCount: 0,
-          sourceCount: 0,
-          commitCount: 0,
-          syncStatus: { mode: "local-only", storeId, headCommit: "", deltaReady: true },
-        },
-        assertions: [],
-        sources: [],
-        log: [],
-      };
-    }
-
     const conn = await this.ensureConnection(mount);
     const pinSet = new Set(this.config.pins);
 
@@ -739,63 +1407,15 @@ export class MountPool {
       const health = await c.worldHealth();
       const rawAssertions = await c.showAssertions();
       const rawSources = await c.showSources();
-      const rawLog = await c.showLog(40);
+      const rawLog = await c.showLog(80);
+      const metaMap = await this.readClaimMetaMap(c);
+      const rawClaimEvents = await this.readClaimEvents(c);
+      const topics = await this.readTopics(c);
 
       const storeId = readLocalStoreId(mount.dbPath);
       const activeBranchRow = branches.find((b) => b.active === "true");
       const activeBranch = activeBranchRow?.branch ?? conn.bridge.getTrackedBranch();
       const headCommit = activeBranchRow?.commit ?? rawLog[0]?.commit_hash ?? "";
-
-      const assertions: MountedAssertion[] = rawAssertions.map((a) => {
-        const id = a.id ?? "";
-        const entity = a.entity ?? "";
-        const attribute = a.attribute ?? "";
-        const value = a.value ?? "";
-        const claim = a.claim ?? "";
-        const needsRecheck = parseJsonSafe<NeedsRecheckInfo>(a.needs_recheck_json);
-        const premiseTainted = a.premise_tainted ?? null;
-        const status = a.status ?? "";
-        return {
-          uid: `${mount.id}:${id}`,
-          id,
-          mountId: mount.id,
-          mountLabel: mount.label,
-          scope: mount.scope,
-          mode: mount.mode,
-          dbPath: mount.dbPath,
-          storeId,
-          branch: activeBranch,
-          kind: inferMemoryKind(entity, attribute, claim),
-          entity,
-          attribute,
-          value,
-          claim,
-          text: formatReadableClaim(entity, attribute, value, claim),
-          status,
-          uiStatus: deriveUiStatus({
-            status,
-            needs_recheck: needsRecheck,
-            premise_tainted: premiseTainted,
-          }),
-          lane: a.lane ?? "",
-          author: a.author ?? "",
-          quote: a.quote ?? null,
-          source_ids: parseList(a.source_ids),
-          derived_from: parseList(a.derived_from),
-          clause_text: a.clause_text ?? null,
-          clause_hash: a.clause_hash ?? null,
-          needs_recheck: needsRecheck,
-          premise_tainted: premiseTainted,
-          recheck_resolution: a.recheck_resolution ?? null,
-          conflicts_with: parseList(a.conflicts_with),
-          hedged: a.hedged ?? "unattested",
-          tx_time_ms: Number(a.tx_time_ms ?? 0),
-          pinned: pinSet.has(`${mount.id}:${id}`),
-          effective: false,
-          shadowed: false,
-          shadowedBy: null,
-        };
-      });
 
       const sources: MountedSource[] = rawSources.map((s) => ({
         uid: `${mount.id}:${s.id ?? ""}`,
@@ -803,7 +1423,7 @@ export class MountPool {
         mountId: mount.id,
         mountLabel: mount.label,
         scope: mount.scope,
-        mode: mount.mode,
+        mode: effectiveMode,
         storeId,
         name: s.name ?? "",
         url: s.url ?? "",
@@ -830,11 +1450,158 @@ export class MountPool {
         branch: l.branch ?? activeBranch,
       }));
 
+      const { groups: sourceGroups, sourceIdToGroup } = this.buildSourceGroups(
+        mount,
+        effectiveMode,
+        storeId,
+        sources,
+        log
+      );
+
+      // Build predecessor lookup from metadata so replaced revisions stay traceable
+      const rawById = new Map(rawAssertions.map((r) => [r.id ?? "", r]));
+
+      const assertions: MountedAssertion[] = rawAssertions.map((a) => {
+        const id = a.id ?? "";
+        const entity = a.entity ?? "";
+        const attribute = a.attribute ?? "";
+        const value = a.value ?? "";
+        const claim = a.claim ?? "";
+        const needsRecheck = parseJsonSafe<NeedsRecheckInfo>(a.needs_recheck_json);
+        const premiseTainted = a.premise_tainted ?? null;
+        const status = a.status ?? "";
+        const sourceIds = parseList(a.source_ids);
+        const derivedFrom = parseList(a.derived_from);
+        const conflictsWith = parseList(a.conflicts_with);
+        const meta = metaMap.get(id) ?? null;
+
+        const derived = deriveAxesAndStatus({
+          rawStatus: status,
+          lane: a.lane ?? "",
+          author: a.author ?? "",
+          quote: a.quote ?? null,
+          source_ids: sourceIds,
+          derived_from: derivedFrom,
+          needs_recheck: needsRecheck,
+          premise_tainted: premiseTainted,
+          recheck_resolution: a.recheck_resolution ?? null,
+          conflicts_with: conflictsWith,
+          meta,
+        });
+
+        // Resolve source group (prefer direct source_id; for declared human edits keep provenance source inspectable!)
+        const primarySourceId = sourceIds[0] ?? meta?.provenance?.sourceId ?? null;
+        const srcLookup = primarySourceId ? sourceIdToGroup.get(primarySourceId) : undefined;
+
+        const displayAuthor =
+          meta?.authorLabel ||
+          (derived.proofType === "declared" && meta?.declaredAt ? "You" : null) ||
+          (a.author && a.author !== "witness" && a.author !== "sql_user" ? a.author : null) ||
+          (mount.scope === "agent" ? canonicalAgentName(mount.label) : "Claude Code");
+
+        // Resolve predecessor chain
+        let predecessorId = meta?.predecessorId ?? null;
+        if (!predecessorId) {
+          for (const other of rawAssertions) {
+            // If another assertion has same entity+attr and status=replaced immediately before
+            if (other.id !== id && other.status === "replaced" && metaMap.get(id)?.predecessorId === other.id) {
+              predecessorId = other.id ?? null;
+              break;
+            }
+          }
+        }
+        const rootClaimId = meta?.rootClaimId ?? predecessorId ?? id;
+
+        // If provenance wasn't explicitly stored yet but predecessor exists, derive it cleanly!
+        let provenance = meta?.provenance ?? null;
+        if (!provenance && predecessorId && rawById.has(predecessorId)) {
+          const prev = rawById.get(predecessorId)!;
+          const prevSrcs = parseList(prev.source_ids);
+          provenance = {
+            sourceId: prevSrcs[0] ?? null,
+            quote: prev.quote ?? null,
+            agent: metaMap.get(predecessorId)?.authorLabel ?? prev.author ?? null,
+            claim: prev.claim ?? null,
+            derivedFrom: parseList(prev.derived_from),
+          };
+        }
+
+        return {
+          uid: `${mount.id}:${id}`,
+          id,
+          mountId: mount.id,
+          mountLabel: mount.label,
+          scope: mount.scope,
+          mode: effectiveMode,
+          dbPath: mount.dbPath,
+          storeId,
+          branch: meta?.branch || activeBranch,
+          kind: meta?.kind ?? inferMemoryKind(entity, attribute, claim),
+          entity,
+          attribute,
+          value,
+          claim,
+          text: formatReadableClaim(entity, attribute, value, claim),
+          status,
+          uiStatus: derived.uiStatus,
+          evidence: derived.evidence,
+          freshness: derived.freshness,
+          agreement: derived.agreement,
+          lifecycle: derived.lifecycle,
+          proofType: derived.proofType,
+          difference: derived.difference,
+          topic: meta?.topic ?? null,
+          section: meta?.section ?? null,
+          watch: meta?.watch ?? null,
+          summary: meta?.summary ?? null,
+          declaredAt: meta?.declaredAt ?? null,
+          predecessorId,
+          rootClaimId,
+          provenance,
+          promotion: meta?.promotion ?? null,
+          trashed: derived.trashed,
+          lane: a.lane ?? "",
+          author: displayAuthor,
+          quote: a.quote ?? null,
+          source_ids: sourceIds,
+          derived_from: derivedFrom,
+          sourceGroupUid: srcLookup?.groupUid ?? null,
+          sourceRevIndex: srcLookup?.revIndex ?? 0,
+          latestSourceId: srcLookup?.latestId ?? primarySourceId,
+          latestSourceRevIndex: srcLookup?.latestRevIndex ?? 0,
+          clause_text: a.clause_text ?? null,
+          clause_hash: a.clause_hash ?? null,
+          needs_recheck: needsRecheck,
+          premise_tainted: premiseTainted,
+          recheck_resolution: a.recheck_resolution ?? null,
+          conflicts_with: conflictsWith,
+          hedged: a.hedged ?? "unattested",
+          tx_time_ms: Number(a.tx_time_ms ?? 0),
+          pinned: meta?.pin ?? pinSet.has(`${mount.id}:${id}`),
+          effective: false,
+          shadowed: false,
+          shadowedBy: null,
+        };
+      });
+
+      const claimEvents: MountedClaimEvent[] = rawClaimEvents.map((e) => ({
+        ...e,
+        uid: `${mount.id}:${e.id}`,
+        mountId: mount.id,
+        mountLabel: mount.label,
+        scope: mount.scope,
+      }));
+
+      const liveAssertionCount = assertions.filter(
+        (x) => !x.trashed && x.status !== "replaced" && x.status !== "superseded"
+      ).length;
+
       const status: LocalStoreStatus = {
         mountId: mount.id,
         label: mount.label,
         scope: mount.scope,
-        mode: mount.mode,
+        mode: effectiveMode,
+        baseMode: mount.mode,
         order: mount.order,
         enabled: true,
         dbPath: mount.dbPath,
@@ -857,9 +1624,7 @@ export class MountPool {
           stale_recheck: parseList(health.stale_recheck),
           open_gaps: Number(health.open_gaps ?? 0),
         },
-        assertionCount: assertions.filter(
-          (x) => x.status !== "rejected" && x.status !== "superseded" && x.status !== "replaced"
-        ).length,
+        assertionCount: liveAssertionCount,
         sourceCount: sources.length,
         commitCount: log.length,
         syncStatus: {
@@ -870,35 +1635,59 @@ export class MountPool {
         },
       };
 
-      return { status, assertions, sources, log };
+      return { status, assertions, sources, sourceGroups, log, claimEvents, topics };
     });
   }
 
   /**
-   * Resolve effective memory across all mounted scopes in stack order.
-   * Distinct mounts are fetched concurrently (each has its own dedicated PgWire socket).
+   * Resolve effective memory across all mounts permitted for `requestedAgent` in stack order.
+   * Excluded mounts return ZERO claim text, ZERO sources, ZERO log entries.
    * Narrower scopes (higher `order`) override broader scopes on `(entity, attribute)`.
    */
-  async resolveEffectiveState(): Promise<EffectiveMemoryState> {
+  async resolveEffectiveState(requestedAgent?: string | null): Promise<EffectiveMemoryState> {
+    const activeAgent = this.resolveAgentPerspective(requestedAgent);
     const ordered = this.listMounts();
-    const fetched = await Promise.all(ordered.map((m) => this.fetchSingleMount(m)));
+    const allowed: Array<{ mount: ScopeMount; effectiveMode: MountMode }> = [];
+    for (const m of ordered) {
+      const eff = this.resolveMountAccessForAgent(m, activeAgent);
+      if (eff) allowed.push({ mount: m, effectiveMode: eff });
+    }
+
+    const fetched = await Promise.all(
+      allowed.map(({ mount, effectiveMode }) => this.fetchSingleMount(mount, effectiveMode))
+    );
 
     const mounts = fetched.map((f) => f.status);
+    const byMountStatus = new Map(mounts.map((m) => [m.mountId, m]));
     const allAssertions: MountedAssertion[] = [];
     const allSources: MountedSource[] = [];
+    const allSourceGroups: MountedSourceGroup[] = [];
     const allLog: MountedLogEntry[] = [];
+    const allClaimEvents: MountedClaimEvent[] = [];
+    const allTopics: StoredTopic[] = [];
 
     for (const f of fetched) {
       allAssertions.push(...f.assertions);
       allSources.push(...f.sources);
+      allSourceGroups.push(...f.sourceGroups);
       allLog.push(...f.log);
+      allClaimEvents.push(...f.claimEvents);
+      allTopics.push(...f.topics);
     }
 
-    // Stack precedence resolution: iterate from narrowest (highest order) to broadest (lowest order).
-    // Only live (in_effect / disputed) assertions participate in shadowing; proposals & rejected stay visible.
+    // Stack precedence resolution strictly across allowed mounts:
+    // Archived, Refuted, Expired, Replaced, and Proposal assertions never override active siblings!
     const orderByMount = new Map(ordered.map((m) => [m.id, m.order]));
     const liveSorted = allAssertions
-      .filter((a) => a.status === "in_effect" || a.status === "disputed")
+      .filter(
+        (a) =>
+          !a.trashed &&
+          a.status !== "replaced" &&
+          a.status !== "superseded" &&
+          a.lifecycle !== "Proposal" &&
+          a.lifecycle !== "Refuted" &&
+          a.freshness !== "Expired"
+      )
       .sort((a, b) => {
         const ordDiff = (orderByMount.get(b.mountId) ?? 0) - (orderByMount.get(a.mountId) ?? 0);
         if (ordDiff !== 0) return ordDiff;
@@ -907,7 +1696,7 @@ export class MountPool {
 
     const winnerByKey = new Map<
       string,
-      { mountId: string; mountLabel: string; scope: ScopeKind; assertionId: string }
+      { mountId: string; mountLabel: string; scope: ScopeKind; assertionId: string; uid: string }
     >();
 
     for (const a of liveSorted) {
@@ -922,6 +1711,7 @@ export class MountPool {
           mountLabel: a.mountLabel,
           scope: a.scope,
           assertionId: a.id,
+          uid: a.uid,
         });
       } else if (existingWinner.mountId !== a.mountId || existingWinner.assertionId !== a.id) {
         a.effective = false;
@@ -930,32 +1720,64 @@ export class MountPool {
       }
     }
 
-    // Sort assertions newest-first, log newest-first.
     allAssertions.sort((a, b) => b.tx_time_ms - a.tx_time_ms);
     allLog.sort((a, b) => b.timestamp_ms - a.timestamp_ms);
+    allClaimEvents.sort((a, b) => b.at - a.at);
+
+    const layers: PerspectiveLayerStatus[] = ordered
+      .filter((m) => m.enabled)
+      .map((m) => {
+        const eff = this.resolveMountAccessForAgent(m, activeAgent);
+        const st = byMountStatus.get(m.id);
+        return {
+          mountId: m.id,
+          label: m.label,
+          scope: m.scope,
+          baseMode: m.mode,
+          effectiveMode: eff,
+          excluded: eff === null,
+          assertionCount: st?.assertionCount ?? 0,
+        };
+      });
 
     const effectiveAssertions = allAssertions.filter((a) => a.effective);
     const shadowedCount = allAssertions.filter((a) => a.shadowed).length;
     const needsRecheckCount = allAssertions.filter((a) => a.uiStatus === "needs_recheck").length;
     const taintedCount = allAssertions.filter((a) => a.uiStatus === "premise_tainted").length;
     const proposalCount = allAssertions.filter((a) => a.uiStatus === "proposal").length;
-    const needsReviewCount = allAssertions.filter((a) =>
-      ["needs_recheck", "premise_tainted", "disputed", "proposal"].includes(a.uiStatus)
+    const needsReviewCount = allAssertions.filter(
+      (a) =>
+        !a.trashed &&
+        a.status !== "replaced" &&
+        (Boolean(a.promotion) ||
+          a.agreement === "Disputed" ||
+          a.lifecycle === "Proposal" ||
+          (a.freshness !== "Current" && a.lifecycle !== "Refuted"))
     ).length;
 
     return {
       activeProject: this.config.activeProject,
+      perspective: {
+        activeAgent,
+        lockedAgent: this.getLockedAgent(),
+        availableAgents: this.listAvailableAgents(),
+        layers,
+      },
+      capabilities: this.getCapabilities(),
       mounts,
       assertions: allAssertions,
       effectiveAssertions,
       sources: allSources,
+      sourceGroups: allSourceGroups,
       log: allLog.slice(0, 120),
+      claimEvents: allClaimEvents,
+      topics: allTopics,
       summary: {
         totalMounts: mounts.length,
         enabledMounts: mounts.filter((m) => m.enabled).length,
         writableMounts: mounts.filter((m) => m.enabled && m.mode === "RW").length,
         totalAssertions: allAssertions.filter(
-          (a) => a.status !== "rejected" && a.status !== "superseded" && a.status !== "replaced"
+          (a) => !a.trashed && a.status !== "replaced" && a.status !== "superseded"
         ).length,
         effectiveCount: effectiveAssertions.length,
         shadowedCount,
@@ -969,15 +1791,16 @@ export class MountPool {
   }
 
   /**
-   * Promote a fact from a source mount into a writable destination mount,
+   * Promote a fact from a readable source mount into a writable destination mount,
    * copying all linked SourceArtifacts (if not already present) and preserving
-   * verbatim quotes and clause-level anchors!
+   * verbatim quotes, clause-level anchors, and declared copy attribution.
    */
   async promoteAssertion(opts: {
     fromMountId: string;
     assertionId: string;
     toMountId: string;
     lane?: 0 | 1 | 2;
+    agent?: string | null;
   }): Promise<{
     promotedId: string;
     copiedSources: string[];
@@ -987,11 +1810,11 @@ export class MountPool {
     if (opts.fromMountId === opts.toMountId) {
       throw new MountAccessError("Source and destination mounts must be different.", 400);
     }
-    this.assertWritable(opts.toMountId);
-    const srcConn = await this.getBridge(opts.fromMountId);
-    const dstConn = await this.getBridge(opts.toMountId);
+    this.assertReadable(opts.fromMountId, opts.agent);
+    this.assertWritable(opts.toMountId, opts.agent);
+    const srcConn = await this.getBridge(opts.fromMountId, opts.agent);
+    const dstConn = await this.getBridge(opts.toMountId, opts.agent);
 
-    // 1. Read the assertion + its linked sources from the origin mount
     const originData = await srcConn.bridge.run(async (c) => {
       const assertions = await c.showAssertions();
       const target = assertions.find((a) => a.id === opts.assertionId);
@@ -1001,13 +1824,20 @@ export class MountPool {
           404
         );
       }
+      if (target.status === "proposed") {
+        throw new MountAccessError(
+          "Accept a proposal before promoting it to another scope.",
+          400
+        );
+      }
       const sourceIds = parseList(target.source_ids);
       const allSources = await c.showSources();
       const linkedSources = allSources.filter((s) => sourceIds.includes(s.id ?? ""));
-      return { target, linkedSources };
+      const metaMap = await this.readClaimMetaMap(c);
+      const meta = metaMap.get(opts.assertionId) ?? null;
+      return { target, linkedSources, meta };
     });
 
-    // 2. Copy missing SourceArtifacts + commit/propose the promoted assertion in destination mount
     const copiedSources: string[] = [];
     const promotedId = await dstConn.bridge.run(async (c) => {
       const existingSources = await c.showSources();
@@ -1026,7 +1856,6 @@ export class MountPool {
       const claim = t.claim || undefined;
       const lane: 0 | 1 | 2 = opts.lane ?? (sourceRef ? 1 : 0);
 
-      // Parse typed literal if numeric/boolean, otherwise string
       const rawVal = t.value ?? "";
       let parsedVal: string | number | boolean = rawVal;
       if (rawVal === "true") parsedVal = true;
@@ -1039,8 +1868,69 @@ export class MountPool {
         quote,
         lane,
       });
-      return res.rows[0]?.[0] ?? "";
+      const newId = res.rows[0]?.[0] ?? "";
+      const now = Date.now();
+      await this.saveClaimMeta(opts.toMountId, c, newId, {
+        evidence: "Declared",
+        proofType: sourceRef ? "direct" : "declared",
+        lifecycle: "Edited",
+        declaredAt: now,
+        authorLabel: "You",
+        kind: originData.meta?.kind ?? inferMemoryKind(t.entity ?? "", t.attribute ?? "", claim ?? ""),
+        topic: originData.meta?.topic,
+        section: originData.meta?.section,
+        provenance: {
+          sourceId: sourceRef ?? originData.meta?.provenance?.sourceId ?? null,
+          quote: quote ?? originData.meta?.provenance?.quote ?? null,
+          agent: originData.meta?.authorLabel ?? t.author ?? null,
+          claim: claim ?? null,
+          derivedFrom: [],
+        },
+      });
+      await this.appendClaimEvent(opts.toMountId, c, {
+        id: crypto.randomUUID(),
+        assertionId: newId,
+        rootClaimId: newId,
+        at: now,
+        action: "Promoted",
+        note: `From ${opts.fromMountId} · ${opts.assertionId}`,
+        who: "You",
+        text: claim ?? rawVal,
+        evidence: "Declared",
+        proofType: sourceRef ? "direct" : "declared",
+        sourceId: sourceRef ?? null,
+        quote: quote ?? null,
+        branch: dstConn.bridge.getTrackedBranch(),
+      });
+      return newId;
     });
+
+    // Clear pending promotion marker on origin if origin mount is writable
+    const srcWritable = this.resolveMountAccessForAgent(srcConn.mount, opts.agent) === "RW";
+    if (srcWritable && originData.meta?.promotion) {
+      await srcConn.bridge.run(async (c) => {
+        const prev = (await this.readClaimMetaMap(c)).get(opts.assertionId) ?? {};
+        await this.saveClaimMeta(opts.fromMountId, c, opts.assertionId, {
+          ...prev,
+          promotion: null,
+        });
+        await this.appendClaimEvent(opts.fromMountId, c, {
+          id: crypto.randomUUID(),
+          assertionId: opts.assertionId,
+          rootClaimId: prev.rootClaimId ?? opts.assertionId,
+          at: Date.now(),
+          action: "Promotion approved",
+          note: `Copied to ${opts.toMountId} · ${promotedId}`,
+          who: "You",
+          text: originData.target.claim ?? "",
+          evidence: prev.evidence ?? "Verified",
+          proofType: prev.proofType ?? "direct",
+          sourceId: parseList(originData.target.source_ids)[0] ?? null,
+          quote: originData.target.quote ?? null,
+          branch: srcConn.bridge.getTrackedBranch(),
+        });
+      });
+    }
 
     return {
       promotedId,
@@ -1050,7 +1940,7 @@ export class MountPool {
     };
   }
 
-  /** Seed a realistic 3-mount local memory stack (global [R], project [RW], agent [RW]) for demo/testing. */
+  /** Seed a realistic 3-mount local memory stack (global [R], project [RW], agent [RW]) for disposable testing. */
   async seedMultiMountDemo(): Promise<void> {
     const ordered = this.listMounts().filter((m) => m.enabled);
     const globalMount = ordered.find((m) => m.scope === "global");
@@ -1058,8 +1948,8 @@ export class MountPool {
     const agentMount = ordered.find((m) => m.scope === "agent" || m.scope === "session");
 
     if (globalMount) {
-      const { bridge } = await this.getBridge(globalMount.id);
-      await bridge.run(async (c) => {
+      const conn = await this.ensureConnection(globalMount);
+      await conn.bridge.run(async (c) => {
         if ((await c.showSources()).length > 0) return;
         const prefRef = SourceRef.adr("personal-preferences");
         await c.registerSource(
@@ -1067,31 +1957,53 @@ export class MountPool {
           "Prefer small, focused commits. Default package manager is npm unless overridden by the project. Keep release notes under 200 words.",
           "preferences.md"
         );
-        await c.propose("preference:git", "commit_style", "small_focused", {
+        const a1 = await c.propose("preference:git", "commit_style", "small_focused", {
           claim: "Prefer small, focused commits.",
           sourceRef: prefRef,
           quote: "Prefer small, focused commits.",
           lane: 1,
         });
-        // This global fact will be shadowed by `project` mount's `pnpm` preference!
-        await c.propose("preference:workspace", "package_manager", "npm", {
+        const a2 = await c.propose("preference:workspace", "package_manager", "npm", {
           claim: "Default package manager is npm unless overridden by the project.",
           sourceRef: prefRef,
           quote: "Default package manager is npm",
           lane: 1,
         });
-        await c.propose("preference:docs", "release_notes_limit", 200, {
+        const a3 = await c.propose("preference:docs", "release_notes_limit", 200, {
           claim: "Keep release notes under 200 words.",
           sourceRef: prefRef,
           quote: "Keep release notes under 200 words.",
           lane: 1,
         });
+        await this.saveClaimMeta(globalMount.id, c, a1.rows[0][0]!, {
+          authorLabel: "Codex",
+          kind: "Preference",
+          proofType: "declared",
+          evidence: "Declared",
+          topic: "writing",
+          pin: true,
+        });
+        await this.saveClaimMeta(globalMount.id, c, a2.rows[0][0]!, {
+          authorLabel: "Codex",
+          kind: "Preference",
+          proofType: "direct",
+          evidence: "Verified",
+          topic: "development",
+        });
+        await this.saveClaimMeta(globalMount.id, c, a3.rows[0][0]!, {
+          authorLabel: "Claude Code",
+          kind: "Preference",
+          proofType: "declared",
+          evidence: "Declared",
+          topic: "writing",
+          pin: true,
+        });
       });
     }
 
     if (projectMount) {
-      const { bridge } = await this.getBridge(projectMount.id);
-      await bridge.run(async (c) => {
+      const conn = await this.ensureConnection(projectMount);
+      await conn.bridge.run(async (c) => {
         if ((await c.showSources()).length > 0) return;
         const agentsRef = SourceRef.repo("AGENTS.md", "9d4c21a");
         await c.registerSource(
@@ -1099,18 +2011,28 @@ export class MountPool {
           "Use pnpm for all workspace packages. Never commit a second lockfile. Use UTC for all stored timestamps.",
           "AGENTS.md"
         );
-        // Shadows `global` mount's `(preference:workspace, package_manager)`!
-        await c.propose("preference:workspace", "package_manager", "pnpm", {
+        const pPkg = await c.propose("preference:workspace", "package_manager", "pnpm", {
           claim: "Use pnpm for all workspace packages.",
           sourceRef: agentsRef,
           quote: "Use pnpm for all workspace packages.",
           lane: 1,
         });
-        await c.propose("decision:timestamps", "timezone", "UTC", {
+        const pUtc = await c.propose("decision:timestamps", "timezone", "UTC", {
           claim: "Use UTC for all stored timestamps.",
           sourceRef: agentsRef,
           quote: "Use UTC for all stored timestamps.",
           lane: 1,
+        });
+        await this.saveClaimMeta(projectMount.id, c, pPkg.rows[0][0]!, {
+          authorLabel: "Codex",
+          kind: "Preference",
+          topic: "development",
+          pin: true,
+        });
+        await this.saveClaimMeta(projectMount.id, c, pUtc.rows[0][0]!, {
+          authorLabel: "Cursor",
+          kind: "Decision",
+          topic: "infrastructure",
         });
 
         // "All -> Enterprise" clause-level ripple + hop 1 cascade!
@@ -1127,10 +2049,27 @@ export class MountPool {
           lane: 1,
         });
         const a1 = p1.rows[0][0]!;
-        await c.propose("customer_x", "qualifies_30d_refund", true, {
+        const p2 = await c.propose("customer_x", "qualifies_30d_refund", true, {
           claim: "Customer X qualifies for a 30-day refund.",
           derivedFrom: [a1],
           lane: 0,
+        });
+        const a2 = p2.rows[0][0]!;
+
+        await this.saveClaimMeta(projectMount.id, c, a1, {
+          authorLabel: "Claude Code",
+          kind: "Fact",
+          proofType: "direct",
+          evidence: "Verified",
+          topic: "billing",
+          summary: "Refund eligibility",
+        });
+        await this.saveClaimMeta(projectMount.id, c, a2, {
+          authorLabel: "Claude Code",
+          kind: "Fact",
+          proofType: "derived",
+          evidence: "Inferred",
+          topic: "billing",
         });
 
         const refundV2 = SourceRef.repo("docs/refund-policy.md", "e4f5a6b");
@@ -1143,8 +2082,8 @@ export class MountPool {
     }
 
     if (agentMount) {
-      const { bridge } = await this.getBridge(agentMount.id);
-      await bridge.run(async (c) => {
+      const conn = await this.ensureConnection(agentMount);
+      await conn.bridge.run(async (c) => {
         if ((await c.showSources()).length > 0) return;
         const cfgRef = SourceRef.repo("vitest.config.ts", "7c88ef1");
         await c.registerSource(
@@ -1152,18 +2091,32 @@ export class MountPool {
           "export default { test: { maxWorkers: 4, retry: 1 } };\n",
           "vitest.config.ts"
         );
-        await c.propose("fact:ci", "test_workers", 4, {
+        const f1 = await c.propose("fact:ci", "test_workers", 4, {
           claim: "The test runner uses four parallel workers.",
           sourceRef: cfgRef,
           quote: "maxWorkers: 4",
           lane: 1,
         });
-        // Lane 2 pending proposal ready to accept & promote up to project scope
-        await c.propose("decision:ci", "retry_count", 1, {
+        const f2 = await c.propose("decision:ci", "retry_count", 1, {
           claim: "Retry flaky integration tests once before failing CI.",
           sourceRef: cfgRef,
           quote: "retry: 1",
           lane: 2,
+        });
+        await this.saveClaimMeta(agentMount.id, c, f1.rows[0][0]!, {
+          authorLabel: "Codex",
+          kind: "Fact",
+          proofType: "structural",
+          watch: "vitest.config.ts",
+          topic: "development",
+        });
+        await this.saveClaimMeta(agentMount.id, c, f2.rows[0][0]!, {
+          authorLabel: "Cursor",
+          kind: "Decision",
+          proofType: "direct",
+          evidence: "Inferred",
+          lifecycle: "Proposal",
+          topic: "development",
         });
       });
     }

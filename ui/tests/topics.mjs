@@ -1,0 +1,122 @@
+import { strict as assert } from 'node:assert';
+export async function testTopics(browser, url) {
+  const p = await browser.newPage({ viewport: { width: 1360, height: 824 } });
+  try {
+    p.setDefaultTimeout(3500);
+    const $ = (s) => p.locator(s);
+    const click = (name, parent = p) => parent.getByRole('button', { name, exact: true }).click();
+    const nav = (name) => click(name, $('nav'));
+    const save = () =>
+      p.waitForFunction(() => document.querySelector('.local')?.textContent === 'Local-first');
+    const key = (k) => p.keyboard.press(k);
+    const open = (id) => $('[data-row="' + id + '"]').click();
+    const original = 'Customer X qualifies for a full refund.';
+    const correction = 'Customer X needs approval for a refund exception.';
+    const changeSource = async (path, body) => {
+      await $('.path').filter({ hasText: path }).click();
+      await click('Update source');
+      await $('textarea[name=body]').fill(body);
+      await click('Save revision', $('dialog'));
+      await save();
+      await nav('Topics');
+      await open('A-0002');
+    };
+    await p.goto(url);
+    await save();
+    await nav('Topics');
+    await open('A-0002');
+    await click('Edit claim');
+    await $('textarea').fill('Cancelled edit');
+    await key('Escape');
+    assert.equal(await $('.assertion').innerText(), original);
+    await key('e');
+    await $('textarea').fill(correction);
+    await key('Enter');
+    assert.match(await $('.signals').innerText(), /Declared[\s\S]*Stale[\s\S]*Edited/);
+    await click('Claim history');
+    const history = $('.record-log');
+    assert.match(await history.innerText(), /You · Declared/);
+    assert.match(await history.innerText(), /Claude Code · Inferred/);
+    assert.doesNotMatch(await history.innerText(), /Cancelled/);
+    assert.ok((await history.innerText()).includes(original));
+    await click('Source diff');
+    await changeSource('customer-x', 'Customer X has requested an exception on the Free tier.');
+    await nav('Review');
+    assert.match(await $('[data-row="A-0002"]').innerText(), /Customer X eligibility changed/);
+    assert.match(await $('[data-row="A-0001"]').innerText(), /Refund eligibility changed/);
+    await nav('Topics');
+    await open('A-0002');
+    await p.reload();
+    await save();
+    assert.equal(await $('.assertion').innerText(), correction);
+    assert.match(await $('.human').innerText(), /Declared by you/);
+    assert.match(await $('.signals').innerText(), /Declared[\s\S]*Stale/);
+    assert.match(await $('.code-diff').innerText(), /requested an exception/);
+    await click('Still backed');
+    await $('dialog textarea[name=reason]').fill('The request is on file.');
+    await click('Mark still backed');
+    assert.match(await $('.signals').innerText(), /Declared[\s\S]*Current/);
+    await open('A-0001');
+    await changeSource('refund-policy', 'Enterprise customers may request refunds within 14 days.');
+    assert.match(await $('.signals').innerText(), /Declared[\s\S]*Stale/);
+    assert.equal(await $('.assertion').innerText(), correction);
+    await click('Claim history');
+    assert.ok((await history.innerText()).includes(original));
+    await nav('Topics');
+    await click('All topics');
+    await click('New topic');
+    await $('dialog input').fill('Customer care');
+    await click('Create topic');
+    await click('Manage Customer care');
+    await click('New group');
+    await $('dialog input').fill('Escalations');
+    await click('Add group');
+    await nav('Topics');
+    await open('A-0002');
+    await click('Claim actions');
+    await click('Move to topic…');
+    await $('dialog select').first().selectOption({ label: 'Customer care' });
+    await click('Move memory');
+    await save();
+    await p.reload();
+    await save();
+    assert.equal(await $('.change').count(), 1);
+    assert.equal(await $('.assertion').innerText(), correction);
+    await click('Claim history');
+    assert.ok((await history.innerText()).includes(original));
+    await nav('Topics');
+    await open('A-0003');
+    await click('Claim actions');
+    await click('Request promotion');
+    assert.equal(await $('.feed h1').innerText(), 'Review');
+    await click('Decline');
+    await click('Decline', $('dialog'));
+    assert.equal(await $('[data-row="A-0003"]').count(), 0);
+    await nav('Topics');
+    await open('A-0001');
+    await click('Still backed');
+    await $('dialog textarea[name=reason]').fill('Checked against the latest clause.');
+    await click('Mark still backed');
+    for (const kind of ['Structural', 'Empirical']) {
+      await $('.ripple').filter({ hasText: kind }).first().click();
+      await click('Still backed');
+      await $('dialog textarea[name=reason]').fill('Matched the captured evidence.');
+      await click('Mark still backed');
+      assert.match(await $('.signals').innerText(), /Verified[\s\S]*Current/);
+      assert.equal(await $('.file-meta .type').innerText(), kind);
+      await open('A-0001');
+    }
+    await $('.view-as').click();
+    await $('.stack-switch').click();
+    await click('Isolated Session…', $('.popover'));
+    await click('Create & switch', $('dialog'));
+    await nav('Topics');
+    await click('All topics');
+    assert.doesNotMatch(await $('.popover').innerText(), /Customer care|Billing & refunds/);
+    console.log(
+      'PASS  human attribution, recheck, changed premise, retained snapshots, topic movement and promotion requests',
+    );
+  } finally {
+    await p.close();
+  }
+}

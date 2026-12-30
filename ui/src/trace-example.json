@@ -1,0 +1,71 @@
+{
+  "type": "recall_receipt",
+  "trace_id": "billing-check",
+  "agent": "Local test harness",
+  "timestamp": "2026-12-29T15:02:38.737Z",
+  "tokenizer": "cl100k_base",
+  "token_budget": 40,
+  "tokens_used": 29,
+  "entries": [
+    {
+      "memory_id": "A-0001",
+      "text": "Use pnpm for all workspace packages.",
+      "source": "adr:manager",
+      "group": "Pinned",
+      "decision": "included",
+      "reason": "Project rule pinned by the maintainer.",
+      "tokens": 8,
+      "cost": 8
+    },
+    {
+      "memory_id": "A-0002",
+      "text": "Run tests with Vitest in the package being changed.",
+      "source": "adr:runner",
+      "group": "Verified",
+      "decision": "included",
+      "reason": "The task needs the workspace test command.",
+      "tokens": 11,
+      "cost": 11
+    },
+    {
+      "memory_id": "A-0003",
+      "text": "Build packages with Turbo before running tests.",
+      "source": "adr:build",
+      "group": "Verified",
+      "decision": "stale_excluded",
+      "reason": "The build guide changed. The original quote is no longer supported.",
+      "tokens": 0,
+      "cost": 8
+    },
+    {
+      "memory_id": "A-0004",
+      "text": "Run the billing suite before opening this pull request.",
+      "source": "adr:suite",
+      "group": "Session",
+      "decision": "included",
+      "reason": "This session is working on the billing package.",
+      "tokens": 10,
+      "cost": 10
+    },
+    {
+      "memory_id": "A-0005",
+      "text": "Check lint results for every workspace and attach the output to the pull request before requesting review.",
+      "source": "adr:lint",
+      "group": "Verified",
+      "decision": "omitted",
+      "reason": "Needs 18 tokens. Only 11 remain.",
+      "tokens": 0,
+      "cost": 18
+    },
+    {
+      "memory_id": "A-0006",
+      "text": "Add a changeset before publishing the package.",
+      "source": "adr:release",
+      "group": "Verified",
+      "decision": "omitted",
+      "reason": "Release instructions only apply when publishing.",
+      "tokens": 0,
+      "cost": 9
+    }
+  ]
+}

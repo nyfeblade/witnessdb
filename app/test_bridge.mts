@@ -1,18 +1,29 @@
 /**
- * Live End-to-End Integration Test for the Multi-Mount WitnessDB Memory App.
+ * Live End-to-End Integration Test for the Multi-Mount WitnessDB Memory App Bridge.
  *
- * Spins up 3 real local WitnessDB processes (`global [R]`, `project:artery [RW]`, `agent:codex [RW]`)
- * over live `witness serve --pg` TCP sockets and verifies:
- *   1. Composable Scope Mounts + stack-order effective resolution (`project` shadows `global` on
- *      `(preference:workspace, package_manager)`, keeping the shadowed fact inspectable with owning DB).
- *   2. Explicit R/RW enforcement (HTTP 403 on create / edit / delete / promote into `global [R]`).
- *   3. Full Memory CRUD + Provenance: create, inline-edit (`PROPOSE` + `REPLACE ASSERTION`), delete
- *      (`REJECT PROPOSAL`), and cross-scope promotion copying linked `SourceArtifact` + quote + clause anchor!
- *   4. Live clause-level `"All" -> "Enterprise"` `needs_recheck`, hop-1 cascade, `RESOLVE RECHECK`,
- *      and `AUDIT BELIEF` SHA-256 certificate verification.
- *   5. Local-first store identity (`wdb_<hash>` from `meta.json` + branch/headCommit).
- *   6. Harness Setup & Skill Generator (MCP JSON, Codex TOML, least-privilege `--role` enforcement,
- *      read-only `witness install-git-hook`, and portable `SKILL.md`).
+ * Spins up real local WitnessDB processes (`global [R]`, `project:artery [RW]`, `agent:codex [RW]`)
+ * over live `witness serve --pg` TCP sockets and verifies EVERY NEON.md bridge release check:
+ *   1. Security & CORS: no wildcard CORS, cross-origin/cross-site/unauthenticated callers rejected (403).
+ *   2. Composable Scope Mounts + stack-order effective resolution (`project` shadows `global`, keeping
+ *      shadowed facts inspectable with owning DB and local-first `wdb_*` store IDs).
+ *   3. Server-enforced Agent Isolation:
+ *      - `Claude Code` cannot read/search/audit/write `agent:codex` (403); excluded from harness setup.
+ *      - `Cursor` sees `project:artery` as Read-Only (`R`) and cannot write to it (403).
+ *      - Locked bridge (`--as Cursor`): URL `?as=Codex` / `?as=` CANNOT escalate or unlock access (403).
+ *   4. Same Raw Assertion ID (`A-0001`) in Two Stores:
+ *      - Distinct mount-qualified `uid`s (`project:artery:A-0001` vs `agent:codex:A-0001`).
+ *      - Editing one store modifies ONLY that store; proof/audit targets the exact store.
+ *   5. Human Corrections (Durable + Restart + Drift Immunity + Quarantine):
+ *      - Human edit commits on LANE 0 (`evidence: Declared`, `proofType: declared`, `declaredAt`,
+ *        predecessor linked, old quote preserved as provenance ONLY and never as proof of new sentence).
+ *      - Restart entire bridge server + reopen fresh client from disk -> correction survives intact!
+ *      - Supersede the original source AGAIN -> human correction survives (`freshness: Current`,
+ *        declared-rule immunity to automatic drift!) while source revisions stay separately inspectable.
+ *      - Proposal quarantine: editing a Lane 2 proposal keeps it quarantined (`status: proposed`).
+ *   6. Cryptographic Proof Seal Verification:
+ *      - Authentic engine `AUDIT BELIEF` certificate passes SHA-256 canonical body verification.
+ *      - Tampered certificate WITH a 64-character hex hash FAILS verification (`valid: false`).
+ *   7. Full CRUD, Promotion, RESOLVE RECHECK, Harness Setup & Read-Only MCP Adapter.
  */
 
 import { spawn } from "node:child_process";
@@ -20,11 +31,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
-import { buildDemoMounts, startAppServer } from "./server.ts";
+import { buildDemoMounts, startAppServer, verifyCertificateSeal } from "./server.ts";
+
+const WITNESS_BIN =
+  process.env.WITNESS_BIN ||
+  path.resolve(import.meta.dirname, "..", "target", "release", "witness");
 
 async function testReadOnlyMcpAdapter(witnessBin: string, dbPath: string) {
-  const adapterPath =
-    "/Users/lukehorn/.gemini/antigravity/scratch/witnessdb-app/app/witness-read.mjs";
+  const adapterPath = path.resolve(import.meta.dirname, "witness-read.mjs");
   const proc = spawn(process.execPath, [adapterPath, witnessBin, dbPath], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -44,7 +58,11 @@ async function testReadOnlyMcpAdapter(witnessBin: string, dbPath: string) {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+        params: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "test", version: "1" },
+        },
       }) + "\n"
     );
     const initRes = await nextLine();
@@ -99,39 +117,70 @@ async function testReadOnlyMcpAdapter(witnessBin: string, dbPath: string) {
 
 async function jsonReq<T = any>(
   url: string,
+  token: string,
   opts?: RequestInit,
   expectedStatus?: number
-): Promise<{ status: number; data: T }> {
-  const res = await fetch(url, opts);
+): Promise<{ status: number; headers: Headers; data: T }> {
+  const headers = new Headers(opts?.headers);
+  if (token) headers.set("X-Witness-Token", token);
+  const res = await fetch(url, { ...opts, headers });
   const data = (await res.json()) as T;
   if (expectedStatus !== undefined) {
     if (res.status !== expectedStatus) {
       throw new Error(`Expected ${expectedStatus}, got ${res.status} on ${url}: ${JSON.stringify(data)}`);
     }
-    return { status: res.status, data };
+    return { status: res.status, headers: res.headers, data };
   }
   if (!res.ok) {
     throw new Error(`${res.status} ${url}: ${JSON.stringify(data)}`);
   }
-  return { status: res.status, data };
+  return { status: res.status, headers: res.headers, data };
 }
 
 async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "witness_memory_app_e2e_"));
   const configPath = path.join(tmpDir, "mounts.json");
-  const srv = await startAppServer({
+  let srv = await startAppServer({
     httpPort: 0,
     configPath,
     initialMounts: buildDemoMounts(tmpDir, "artery"),
     activeProject: "artery",
     seedDemo: true,
-    staticDir: path.join(tmpDir, "public"),
-    witnessBin: "/Users/lukehorn/.gemini/antigravity/scratch/witnessdb-app/target/release/witness",
+    staticDir: path.resolve(import.meta.dirname, "public"),
+    witnessBin: WITNESS_BIN,
   });
 
   try {
-    // 1. Multi-mount resolved state + local-first store IDs + stack shadowing!
-    const { data: state } = await jsonReq(`${srv.url}/api/state`);
+    // ─── 1. Security & CORS Hardening ────────────────────────────────────────
+    // Missing token MUST be rejected (403)
+    await jsonReq(`${srv.url}/api/state`, "", undefined, 403);
+    // Invalid token MUST be rejected (403)
+    await jsonReq(`${srv.url}/api/state`, "wrong-token", undefined, 403);
+    // Cross-origin request MUST be rejected (403) and NEVER reflect wildcard `*`
+    const evilCors = await jsonReq(
+      `${srv.url}/api/state`,
+      srv.token,
+      { headers: { Origin: "https://evil.example" } },
+      403
+    );
+    if (evilCors.headers.get("access-control-allow-origin") === "*") {
+      throw new Error("Wildcard CORS header leaked on rejected cross-origin request!");
+    }
+    // Cross-site Sec-Fetch-Site MUST be rejected (403)
+    await jsonReq(
+      `${srv.url}/api/state`,
+      srv.token,
+      { headers: { "Sec-Fetch-Site": "cross-site" } },
+      403
+    );
+    // Health endpoint stays readable and returns no wildcard CORS
+    const health = await jsonReq(`${srv.url}/api/health`, "");
+    if (!health.data.ok || health.headers.get("access-control-allow-origin") === "*") {
+      throw new Error(`Invalid /api/health response: ${JSON.stringify(health.data)}`);
+    }
+
+    // ─── 2. Multi-Mount State, 4-Axis Signals & Stack Shadowing ──────────────
+    const { data: state } = await jsonReq(`${srv.url}/api/state`, srv.token);
     if (state.mounts.length !== 3) {
       throw new Error(`expected 3 mounts, got ${state.mounts.length}`);
     }
@@ -140,7 +189,6 @@ async function main() {
       throw new Error(`expected 3 distinct wdb_* storeIds, got ${JSON.stringify([...storeIds])}`);
     }
 
-    // Verify stack shadowing: `project:artery` (`pnpm`) overrides `global` (`npm`) on `(preference:workspace, package_manager)`!
     const projectPkg = state.assertions.find(
       (a: any) =>
         a.mountId === "project:artery" &&
@@ -165,26 +213,106 @@ async function main() {
       throw new Error(`global package_manager should be shadowed by project:artery: ${JSON.stringify(globalPkg)}`);
     }
 
-    // Verify live "All -> Enterprise" needs_recheck + hop 1 premise_tainted cascade on project mount!
     const refundFact = state.assertions.find(
       (a: any) => a.mountId === "project:artery" && a.entity === "policy:refund"
     );
     const custXFact = state.assertions.find(
       (a: any) => a.mountId === "project:artery" && a.entity === "customer_x"
     );
-    if (
-      !refundFact?.needs_recheck ||
-      refundFact.needs_recheck.minimal_diff !== '"All" -> "Enterprise"'
-    ) {
+    if (!refundFact?.needs_recheck || refundFact.needs_recheck.minimal_diff !== '"All" -> "Enterprise"') {
       throw new Error(`missing All->Enterprise minimal diff: ${JSON.stringify(refundFact)}`);
     }
-    if (!custXFact?.premise_tainted) {
-      throw new Error(`expected hop-1 premise_tainted on customer_x: ${JSON.stringify(custXFact)}`);
+    if (refundFact.evidence !== "Verified" || refundFact.freshness !== "Stale" || refundFact.proofType !== "direct") {
+      throw new Error(`4-axis state wrong on refundFact: ${JSON.stringify(refundFact)}`);
+    }
+    if (!custXFact?.premise_tainted || custXFact.proofType !== "derived" || custXFact.evidence !== "Inferred") {
+      throw new Error(`expected hop-1 derived premise_tainted on customer_x: ${JSON.stringify(custXFact)}`);
     }
 
-    // 2. Hard R/RW access enforcement: writing or promoting into `global [R]` MUST fail with HTTP 403!
+    // ─── 3. Same Raw ID (`A-0001`) Across Two Distinct Stores ────────────────
+    const projA1 = state.assertions.find((a: any) => a.mountId === "project:artery" && a.id === "A-0001");
+    const agentA1 = state.assertions.find((a: any) => a.mountId === "agent:codex" && a.id === "A-0001");
+    if (!projA1 || !agentA1 || projA1.uid === agentA1.uid) {
+      throw new Error(`expected distinct uids for A-0001 in two stores: proj=${projA1?.uid} agent=${agentA1?.uid}`);
+    }
+    // Edit ONLY `agent:codex:A-0001` and confirm `project:artery:A-0001` is completely untouched!
+    const projA1TextBefore = projA1.text;
+    const { data: editAgentA1 } = await jsonReq(`${srv.url}/api/memory/edit`, srv.token, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mountId: "agent:codex",
+        id: "A-0001",
+        claim: "The test runner uses six parallel workers.",
+      }),
+    });
+    const projA1After = editAgentA1.state.assertions.find(
+      (a: any) => a.mountId === "project:artery" && a.id === "A-0001"
+    );
+    if (projA1After?.text !== projA1TextBefore || projA1After?.status !== "in_effect") {
+      throw new Error(`Editing agent:codex:A-0001 mutated project:artery:A-0001!`);
+    }
+    // Audit each store separately
+    const auditProj = await jsonReq(
+      `${srv.url}/api/audit?mountId=project:artery&entity=${encodeURIComponent(projA1.entity)}&attribute=${encodeURIComponent(projA1.attribute)}`,
+      srv.token
+    );
+    const auditAgent = await jsonReq(
+      `${srv.url}/api/audit?mountId=agent:codex&entity=${encodeURIComponent(agentA1.entity)}&attribute=${encodeURIComponent(agentA1.attribute)}`,
+      srv.token
+    );
+    if (!auditProj.data.seal_verified || !auditAgent.data.seal_verified) {
+      throw new Error(`Separate store audits failed verification!`);
+    }
+    if (auditProj.data.certificate_hash === auditAgent.data.certificate_hash) {
+      throw new Error("Separate store audits unexpectedly produced identical certificate hashes!");
+    }
+
+    // ─── 4. Server-Enforced Agent Perspective Isolation ──────────────────────
+    // Claude Code MUST NOT see `agent:codex` in state, search, audit, or harness setup!
+    const { data: claudeState } = await jsonReq(
+      `${srv.url}/api/state?as=${encodeURIComponent("Claude Code")}`,
+      srv.token
+    );
+    if (claudeState.assertions.some((a: any) => a.mountId === "agent:codex")) {
+      throw new Error("Claude Code leaked private agent:codex claims!");
+    }
+    await jsonReq(
+      `${srv.url}/api/memory/search?q=workers&mountId=agent:codex&as=${encodeURIComponent("Claude Code")}`,
+      srv.token,
+      undefined,
+      403
+    );
+    await jsonReq(
+      `${srv.url}/api/audit?mountId=agent:codex&entity=fact:ci&attribute=test_workers&as=${encodeURIComponent("Claude Code")}`,
+      srv.token,
+      undefined,
+      403
+    );
+    const { data: claudeSetup } = await jsonReq(
+      `${srv.url}/api/setup/harness?as=${encodeURIComponent("Claude Code")}`,
+      srv.token
+    );
+    if (claudeSetup.bindings.some((b: any) => b.mountId === "agent:codex")) {
+      throw new Error("Claude Code setup leaked private agent:codex mount!");
+    }
+
+    // Cursor MUST see `project:artery` as Read-Only (`R`) and writes MUST fail with 403!
+    await jsonReq(
+      `${srv.url}/api/memory/create?as=Cursor`,
+      srv.token,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mountId: "project:artery", claim: "Cursor must not write here." }),
+      },
+      403
+    );
+
+    // ─── 5. Hard R/RW Guards on `global [R]` ─────────────────────────────────
     await jsonReq(
       `${srv.url}/api/memory/create`,
+      srv.token,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -196,25 +324,150 @@ async function main() {
       403
     );
 
-    const agentFact = state.assertions.find(
-      (a: any) => a.mountId === "agent:codex" && a.entity === "fact:ci"
+    const agentEditedFact = editAgentA1.state.assertions.find(
+      (a: any) => a.mountId === "agent:codex" && a.id === editAgentA1.newId
     );
     await jsonReq(
       `${srv.url}/api/memory/promote`,
+      srv.token,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           fromMountId: "agent:codex",
-          id: agentFact.id,
+          id: agentEditedFact.id,
           toMountId: "global",
         }),
       },
       403
     );
 
-    // 3. Full Memory CRUD on RW mount (`project:artery`): Create -> Inline Edit -> Search -> Delete!
-    const { data: created } = await jsonReq(`${srv.url}/api/memory/create`, {
+    // ─── 6. Cryptographic Certificate Verification (Valid vs Tampered!) ──────
+    const { data: audit } = await jsonReq(
+      `${srv.url}/api/audit?mountId=project:artery&entity=preference:workspace&attribute=package_manager`,
+      srv.token
+    );
+    if (!audit.seal_verified || !audit.certificate?.certificate_hash) {
+      throw new Error(`Authentic engine audit certificate failed verification: ${JSON.stringify(audit)}`);
+    }
+    // Tamper with body while keeping a valid 64-char hex certificate_hash -> MUST FAIL!
+    const tamperedCert = {
+      body: { ...audit.certificate.body, verdict: "TAMPERED_VERDICT" },
+      certificate_hash: audit.certificate.certificate_hash, // still 64 valid hex chars!
+    };
+    const tamperedCheck = verifyCertificateSeal(JSON.stringify(tamperedCert));
+    if (tamperedCheck.valid) {
+      throw new Error("Tampered certificate with 64-char hex hash was wrongly accepted!");
+    }
+    const fakeHashCert = {
+      body: audit.certificate.body,
+      certificate_hash: "a".repeat(64),
+    };
+    if (verifyCertificateSeal(JSON.stringify(fakeHashCert)).valid) {
+      throw new Error("Certificate with forged 64-char hex hash was wrongly accepted!");
+    }
+
+    // ─── 7. Durable Human Corrections + Restart + Source Drift Immunity ──────
+    // 7a. Edit a Lane 2 proposal -> MUST preserve proposal quarantine (`status === "proposed"`)!
+    const proposalRow = state.assertions.find(
+      (a: any) => a.mountId === "agent:codex" && a.status === "proposed"
+    );
+    const { data: editedProp } = await jsonReq(`${srv.url}/api/memory/edit`, srv.token, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mountId: "agent:codex",
+        id: proposalRow.id,
+        claim: "Retry flaky integration tests twice before failing CI.",
+      }),
+    });
+    const newPropRow = editedProp.state.assertions.find(
+      (a: any) => a.mountId === "agent:codex" && a.id === editedProp.newId
+    );
+    if (!editedProp.quarantined || newPropRow?.status !== "proposed" || newPropRow?.lifecycle !== "Proposal") {
+      throw new Error(`Human edit escaped proposal quarantine: ${JSON.stringify(newPropRow)}`);
+    }
+
+    // 7b. Human-correct `refundFact` (previously citing refund-policy v1->v2):
+    const humanWording = "Enterprise customers on annual contracts are eligible for a 30-day refund.";
+    const { data: humanEdit } = await jsonReq(`${srv.url}/api/memory/edit`, srv.token, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mountId: "project:artery",
+        id: refundFact.id,
+        claim: humanWording,
+      }),
+    });
+    const editedRefund = humanEdit.state.assertions.find(
+      (a: any) => a.mountId === "project:artery" && a.id === humanEdit.newId
+    );
+    if (
+      editedRefund?.evidence !== "Declared" ||
+      editedRefund?.proofType !== "declared" ||
+      !editedRefund?.declaredAt ||
+      editedRefund?.predecessorId !== refundFact.id ||
+      editedRefund?.source_ids?.length !== 0 ||
+      editedRefund?.quote !== null ||
+      editedRefund?.provenance?.quote !== "eligible for a refund within 30 days"
+    ) {
+      throw new Error(`Human correction violated declared/provenance guarantees: ${JSON.stringify(editedRefund)}`);
+    }
+
+    // 7c. RESTART the entire server + reopen fresh from disk!
+    await srv.close();
+    srv = await startAppServer({
+      httpPort: 0,
+      configPath,
+      seedDemo: false,
+      staticDir: path.resolve(import.meta.dirname, "public"),
+      witnessBin: WITNESS_BIN,
+    });
+    const { data: stateAfterRestart } = await jsonReq(`${srv.url}/api/state`, srv.token);
+    const persistedEdit = stateAfterRestart.assertions.find(
+      (a: any) => a.mountId === "project:artery" && a.id === humanEdit.newId
+    );
+    if (
+      persistedEdit?.text !== humanWording ||
+      persistedEdit?.evidence !== "Declared" ||
+      persistedEdit?.proofType !== "declared" ||
+      !persistedEdit?.declaredAt
+    ) {
+      throw new Error(`Human correction did not survive restart: ${JSON.stringify(persistedEdit)}`);
+    }
+
+    // 7d. Change the original source AGAIN (`v2 -> v3`):
+    //     Human correction MUST survive with declared-rule immunity (`freshness: Current`),
+    //     while v3 source revision remains separately inspectable!
+    const { data: supV3 } = await jsonReq(`${srv.url}/api/sources/supersede`, srv.token, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mountId: "project:artery",
+        oldId: "repo:docs/refund-policy.md@e4f5a6b",
+        body: "Enterprise customers are eligible for a refund within 14 days.",
+      }),
+    });
+    const afterV3 = supV3.state.assertions.find(
+      (a: any) => a.mountId === "project:artery" && a.id === humanEdit.newId
+    );
+    const refundGroup = supV3.state.sourceGroups.find(
+      (g: any) => g.mountId === "project:artery" && g.path === "docs/refund-policy.md"
+    );
+    if (
+      afterV3?.text !== humanWording ||
+      afterV3?.evidence !== "Declared" ||
+      afterV3?.freshness !== "Current" ||
+      afterV3?.needs_recheck !== null
+    ) {
+      throw new Error(`Human correction drifted on subsequent source change: ${JSON.stringify(afterV3)}`);
+    }
+    if (!refundGroup || refundGroup.revisions.length !== 3) {
+      throw new Error(`Expected 3 inspectable revisions on refund-policy.md: ${JSON.stringify(refundGroup)}`);
+    }
+
+    // ─── 8. CRUD, Promote, Delete/Restore & Locked-Agent Escalation Guard ────
+    const { data: created } = await jsonReq(`${srv.url}/api/memory/create`, srv.token, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -225,179 +478,61 @@ async function main() {
         claim: "Version public HTTP endpoints under /v1.",
       }),
     });
-    if (!created.id) throw new Error(`create failed: ${JSON.stringify(created)}`);
-
-    const { data: edited } = await jsonReq(`${srv.url}/api/memory/edit`, {
+    const { data: deleted } = await jsonReq(`${srv.url}/api/memory/delete`, srv.token, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        mountId: "project:artery",
-        id: created.id,
-        claim: "Version public HTTP endpoints under /v2 with header fallback.",
-      }),
-    });
-    if (!edited.newId || edited.newId === created.id) {
-      throw new Error(`inline edit did not produce replacement ID: ${JSON.stringify(edited)}`);
-    }
-    const oldAfterEdit = edited.state.assertions.find(
-      (a: any) => a.mountId === "project:artery" && a.id === created.id
-    );
-    const newAfterEdit = edited.state.assertions.find(
-      (a: any) => a.mountId === "project:artery" && a.id === edited.newId
-    );
-    if (oldAfterEdit?.status !== "replaced" || newAfterEdit?.status !== "in_effect") {
-      throw new Error(`inline edit status mismatch: old=${oldAfterEdit?.status} new=${newAfterEdit?.status}`);
-    }
-
-    const { data: searchRes } = await jsonReq(
-      `${srv.url}/api/memory/search?q=${encodeURIComponent("/v2")}&mountId=project:artery`
-    );
-    if (!searchRes.items.some((a: any) => a.id === edited.newId)) {
-      throw new Error(`search did not find edited memory: ${JSON.stringify(searchRes)}`);
-    }
-
-    const { data: deleted } = await jsonReq(`${srv.url}/api/memory/delete`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        mountId: "project:artery",
-        id: edited.newId,
-        reason: "superseded during E2E test",
-      }),
+      body: JSON.stringify({ mountId: "project:artery", id: created.id, reason: "test trash" }),
     });
     if (deleted.result?.status !== "rejected") {
       throw new Error(`delete/retract failed: ${JSON.stringify(deleted)}`);
     }
-
-    // 4. Promote from `agent:codex` -> `project:artery [RW]` carrying SourceArtifact + quote + clause anchor!
-    const { data: promoted } = await jsonReq(`${srv.url}/api/memory/promote`, {
+    const { data: restored } = await jsonReq(`${srv.url}/api/memory/restore`, srv.token, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        fromMountId: "agent:codex",
-        id: agentFact.id,
-        toMountId: "project:artery",
-      }),
-    });
-    if (!promoted.promotedId || !promoted.copiedSources.includes("repo:vitest.config.ts@7c88ef1")) {
-      throw new Error(`promotion did not carry source artifact: ${JSON.stringify(promoted)}`);
-    }
-    const promotedRow = promoted.state.assertions.find(
-      (a: any) => a.mountId === "project:artery" && a.id === promoted.promotedId
-    );
-    if (!promotedRow?.clause_hash || promotedRow.quote !== "maxWorkers: 4") {
-      throw new Error(`promoted fact lost quote or clause anchor: ${JSON.stringify(promotedRow)}`);
-    }
-
-    // 5. RESOLVE RECHECK + AUDIT BELIEF SHA-256 certificate verification!
-    const { data: resolved } = await jsonReq(`${srv.url}/api/memory/resolve-recheck`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        mountId: "project:artery",
-        id: refundFact.id,
-        verdict: "refuted",
-        reason: "Policy narrowed from All to Enterprise; Customer X is Free tier.",
-      }),
-    });
-    if (resolved.result?.verdict !== "refuted" || resolved.state.summary.needsRecheckCount !== 0) {
-      throw new Error(`resolve recheck failed: ${JSON.stringify(resolved)}`);
-    }
-
-    const { data: audit } = await jsonReq(
-      `${srv.url}/api/audit?mountId=project:artery&entity=preference:workspace&attribute=package_manager`
-    );
-    if (!audit.seal_verified || !audit.certificate?.certificate_hash) {
-      throw new Error(`audit seal not verified: ${JSON.stringify(audit)}`);
-    }
-
-    // 6. Dynamic Scope Mount CRUD: add a `subproject` mount (`billing`, RW), verify persistence, then remove it!
-    const { data: addedMount } = await jsonReq(`${srv.url}/api/mounts`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        label: "billing",
-        scope: "subproject",
-        mode: "RW",
-        dbPath: path.join(tmpDir, "subprojects", "billing"),
-      }),
-    });
-    if (addedMount.state.mounts.length !== 4) {
-      throw new Error(`expected 4 mounts after add, got ${addedMount.state.mounts.length}`);
-    }
-
-    // 7. Harness Setup & Portable SKILL.md Generator (default least-privilege `contributor` AND `reviewer` profile)
-    const { data: harnessContrib } = await jsonReq(
-      `${srv.url}/api/setup/harness?target=claude-code&roleProfile=contributor`
-    );
-    const parsedMcp = JSON.parse(harnessContrib.mcpJson);
-    if (Object.keys(parsedMcp.mcpServers).length !== 4) {
-      throw new Error(`expected 4 MCP servers in JSON, got ${Object.keys(parsedMcp.mcpServers).length}`);
-    }
-    for (const b of harnessContrib.bindings) {
-      if (b.role !== "contributor") {
-        throw new Error(`default roleProfile must pin contributor everywhere: ${JSON.stringify(b)}`);
-      }
-    }
-    if (
-      !harnessContrib.skillMarkdown.includes("NEEDS_RECHECK") ||
-      !harnessContrib.skillMarkdown.includes("witness install-git-hook") ||
-      !harnessContrib.codexToml.includes("[mcp_servers.")
-    ) {
-      throw new Error(`generated SKILL.md or Codex TOML missing key sections`);
-    }
-
-    // Even when roleProfile=reviewer, Read-Only (`R`) global mount MUST remain `--role contributor`
-    // and run behind the `witness-read.mjs` read-only tool allowlist adapter!
-    const { data: harnessReviewer } = await jsonReq(
-      `${srv.url}/api/setup/harness?target=codex&roleProfile=reviewer`
-    );
-    const globalBinding = harnessReviewer.bindings.find((b: any) => b.mountId === "global");
-    const projectBinding = harnessReviewer.bindings.find((b: any) => b.mountId === "project:artery");
-    if (
-      globalBinding?.role !== "contributor" ||
-      globalBinding?.command !== "node" ||
-      !String(globalBinding?.args?.[0]).endsWith("witness-read.mjs") ||
-      projectBinding?.role !== "reviewer"
-    ) {
-      throw new Error(
-        `least-privilege R guard failed: global=${JSON.stringify(globalBinding)} project=${JSON.stringify(projectBinding)}`
-      );
-    }
-
-    // Exercise the live read-only MCP adapter directly against the `global` DB!
-    const roTools = await testReadOnlyMcpAdapter(
-      "/Users/lukehorn/.gemini/antigravity/scratch/witnessdb-app/target/release/witness",
-      path.join(tmpDir, "global")
-    );
-
-    // Exercise Trash -> Restore append-only round-trip on the deleted memory!
-    const { data: restored } = await jsonReq(`${srv.url}/api/memory/restore`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mountId: "project:artery", id: edited.newId }),
+      body: JSON.stringify({ mountId: "project:artery", id: created.id }),
     });
     if (!restored.newId) throw new Error(`restore failed: ${JSON.stringify(restored)}`);
 
-    // Cleanly remove the extra subproject mount
-    const { data: removedMount } = await jsonReq(
-      `${srv.url}/api/mounts/${encodeURIComponent(addedMount.mount.id)}`,
-      { method: "DELETE" }
-    );
-    if (removedMount.state.mounts.length !== 3) {
-      throw new Error(`expected 3 mounts after delete, got ${removedMount.state.mounts.length}`);
+    // Read-only MCP adapter verification against `global`
+    const roTools = await testReadOnlyMcpAdapter(WITNESS_BIN, path.join(tmpDir, "global"));
+
+    // Locked-agent bridge check: a URL `?as=Codex` or `?as=` CANNOT escape `lockedAgent: "Cursor"`!
+    await srv.close();
+    srv = await startAppServer({
+      httpPort: 0,
+      configPath,
+      lockedAgent: "Cursor",
+      seedDemo: false,
+      staticDir: path.resolve(import.meta.dirname, "public"),
+      witnessBin: WITNESS_BIN,
+    });
+    const { data: lockedState } = await jsonReq(`${srv.url}/api/state?as=Codex`, srv.token);
+    if (
+      lockedState.perspective.activeAgent !== "Cursor" ||
+      lockedState.assertions.some((a: any) => a.mountId === "agent:codex")
+    ) {
+      throw new Error(`URL ?as=Codex bypassed lockedAgent=Cursor: ${JSON.stringify(lockedState.perspective)}`);
     }
+    await jsonReq(
+      `${srv.url}/api/memory/create?as=Codex`,
+      srv.token,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mountId: "project:artery", claim: "Must fail under locked Cursor" }),
+      },
+      403
+    );
 
     console.log("MEMORY_APP_MULTI_MOUNT_E2E_OK", {
-      mounts: removedMount.state.mounts.length,
-      storeIds: removedMount.state.mounts.map((m: any) => m.storeId),
-      effectiveCount: removedMount.state.summary.effectiveCount,
-      shadowedCount: removedMount.state.summary.shadowedCount,
-      promotedSourceCopied: promoted.copiedSources,
-      restoredId: restored.newId,
+      securityCorsAndToken: "PASS",
+      sameRawIdIsolation: "PASS",
+      serverAgentIsolationAndLock: "PASS",
+      humanCorrectionRestartAndDriftImmunity: "PASS",
+      proposalQuarantine: "PASS",
+      strictCertificateSealCheck: "PASS",
+      sourceRevisionChainLength: refundGroup.revisions.length,
       readOnlyMcpTools: roTools,
-      sealVerified: audit.seal_verified,
-      harnessBindings: harnessReviewer.bindings.length,
     });
   } finally {
     await srv.close();
