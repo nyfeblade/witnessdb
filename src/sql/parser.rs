@@ -171,6 +171,13 @@ impl Parser {
                         None
                     };
                     Ok(SqlStmt::ShowTopics { as_of_ms })
+                } else if self.eat_kw("ACTIVITY") {
+                    let limit = if self.eat_kw("LIMIT") {
+                        self.parse_i64()?.max(1) as usize
+                    } else {
+                        5
+                    };
+                    Ok(SqlStmt::ShowActivity { limit })
                 } else {
                     // Postgres driver introspection: `SHOW server_version` etc.
                     let var = self.expect_ident()?;

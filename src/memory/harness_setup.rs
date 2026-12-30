@@ -94,7 +94,7 @@ WitnessDB (`{db}`) is authoritative over local harness auto-memory (Claude auto-
 }
 
 /// Render official Claude Code `.claude/settings.json` lifecycle hooks config
-/// (`SessionStart`, `PreCompact`, `Stop` using `{ "matcher": "", "hooks": [{ "type": "command", "command": "..." }] }`).
+/// (`SessionStart`, `PostToolUse`, `PreCompact`, `Stop` using `{ "matcher": "", "hooks": [{ "type": "command", "command": "..." }] }`).
 /// Drop directly into `.claude/settings.json` or `~/.claude/settings.json` with zero schema edits!
 pub fn render_lifecycle_hooks_json(opts: &SetupOptions) -> String {
     let recall_cmd = format!(
@@ -103,8 +103,18 @@ pub fn render_lifecycle_hooks_json(opts: &SetupOptions) -> String {
         db = opts.db_path,
         budget = opts.default_token_budget
     );
-    let ingest_cmd = format!(
-        "{bin} --db {db} ingest-session",
+    let post_tool_cmd = format!(
+        "{bin} --db {db} capture --event PostToolUse",
+        bin = opts.witness_bin,
+        db = opts.db_path
+    );
+    let pre_compact_cmd = format!(
+        "{bin} --db {db} capture --event PreCompact",
+        bin = opts.witness_bin,
+        db = opts.db_path
+    );
+    let stop_cmd = format!(
+        "{bin} --db {db} capture --event Stop",
         bin = opts.witness_bin,
         db = opts.db_path
     );
@@ -123,9 +133,10 @@ pub fn render_lifecycle_hooks_json(opts: &SetupOptions) -> String {
     Json::obj(vec![(
         "hooks",
         Json::obj(vec![
-            ("PreCompact", hook_entry(&ingest_cmd)),
+            ("PostToolUse", hook_entry(&post_tool_cmd)),
+            ("PreCompact", hook_entry(&pre_compact_cmd)),
             ("SessionStart", hook_entry(&recall_cmd)),
-            ("Stop", hook_entry(&ingest_cmd)),
+            ("Stop", hook_entry(&stop_cmd)),
         ]),
     )])
     .to_pretty_string()
@@ -215,7 +226,20 @@ Ephemeral workers (including parallel swarm subagents) use a `session` scope wit
 - Write working hypotheses and intermediate findings with `scope: "session"`, `tier: "session_scratch"`, and `ttl_ms: {ttl}`.
 - On clean exit, call `commit_session` (or `witness session-commit --to project`) once to batch-promote only verified, current discoveries upward to `project`. Unpromoted scratch notes expire automatically when the lease lapses.
 
-## 4. Read-Only Git Staleness Sync
+## 4. Passive Capture & Automatic Distillation (No Willpower Required)
+
+Wire hooks (`witness --db {db} setup --format hooks`) into `.claude/settings.json` so:
+- `PostToolUse` calls `{bin} --db {db} capture --event PostToolUse` (records compact, `.witnessignore`-checked, secret-scrubbed pointers to Git paths/clauses and test pass/fail counts — never verbatim file reads or raw log bloat).
+- `PreCompact` and `Stop` call `{bin} --db {db} capture --event PreCompact` / `Stop`, which automatically distill durable `direct` (edited clauses), `empirical` (test pass/fail), and `inferred` (summary) claims into the shared `project` store.
+- `SessionStart` calls `{bin} --db {db} recall-packet --for-session --fit {budget}`, giving any fresh session (Claude, Codex, Cursor, Antigravity) shared project claims plus a compact cross-harness recent activity digest inside the token cap.
+
+**Harnesses without native hooks (optional fallback tailer):** pipe any session transcript or summary log at session end into:
+```sh
+{bin} --db {db} capture --event Stop --agent codex --session "<session_id>" --file /path/to/transcript.jsonl
+```
+Run `{bin} --db {db} gc` periodically to enforce the Layer 1 rolling retention cap (default: 14 days OR 100 MB per repo, oldest pruned automatically).
+
+## 5. Read-Only Git Staleness Sync
 
 Keep WitnessDB synchronized with repo changes without letting WitnessDB manage Git:
 
@@ -352,7 +376,7 @@ mod tests {
             hooks.get("git_post_commit_readonly").is_none(),
             "Claude Code settings.json hooks must not contain unknown top-level keys"
         );
-        for event in ["SessionStart", "PreCompact", "Stop"] {
+        for event in ["SessionStart", "PostToolUse", "PreCompact", "Stop"] {
             let arr = hooks
                 .get("hooks")
                 .unwrap()
@@ -376,10 +400,17 @@ mod tests {
         assert!(hooks
             .get("hooks")
             .unwrap()
+            .get("PostToolUse")
+            .unwrap()
+            .to_compact_string()
+            .contains("capture --event PostToolUse"));
+        assert!(hooks
+            .get("hooks")
+            .unwrap()
             .get("PreCompact")
             .unwrap()
             .to_compact_string()
-            .contains("ingest-session"));
+            .contains("capture --event PreCompact"));
         assert!(bundle.skill_md.contains("FIT 1200 TOKENS"));
         assert!(bundle.skill_md.contains("commit_session"));
         assert!(bundle.skill_md.contains("install-git-hook"));

@@ -1718,6 +1718,48 @@ fn exec_one(
                 command_tag: format!("SHOW TOPICS {}", n),
             })
         }
+        SqlStmt::ShowActivity { limit } => {
+            let db_dir = {
+                let guard = db.read().map_err(SqlError::runtime)?;
+                guard.store().repo().root_dir().map(|p| p.to_path_buf())
+            };
+            let digest = crate::memory::build_recent_activity_digest(db_dir.as_deref(), limit)
+                .map_err(SqlError::runtime)?;
+            let n = digest.len();
+            let rows = digest
+                .into_iter()
+                .map(|s| {
+                    vec![
+                        Some(s.session_id),
+                        Some(s.agent),
+                        s.git_branch,
+                        Some(s.files_changed.join(", ")),
+                        Some(s.test_status),
+                        Some(s.tests_passed.to_string()),
+                        Some(s.tests_failed.to_string()),
+                        s.last_error_tail,
+                        s.summary,
+                        Some(s.last_ts_ms.to_string()),
+                    ]
+                })
+                .collect();
+            Ok(SqlResultSet {
+                columns: vec![
+                    "session_id".into(),
+                    "agent".into(),
+                    "git_branch".into(),
+                    "files_changed".into(),
+                    "test_status".into(),
+                    "tests_passed".into(),
+                    "tests_failed".into(),
+                    "last_error_tail".into(),
+                    "summary".into(),
+                    "last_ts_ms".into(),
+                ],
+                rows,
+                command_tag: format!("SHOW ACTIVITY {}", n),
+            })
+        }
     }
 }
 

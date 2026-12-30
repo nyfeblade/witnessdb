@@ -18,6 +18,7 @@
 //! 5. **Layered, Forkable Scope Mounts (`ScopeMountStack`) & Upward `promote`:** priority stack
 //!    `global -> project -> subproject -> agent -> session` with explicit `R` / `RW` flags.
 
+pub mod capture;
 pub mod compliance;
 pub mod doctor;
 pub mod gc;
@@ -33,13 +34,20 @@ pub mod tokens;
 pub mod topics;
 pub mod types;
 
+pub use capture::{
+    append_captured_event, build_recent_activity_digest, capture_event_from_input,
+    captured_events_bytes, distill_session_events, events_log_path, parse_test_counts,
+    prune_captured_events, read_captured_events, CaptureOptions, CaptureOutcome, CapturedEvent,
+    DistillOptions, DistillReport, DistilledClaimEntry, EventPruneReport, SessionActivityDigest,
+    DEFAULT_EVENT_MAX_BYTES, DEFAULT_EVENT_RETENTION_DAYS, DEFAULT_EVENT_RETENTION_MS,
+};
 pub use compliance::{
     detect_git_branch_readonly, detect_git_repo_and_head_readonly, get_session_compliance,
     list_session_compliance, record_session_compliance, resolve_default_agent,
     resolve_default_session_id, ComplianceDelta, SessionComplianceStats,
 };
 pub use doctor::{run_doctor, DoctorCheck, DoctorReport};
-pub use gc::{gc_archive_stale_claims, MemoryGcReport};
+pub use gc::{gc_archive_stale_claims, gc_archive_stale_claims_with_limits, MemoryGcReport};
 pub use glob::{glob_match, matches_any_glob, normalize_rel_path};
 pub use guard::{redact_secrets, IgnoreMatcher, RedactionResult, DEFAULT_IGNORE_PATTERNS};
 pub use harness_setup::{

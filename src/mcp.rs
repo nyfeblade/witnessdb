@@ -12,11 +12,12 @@ use crate::engine::{AggOp, CommitError, ProposalInput, QueryContext, WitnessDB};
 use crate::hash::ContentHash;
 use crate::json::Json;
 use crate::memory::{
-    detect_git_branch_readonly, detect_git_repo_and_head_readonly, get_session_compliance,
-    list_session_compliance, normalize_topic_slug, record_session_compliance, redact_secrets,
-    resolve_default_agent, resolve_default_session_id, ComplianceDelta, IgnoreMatcher, MemoryMeta,
-    RecallRequest, ScopeMountSpec, ScopeMountStack, DEFAULT_UNSORTED_HALF_LIFE_MS,
-    DEFAULT_UNSORTED_TTL_MS, UNSORTED_DEFAULT_TTL_PROP, UNSORTED_TOPIC,
+    build_recent_activity_digest, detect_git_branch_readonly, detect_git_repo_and_head_readonly,
+    get_session_compliance, list_session_compliance, normalize_topic_slug,
+    record_session_compliance, redact_secrets, resolve_default_agent, resolve_default_session_id,
+    ComplianceDelta, IgnoreMatcher, MemoryMeta, RecallRequest, ScopeMountSpec, ScopeMountStack,
+    DEFAULT_UNSORTED_HALF_LIFE_MS, DEFAULT_UNSORTED_TTL_MS, UNSORTED_DEFAULT_TTL_PROP,
+    UNSORTED_TOPIC,
 };
 use crate::memory::lifecycle::token_jaccard;
 use crate::model::{
@@ -1047,6 +1048,21 @@ fn dispatch_tool(
                 db.recategorize_claim(&claim_id, &topic, role, author)?
             };
             Ok(rep.to_json())
+        }
+        "witness_activity" | "recent_activity" => {
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(5)
+                .max(1) as usize;
+            let digest = build_recent_activity_digest(db.repo().root_dir(), limit)?;
+            Ok(Json::obj(vec![
+                ("count", Json::Int(digest.len() as i64)),
+                (
+                    "sessions",
+                    Json::Array(digest.into_iter().map(|s| s.to_json()).collect()),
+                ),
+            ]))
         }
         "witness_session_stats" => {
             let sid = args.get("session_id").and_then(|v| v.as_str());
@@ -2326,6 +2342,12 @@ fn tool_catalog() -> Json {
                 ("mounts", "array"),
             ],
             vec!["claim_id", "topic"],
+        ),
+        tool(
+            "witness_activity",
+            "Read the Layer 3 compact cross-harness recent activity digest (last N sessions across Claude, Codex, Cursor, Antigravity: files edited, test pass/fail, short error tails).",
+            vec![("limit", "integer")],
+            vec![],
         ),
         tool(
             "witness_session_stats",

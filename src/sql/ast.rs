@@ -200,6 +200,10 @@ pub enum SqlStmt {
     ShowTopics {
         as_of_ms: Option<u64>,
     },
+    /// Layer 3 compact cross-harness recent activity digest across all agents.
+    ShowActivity {
+        limit: usize,
+    },
 }
 
 #[derive(Clone, Debug)]

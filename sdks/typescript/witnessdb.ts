@@ -213,6 +213,19 @@ export interface RecategorizeResult {
   freshness: FreshnessState;
 }
 
+export interface SessionActivityDigest {
+  session_id: string;
+  agent: string;
+  git_branch: string | null;
+  files_changed: string[];
+  test_status: "pass" | "fail" | "none";
+  tests_passed: number;
+  tests_failed: number;
+  last_error_tail: string | null;
+  summary: string | null;
+  last_ts_ms: number;
+}
+
 export interface RecallResult {
   query: string;
   token_budget: number;
@@ -658,6 +671,32 @@ export class WitnessClient {
     if (opts.sourceRef) q += ` SOURCE ${sqlQuote(opts.sourceRef)}`;
     if (opts.priority !== undefined) q += ` PRIORITY ${Math.floor(opts.priority)}`;
     return resultDicts((await this.query(q))[0])[0];
+  }
+
+  /**
+   * Fetch Layer 3 compact cross-harness recent activity digest across all agents
+   * (Claude, Codex, Cursor, Antigravity: edited files, test pass/fail, short error tails).
+   */
+  async showActivity(limit = 5): Promise<SessionActivityDigest[]> {
+    return resultDicts((await this.query(`SHOW ACTIVITY LIMIT ${Math.max(1, Math.floor(limit))}`))[0]).map(
+      (r) => ({
+        session_id: r.session_id ?? "",
+        agent: r.agent ?? "agent",
+        git_branch: r.git_branch ?? null,
+        files_changed: r.files_changed
+          ? r.files_changed
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [],
+        test_status: (r.test_status as "pass" | "fail" | "none") ?? "none",
+        tests_passed: Number(r.tests_passed ?? 0),
+        tests_failed: Number(r.tests_failed ?? 0),
+        last_error_tail: r.last_error_tail ?? null,
+        summary: r.summary ?? null,
+        last_ts_ms: Number(r.last_ts_ms ?? 0),
+      })
+    );
   }
 
   /**

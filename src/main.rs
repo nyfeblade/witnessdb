@@ -19,13 +19,15 @@ use witnessdb::git_sync::{
 };
 use witnessdb::mcp::{handle_rpc_with_policy, run_mcp_stdio_with_policy, McpPolicy};
 use witnessdb::memory::{
-    build_recall_packet_from_result, detect_git_branch_readonly, gc_archive_stale_claims,
+    build_recall_packet_from_result, build_recent_activity_digest, capture_event_from_input,
+    detect_git_branch_readonly, distill_session_events, gc_archive_stale_claims_with_limits,
     generate_harness_setup, get_session_compliance, ingest_session_into_db,
     list_session_compliance, resolve_default_agent, resolve_default_session_id, run_doctor,
-    IngestSessionOptions, RecallPacketOptions, RecallRequest, ScopeMountSpec, ScopeMountStack,
-    SetupOptions,
+    CaptureOptions, DistillOptions, IngestSessionOptions, RecallPacketOptions, RecallRequest,
+    ScopeMountSpec, ScopeMountStack, SetupOptions, DEFAULT_EVENT_MAX_BYTES,
+    DEFAULT_EVENT_RETENTION_MS,
 };
-use witnessdb::model::{Role, ScopeKind, Value};
+use witnessdb::model::{Role, ScopeKind, SourceTrust, Value};
 use witnessdb::pgwire::PgWireServer;
 use witnessdb::query::execute_wql;
 use witnessdb::relational::{ConcurrentRelationalDB, SessionState};
@@ -78,6 +80,17 @@ fn run() -> Result<(), String> {
     let mut evidence_type_arg: Option<String> = None;
     let mut replaces_arg: Option<String> = None;
     let mut priority_arg: Option<i64> = None;
+    let mut hook_event_arg: Option<String> = None;
+    let mut tool_name_arg: Option<String> = None;
+    let mut path_arg: Option<String> = None;
+    let mut command_arg: Option<String> = None;
+    let mut exit_code_arg: Option<i32> = None;
+    let mut summary_arg: Option<String> = None;
+    let mut source_trust_arg: Option<String> = None;
+    let mut no_distill = false;
+    let mut event_max_age_ms: u64 = DEFAULT_EVENT_RETENTION_MS;
+    let mut event_max_bytes: u64 = DEFAULT_EVENT_MAX_BYTES;
+    let mut recent_sessions_limit: usize = 5;
     let mut limit_arg: usize = 25;
     let mut session_ttl_ms: u64 = 3_600_000;
     let mut include_shadowed = false;
@@ -286,6 +299,71 @@ fn run() -> Result<(), String> {
                     n.parse::<i64>()
                         .map_err(|_| format!("invalid --priority '{}'", n))?,
                 );
+            }
+            "--event" => {
+                i += 1;
+                let e = args
+                    .get(i)
+                    .ok_or("--event requires PostToolUse | PreCompact | Stop | manual")?;
+                hook_event_arg = Some(e.to_string());
+            }
+            "--tool" => {
+                i += 1;
+                let t = args.get(i).ok_or("--tool requires a tool name (e.g. Edit, Bash)")?;
+                tool_name_arg = Some(t.to_string());
+            }
+            "--path" => {
+                i += 1;
+                let p = args.get(i).ok_or("--path requires a repo file path")?;
+                path_arg = Some(p.to_string());
+            }
+            "--command" => {
+                i += 1;
+                let c = args.get(i).ok_or("--command requires a command string")?;
+                command_arg = Some(c.to_string());
+            }
+            "--exit-code" => {
+                i += 1;
+                let n = args.get(i).ok_or("--exit-code requires an integer")?;
+                exit_code_arg = Some(
+                    n.parse::<i32>()
+                        .map_err(|_| format!("invalid --exit-code '{}'", n))?,
+                );
+            }
+            "--summary" => {
+                i += 1;
+                let s = args.get(i).ok_or("--summary requires a text summary")?;
+                summary_arg = Some(s.to_string());
+            }
+            "--source-trust" => {
+                i += 1;
+                let st = args
+                    .get(i)
+                    .ok_or("--source-trust requires repo_code | human_declared | external_untrusted")?;
+                source_trust_arg = Some(st.to_string());
+            }
+            "--no-distill" => no_distill = true,
+            "--event-max-days" => {
+                i += 1;
+                let n = args.get(i).ok_or("--event-max-days requires a non-negative integer")?;
+                let days = n
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --event-max-days '{}'", n))?;
+                event_max_age_ms = days.saturating_mul(24 * 60 * 60 * 1000);
+            }
+            "--event-max-bytes" => {
+                i += 1;
+                let n = args.get(i).ok_or("--event-max-bytes requires a byte size integer")?;
+                event_max_bytes = n
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --event-max-bytes '{}'", n))?;
+            }
+            "--recent-sessions" => {
+                i += 1;
+                let n = args.get(i).ok_or("--recent-sessions requires an integer")?;
+                recent_sessions_limit = n
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --recent-sessions '{}'", n))?;
             }
             "--limit" => {
                 i += 1;
@@ -662,6 +740,7 @@ fn run() -> Result<(), String> {
                 git_branch,
                 env: env_filter,
                 filter_topics: topic_filters,
+                recent_sessions_limit,
                 as_of_ms,
             };
             let req = opts.to_recall_request();
@@ -1134,6 +1213,152 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        "capture" => {
+            let target_db = db_path.unwrap_or_else(|| {
+                let legacy = PathBuf::from(".witnessdb");
+                if legacy.exists() {
+                    legacy
+                } else {
+                    PathBuf::from(".witness")
+                }
+            });
+            let raw_text = if let Some(ref fpath) = input_file_arg {
+                std::fs::read_to_string(fpath)
+                    .map_err(|e| format!("failed to read {:?}: {}", fpath, e))?
+            } else if path_arg.is_none()
+                && command_arg.is_none()
+                && summary_arg.is_none()
+                && tool_name_arg.is_none()
+            {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read stdin: {}", e))?;
+                buf
+            } else {
+                String::new()
+            };
+            let parsed_trust = source_trust_arg
+                .as_deref()
+                .map(SourceTrust::parse)
+                .transpose()?;
+            let opts = CaptureOptions {
+                hook_event: hook_event_arg.unwrap_or_else(|| "PostToolUse".to_string()),
+                session_id: session_id_arg,
+                agent: agent_arg.unwrap_or_else(|| resolve_default_agent("claude")),
+                repo_dir,
+                git_branch: git_branch_filter,
+                tool_name: tool_name_arg,
+                path: path_arg,
+                command: command_arg,
+                exit_code: exit_code_arg,
+                summary: summary_arg,
+                source_trust: parsed_trust,
+                auto_distill: !no_distill,
+                now_override_ms: as_of_ms,
+            };
+            let mut db = WitnessDB::open(&target_db)?;
+            let outcome =
+                capture_event_from_input(&mut db, &raw_text, &opts).map_err(|e| e.to_string())?;
+            if json_mode {
+                println!("{}", outcome.to_json().to_pretty_string());
+            } else if !quiet {
+                if outcome.blocked_by_ignore {
+                    println!("CAPTURE BLOCKED (.witnessignore) | warnings={}", outcome.security_warnings.len());
+                } else if let Some(ref ev) = outcome.event {
+                    let dist_note = outcome
+                        .distillation
+                        .as_ref()
+                        .map(|d| format!(" | distilled={}", d.total_distilled()))
+                        .unwrap_or_default();
+                    println!(
+                        "CAPTURED {} [{} action={} session={} agent={} bytes={}]{}",
+                        ev.event_id,
+                        ev.hook_event,
+                        ev.action,
+                        ev.session_id,
+                        ev.agent,
+                        outcome.event_log_bytes,
+                        dist_note
+                    );
+                }
+            }
+            Ok(())
+        }
+        "distill" => {
+            let target_db = db_path.unwrap_or_else(|| {
+                let legacy = PathBuf::from(".witnessdb");
+                if legacy.exists() {
+                    legacy
+                } else {
+                    PathBuf::from(".witness")
+                }
+            });
+            let extra = if let Some(ref fpath) = input_file_arg {
+                Some(
+                    std::fs::read_to_string(fpath)
+                        .map_err(|e| format!("failed to read {:?}: {}", fpath, e))?,
+                )
+            } else {
+                summary_arg
+            };
+            let opts = DistillOptions {
+                session_id: session_id_arg,
+                agent: agent_arg,
+                repo_dir,
+                git_branch: git_branch_filter,
+                extra_summary_stdin: extra,
+            };
+            let mut db = WitnessDB::open(&target_db)?;
+            let rep = distill_session_events(&mut db, &opts).map_err(|e| e.to_string())?;
+            if json_mode {
+                println!("{}", rep.to_json().to_pretty_string());
+            } else {
+                println!(
+                    "DISTILLED sessions={} events={} | direct={} empirical={} inferred={} | blocked_untrusted={} skipped_dupes={} skipped_protected={}",
+                    rep.sessions_distilled.len(),
+                    rep.events_considered,
+                    rep.direct_claims.len(),
+                    rep.empirical_claims.len(),
+                    rep.inferred_claims.len(),
+                    rep.blocked_untrusted.len(),
+                    rep.skipped_duplicates.len(),
+                    rep.skipped_protected.len()
+                );
+            }
+            Ok(())
+        }
+        "activity" => {
+            let target_db = db_path.unwrap_or_else(|| {
+                let legacy = PathBuf::from(".witnessdb");
+                if legacy.exists() {
+                    legacy
+                } else {
+                    PathBuf::from(".witness")
+                }
+            });
+            let max_s = if limit_arg != 25 { limit_arg } else { recent_sessions_limit };
+            let digest = build_recent_activity_digest(Some(&target_db), max_s)?;
+            if json_mode {
+                let j = witnessdb::json::Json::obj(vec![
+                    ("count", witnessdb::json::Json::Int(digest.len() as i64)),
+                    (
+                        "sessions",
+                        witnessdb::json::Json::Array(
+                            digest.into_iter().map(|s| s.to_json()).collect(),
+                        ),
+                    ),
+                ]);
+                println!("{}", j.to_pretty_string());
+            } else if digest.is_empty() {
+                println!("No recent cross-session activity recorded yet in {:?}", target_db);
+            } else {
+                for s in digest {
+                    println!("{}", s.format_compact_line());
+                }
+            }
+            Ok(())
+        }
         "gc" => {
             let target_db = db_path
                 .or_else(|| positional.get(1).map(PathBuf::from))
@@ -1146,18 +1371,28 @@ fn run() -> Result<(), String> {
                     }
                 });
             let mut db = WitnessDB::open(&target_db)?;
-            let rep = gc_archive_stale_claims(&mut db, dry_run, as_of_ms)?;
+            let rep = gc_archive_stale_claims_with_limits(
+                &mut db,
+                dry_run,
+                as_of_ms,
+                event_max_age_ms,
+                event_max_bytes,
+            )?;
             if json_mode {
                 println!("{}", rep.to_json().to_pretty_string());
             } else {
                 println!(
-                    "GC{} {:?} | scanned={} archived={} (unsorted_expired={}) index_keys_pruned={} (full Merkle history preserved)",
+                    "GC{} {:?} | scanned={} archived={} (unsorted_expired={}) index_keys_pruned={} | events_pruned={} (age={}, size={}) event_log_bytes={} (full Merkle history preserved)",
                     if rep.dry_run { " [dry-run]" } else { "" },
                     target_db,
                     rep.scanned_assertions,
                     rep.archived_count,
                     rep.unsorted_expired_archived_count,
-                    rep.index_keys_pruned
+                    rep.index_keys_pruned,
+                    rep.event_prune.pruned_by_age + rep.event_prune.pruned_by_size,
+                    rep.event_prune.pruned_by_age,
+                    rep.event_prune.pruned_by_size,
+                    rep.event_prune.bytes_after
                 );
                 if rep.unsorted_pending_count > 0 {
                     let preview: Vec<&str> = rep
@@ -1575,8 +1810,14 @@ fn print_usage() {
     println!("                                              Hook-ready pre-compact/session-end staging: strictly evidence: inferred (never overwrites verified)");
     println!("  witness [--db <dir>] [--session <id>] [--limit <N>] [--json] sessions");
     println!("                                              Show per-session compliance counters (recalled_count, claims_written, stale_flags_seen, handoff_written)");
-    println!("  witness [--db <dir>] [--dry-run] [--json] gc");
-    println!("                                              Archive superseded/expired claims out of active recall indexes (preserves full history)");
+    println!("  witness [--db <dir>] [--repo <git>] [--event PostToolUse|PreCompact|Stop] [--session <id>] [--agent <name>] [--json] capture");
+    println!("                                              Layer 1 passive scrubbed event capture (triggers Layer 2 distillation on PreCompact/Stop)");
+    println!("  witness [--db <dir>] [--repo <git>] [--session <id>] [--json] distill");
+    println!("                                              Layer 2 automatic distillation of captured events into shared project memory");
+    println!("  witness [--db <dir>] [--limit <N>] [--json] activity");
+    println!("                                              Layer 3 cross-harness recent activity digest across all agents");
+    println!("  witness [--db <dir>] [--dry-run] [--event-max-days <14>] [--event-max-bytes <104857600>] [--json] gc");
+    println!("                                              Archive superseded/expired claims & prune rolling Layer 1 event log (preserves full history)");
     println!("  witness [--db <dir>] [--fix] [--json] doctor");
     println!("                                              Verify Prolly Merkle integrity, index/BM25 consistency, lock cleanliness, & dangling refs");
     println!("  witness [--db <dir>] [--role contributor|reviewer] [--mount ...] [--format all|mcp|stub|hooks|skill|t3] [--write-stub <path>] [--write-skill <path>] [--json] setup");

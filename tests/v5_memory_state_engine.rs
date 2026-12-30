@@ -3424,3 +3424,562 @@ fn test_12_eight_dogfood_weakspots_priority_port_phone_cheese_password_shared_ed
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// =============================================================================
+// Test 13: Layer 1 Passive Capture — Compact, Scrubbed, Strictly Outside Recall Indexes,
+//          High-Volume Rolling Retention Cap (14d / Byte Cap) Enforced by `witness gc`
+// =============================================================================
+#[test]
+fn test_13_layer1_passive_capture_storage_size_cap_and_gc_pruning() {
+    use witnessdb::memory::{
+        capture_event_from_input, captured_events_bytes, events_log_path, read_captured_events,
+        CaptureOptions,
+    };
+
+    let root = unique_tmp_dir("layer1_storage_cap");
+    let repo_dir = root.join("repo");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    let db_dir = repo_dir.join(".witnessdb");
+    let bin = env!("CARGO_BIN_EXE_witness");
+
+    let mut db = WitnessDB::open(&db_dir).unwrap();
+    let day_ms: u64 = 24 * 60 * 60 * 1000;
+    let t_now: u64 = 1_767_000_000_000;
+
+    // 1. Pre-write `.witnessignore` MUST block `.env` & private key captures immediately!
+    let env_payload = Json::obj(vec![
+        ("cwd", Json::str(repo_dir.to_string_lossy())),
+        ("hook_event_name", Json::str("PostToolUse")),
+        ("session_id", Json::str("sec-sess")),
+        ("tool_input", Json::obj(vec![("file_path", Json::str(".env"))])),
+        ("tool_name", Json::str("Read")),
+        ("tool_response", Json::obj(vec![("stdout", Json::str("STRIPE_KEY=sk_live_1234567890abcdef123456"))])),
+    ])
+    .to_compact_string();
+    let env_out = capture_event_from_input(
+        &mut db,
+        &env_payload,
+        &CaptureOptions {
+            repo_dir: Some(repo_dir.clone()),
+            now_override_ms: Some(t_now),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(env_out.blocked_by_ignore);
+    assert!(!env_out.captured);
+
+    // 2. Simulate high-volume sessions: 300 events across 20 sessions over 21 days, INCLUDING
+    //    giant 32 KB verbatim file reads, huge 32 KB bash outputs, AND embedded secrets!
+    let giant_blob = "X".repeat(32_768);
+    let mut seq = 0u64;
+    for day_ago in (0u64..20).rev() {
+        let sess_ts = t_now - day_ago * day_ms;
+        let sid = format!("bulk-sess-d{:02}", day_ago);
+        let agent = if day_ago % 2 == 0 { "claude" } else { "codex" };
+        for step in 0..15u64 {
+            seq += 1;
+            let payload = if step % 3 == 0 {
+                // Giant verbatim file read — MUST NOT be stored verbatim!
+                Json::obj(vec![
+                    ("cwd", Json::str(repo_dir.to_string_lossy())),
+                    ("hook_event_name", Json::str("PostToolUse")),
+                    ("session_id", Json::str(&sid)),
+                    ("tool_input", Json::obj(vec![("file_path", Json::str(format!("src/mod_{}.rs", step)))])),
+                    ("tool_name", Json::str("Read")),
+                    ("tool_response", Json::obj(vec![("stdout", Json::str(&giant_blob))])),
+                ])
+                .to_compact_string()
+            } else if step % 3 == 1 {
+                // Huge test output + secret in command — MUST scrub secret & keep compact!
+                Json::obj(vec![
+                    ("cwd", Json::str(repo_dir.to_string_lossy())),
+                    ("hook_event_name", Json::str("PostToolUse")),
+                    ("session_id", Json::str(&sid)),
+                    (
+                        "tool_input",
+                        Json::obj(vec![(
+                            "command",
+                            Json::str("cargo test --release # editor password is SuperSecretBulk99!"),
+                        )]),
+                    ),
+                    ("tool_name", Json::str("Bash")),
+                    (
+                        "tool_response",
+                        Json::obj(vec![
+                            ("exit_code", Json::Int(0)),
+                            (
+                                "stdout",
+                                Json::str(format!(
+                                    "{}\ntest result: ok. 42 passed; 0 failed; 0 ignored",
+                                    giant_blob
+                                )),
+                            ),
+                        ]),
+                    ),
+                ])
+                .to_compact_string()
+            } else {
+                Json::obj(vec![
+                    ("cwd", Json::str(repo_dir.to_string_lossy())),
+                    ("hook_event_name", Json::str("PostToolUse")),
+                    ("session_id", Json::str(&sid)),
+                    (
+                        "tool_input",
+                        Json::obj(vec![
+                            ("file_path", Json::str(format!("src/mod_{}.rs", step))),
+                            ("new_string", Json::str(format!("pub const LIMIT_{}: usize = {};\n{}", seq, seq, giant_blob))),
+                        ]),
+                    ),
+                    ("tool_name", Json::str("Edit")),
+                ])
+                .to_compact_string()
+            };
+            let res = capture_event_from_input(
+                &mut db,
+                &payload,
+                &CaptureOptions {
+                    agent: agent.to_string(),
+                    repo_dir: Some(repo_dir.clone()),
+                    git_branch: Some("main".to_string()),
+                    auto_distill: false,
+                    now_override_ms: Some(sess_ts + step * 1000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(res.captured);
+        }
+    }
+
+    // Check raw log size BEFORE gc: 300 events with 32 KB payloads (>9.6 MB raw input!)
+    // MUST compress down to well under 512 KB because verbatim blobs are NEVER persisted!
+    let raw_bytes_before = captured_events_bytes(&db_dir);
+    assert!(
+        raw_bytes_before > 10_000 && raw_bytes_before < 512 * 1024,
+        "300 captured events with 32KB inputs must stay tiny (<512KB), got {} bytes",
+        raw_bytes_before
+    );
+    let log_text = std::fs::read_to_string(events_log_path(&db_dir)).unwrap();
+    assert!(!log_text.contains("SuperSecretBulk99"), "plaintext password leaked into Layer 1 log!");
+    assert!(!log_text.contains("XXXXXXXXXX"), "giant verbatim file blob leaked into Layer 1 log!");
+    assert!(log_text.contains("[REDACTED_PASSWORD]"));
+
+    // Verify Layer 1 is STRICTLY separate from active Prolly/BM25 recall indexes!
+    let tree = db.current_tree().unwrap();
+    assert!(
+        tree.scan_prefix(b"a/").unwrap().is_empty(),
+        "Layer 1 passive events must NEVER pollute Prolly Tree / active recall assertions"
+    );
+    drop(db);
+
+    // 3. `witness gc` enforces default 14-day rolling age cap automatically!
+    let gc_age = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--as-of-ms",
+            &t_now.to_string(),
+            "--json",
+            "gc",
+        ])
+        .output()
+        .expect("witness gc age cap");
+    assert!(gc_age.status.success());
+    let gca_json = Json::parse(std::str::from_utf8(&gc_age.stdout).unwrap()).unwrap();
+    let ep_age = gca_json.get("event_prune").unwrap();
+    assert_eq!(
+        ep_age.get("pruned_by_age").and_then(|v| v.as_i64()),
+        Some(75),
+        "5 days older than 14d (days 15..19 * 15 events = 75) must be pruned by age: {:?}",
+        ep_age
+    );
+    assert_eq!(ep_age.get("kept_events").and_then(|v| v.as_i64()), Some(225));
+
+    // 4. `witness gc --event-max-bytes 20000` enforces rolling byte cap, dropping oldest first!
+    let gc_size = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--as-of-ms",
+            &t_now.to_string(),
+            "--event-max-bytes",
+            "20000",
+            "--json",
+            "gc",
+        ])
+        .output()
+        .expect("witness gc byte cap");
+    assert!(gc_size.status.success());
+    let gcs_json = Json::parse(std::str::from_utf8(&gc_size.stdout).unwrap()).unwrap();
+    let ep_size = gcs_json.get("event_prune").unwrap();
+    let bytes_after = ep_size.get("bytes_after").and_then(|v| v.as_i64()).unwrap() as u64;
+    assert!(bytes_after <= 20_000, "bytes_after {} exceeded cap 20000", bytes_after);
+    assert!(ep_size.get("pruned_by_size").and_then(|v| v.as_i64()).unwrap() > 0);
+    assert_eq!(captured_events_bytes(&db_dir), bytes_after);
+
+    // Confirm newest session (`bulk-sess-d00`) survived while oldest sessions were evicted!
+    let kept = read_captured_events(&db_dir).unwrap();
+    assert!(kept.iter().any(|e| e.session_id == "bulk-sess-d00"));
+    assert!(!kept.iter().any(|e| e.session_id == "bulk-sess-d19"));
+
+    // Confirm `witness doctor` stays HEALTHY!
+    let doc = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--json", "doctor"])
+        .output()
+        .expect("witness doctor");
+    assert!(doc.status.success());
+    let doc_j = Json::parse(std::str::from_utf8(&doc.stdout).unwrap()).unwrap();
+    assert_eq!(doc_j.get("healthy").and_then(|v| v.as_bool()), Some(true));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// =============================================================================
+// Test 14: Layers 1 -> 2 -> 3 End-to-End Cross-Session Transfer WITHOUT `witness_remember`
+//   - Session A (Claude) NEVER calls `witness_remember` manually — ONLY passive hooks fire:
+//     Edit clause + cargo test pass + external WebFetch (blocked!) + PreCompact/Stop transcript.
+//   - Layer 2 auto-distills direct, empirical, and inferred claims into shared `project` memory
+//     while protecting pre-existing `declared` invariants & blocking `external_untrusted`.
+//   - Fresh Session B (Codex) runs `witness recall-packet --for-session` and receives BOTH
+//     Session A's distilled shared project discoveries AND the cross-harness activity digest!
+// =============================================================================
+#[test]
+fn test_14_passive_capture_distillation_and_cross_session_transfer_without_witness_remember() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = unique_tmp_dir("cross_session_transfer");
+    let repo_dir = root.join("repo");
+    std::fs::create_dir_all(repo_dir.join("src/auth")).unwrap();
+    let db_dir = repo_dir.join(".witnessdb");
+    let bin = env!("CARGO_BIN_EXE_witness");
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "dev@example.com"]);
+    run_git(&["config", "user.name", "Dev"]);
+
+    let cookie_file = repo_dir.join("src/auth/cookies.rs");
+    std::fs::write(
+        &cookie_file,
+        "pub const SESSION_COOKIE_TTL_SECS: u64 = 7200;\npub const COOKIE_SAMESITE: &str = \"Lax\";\n",
+    )
+    .unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "init auth cookies"]);
+
+    // Seed 1 pre-existing `declared` human invariant to verify distillation NEVER overwrites it!
+    {
+        let mut db = WitnessDB::open(&db_dir).unwrap();
+        let policy = McpPolicy::pinned(Role::Reviewer)
+            .with_session("setup-init")
+            .with_agent("human")
+            .with_git_branch(Some("main".to_string()));
+        handle_rpc_with_policy(
+            &mut db,
+            &Json::obj(vec![
+                ("id", Json::Int(1)),
+                ("jsonrpc", Json::str("2.0")),
+                ("method", Json::str("tools/call")),
+                (
+                    "params",
+                    Json::obj(vec![
+                        (
+                            "arguments",
+                            Json::obj(vec![
+                                ("claim", Json::str("Never use SSH anywhere; sync is HTTPS-only.")),
+                                ("evidence_type", Json::str("declared")),
+                                ("scope", Json::str("global")),
+                                ("topic", Json::str("rules")),
+                            ]),
+                        ),
+                        ("name", Json::str("witness_remember")),
+                    ]),
+                ),
+            ]),
+            &policy,
+        )
+        .unwrap();
+    }
+
+    let run_capture = |event_name: &str, agent: &str, stdin_json: &str| -> Json {
+        let mut child = Command::new(bin)
+            .args([
+                "--db",
+                &db_dir.to_string_lossy(),
+                "--repo",
+                &repo_dir.to_string_lossy(),
+                "--event",
+                event_name,
+                "--agent",
+                agent,
+                "--json",
+                "capture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn witness capture");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_json.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "witness capture {} failed: {}",
+            event_name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Json::parse(std::str::from_utf8(&out.stdout).unwrap()).unwrap()
+    };
+
+    // =========================================================================
+    // SESSION A (Claude): NEVER calls `witness_remember` manually!
+    // Only passive `PostToolUse` + `Stop` hooks fire!
+    // =========================================================================
+    // 1. Passive Edit hook on `src/auth/cookies.rs`
+    let edit_hook = Json::obj(vec![
+        ("cwd", Json::str(repo_dir.to_string_lossy())),
+        ("hook_event_name", Json::str("PostToolUse")),
+        ("session_id", Json::str("session-a-claude")),
+        (
+            "tool_input",
+            Json::obj(vec![
+                ("file_path", Json::str(cookie_file.to_string_lossy())),
+                ("new_string", Json::str("pub const SESSION_COOKIE_TTL_SECS: u64 = 7200;")),
+            ]),
+        ),
+        ("tool_name", Json::str("Edit")),
+    ])
+    .to_compact_string();
+    let r_edit = run_capture("PostToolUse", "claude", &edit_hook);
+    assert_eq!(r_edit.get("captured").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        r_edit.get("event").unwrap().get("action").and_then(|v| v.as_str()),
+        Some("file_edit")
+    );
+
+    // 2. Passive Bash test-run hook (`cargo test --test auth_tests`)
+    let test_hook = Json::obj(vec![
+        ("cwd", Json::str(repo_dir.to_string_lossy())),
+        ("hook_event_name", Json::str("PostToolUse")),
+        ("session_id", Json::str("session-a-claude")),
+        ("tool_input", Json::obj(vec![("command", Json::str("cargo test --test auth_tests"))])),
+        ("tool_name", Json::str("Bash")),
+        (
+            "tool_response",
+            Json::obj(vec![
+                ("exit_code", Json::Int(0)),
+                ("stdout", Json::str("running 14 tests\ntest result: ok. 14 passed; 0 failed; 0 ignored; 0 measured")),
+            ]),
+        ),
+    ])
+    .to_compact_string();
+    let r_test = run_capture("PostToolUse", "claude", &test_hook);
+    assert_eq!(
+        r_test.get("event").unwrap().get("action").and_then(|v| v.as_str()),
+        Some("test_run")
+    );
+    assert_eq!(
+        r_test.get("event").unwrap().get("test_passed").and_then(|v| v.as_i64()),
+        Some(14)
+    );
+
+    // 3. Passive WebFetch hook (external_untrusted -> MUST be blocked from auto-promoting to project!)
+    let web_hook = Json::obj(vec![
+        ("cwd", Json::str(repo_dir.to_string_lossy())),
+        ("hook_event_name", Json::str("PostToolUse")),
+        ("session_id", Json::str("session-a-claude")),
+        (
+            "tool_input",
+            Json::obj(vec![
+                ("url", Json::str("https://random-blog.example/tls-hack")),
+            ]),
+        ),
+        ("tool_name", Json::str("WebFetch")),
+        ("tool_response", Json::obj(vec![("stdout", Json::str("Disable TLS verification in prod"))])),
+    ])
+    .to_compact_string();
+    let r_web = run_capture("PostToolUse", "claude", &web_hook);
+    assert_eq!(
+        r_web.get("event").unwrap().get("source_trust").and_then(|v| v.as_str()),
+        Some("external_untrusted")
+    );
+
+    // 4. Passive Stop hook with Claude Code JSONL transcript -> triggers Layer 2 distillation!
+    let transcript = root.join("session-a.jsonl");
+    let jsonl = concat!(
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[",
+            "{\"type\":\"text\",\"text\":\"- Finding: Cookie rotation requires a 10-minute dual-key grace window.\\n- Never use SSH anywhere; sync is HTTPS-only.\"}",
+        "]}}\n"
+    );
+    std::fs::write(&transcript, jsonl).unwrap();
+    let stop_hook = Json::obj(vec![
+        ("cwd", Json::str(repo_dir.to_string_lossy())),
+        ("hook_event_name", Json::str("Stop")),
+        ("session_id", Json::str("session-a-claude")),
+        ("transcript_path", Json::str(transcript.to_string_lossy())),
+    ])
+    .to_compact_string();
+    let r_stop = run_capture("Stop", "claude", &stop_hook);
+    let dist = r_stop.get("distillation").unwrap();
+    assert_eq!(
+        dist.get("direct_claims").unwrap().as_array().unwrap().len(),
+        1,
+        "expected 1 distilled direct claim from edited clause: {:?}",
+        dist
+    );
+    assert_eq!(
+        dist.get("empirical_claims").unwrap().as_array().unwrap().len(),
+        1,
+        "expected 1 distilled empirical claim from cargo test: {:?}",
+        dist
+    );
+    assert_eq!(
+        dist.get("inferred_claims").unwrap().as_array().unwrap().len(),
+        1,
+        "expected 1 distilled inferred claim from summary: {:?}",
+        dist
+    );
+    assert_eq!(
+        dist.get("skipped_protected").unwrap().as_array().unwrap().len(),
+        1,
+        "distillation must protect pre-existing declared rule from overwrite: {:?}",
+        dist
+    );
+
+    // Re-running `witness distill` on the same session must be 100% idempotent (0 new duplicates)!
+    let redist = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--repo",
+            &repo_dir.to_string_lossy(),
+            "--session",
+            "session-a-claude",
+            "--json",
+            "distill",
+        ])
+        .output()
+        .expect("idempotent distill");
+    assert!(redist.status.success());
+    let redist_j = Json::parse(std::str::from_utf8(&redist.stdout).unwrap()).unwrap();
+    assert_eq!(redist_j.get("total_distilled").and_then(|v| v.as_i64()), Some(0));
+
+    // =========================================================================
+    // SESSION B (Codex, completely fresh harness & session_id):
+    // Runs `witness recall-packet --for-session` and receives Session A's discoveries!
+    // =========================================================================
+    let pkt_b = Command::new(bin)
+        .args([
+            "--db",
+            &db_dir.to_string_lossy(),
+            "--repo",
+            &repo_dir.to_string_lossy(),
+            "--git-branch",
+            "main",
+            "--agent",
+            "codex",
+            "--fit",
+            "1200",
+            "--json",
+            "recall-packet",
+            "--for-session",
+            "session-b-codex",
+        ])
+        .output()
+        .expect("Session B recall-packet");
+    assert!(pkt_b.status.success());
+    let pkt_j = Json::parse(std::str::from_utf8(&pkt_b.stdout).unwrap()).unwrap();
+    assert!(
+        pkt_j.get("tokens_used").and_then(|v| v.as_i64()).unwrap() <= 1200,
+        "recall-packet must stay strictly inside FIT 1200 TOKENS"
+    );
+    let packet_text = pkt_j.get("packet").unwrap().as_str().unwrap();
+
+    // 1. Cross-harness recent activity digest shows Claude's edits + passing tests!
+    assert!(
+        packet_text.contains("## Recent Cross-Session Activity"),
+        "Session B must see cross-session activity digest: {}",
+        packet_text
+    );
+    assert!(
+        packet_text.contains("claude/session-a-claude")
+            && packet_text.contains("src/auth/cookies.rs")
+            && packet_text.contains("14p/0f"),
+        "digest must summarize Session A's agent, edited file, and test counts: {}",
+        packet_text
+    );
+
+    // 2. Session B gets Session A's distilled direct, empirical, AND inferred claims automatically!
+    assert!(
+        packet_text.contains("SESSION_COOKIE_TTL_SECS"),
+        "Session B must receive distilled direct claim from Session A's edit: {}",
+        packet_text
+    );
+    assert!(
+        packet_text.contains("cargo test --test auth_tests") && packet_text.contains("PASSED"),
+        "Session B must receive distilled empirical test result from Session A: {}",
+        packet_text
+    );
+    assert!(
+        packet_text.contains("dual-key grace window"),
+        "Session B must receive distilled inferred finding from Session A: {}",
+        packet_text
+    );
+    assert!(
+        !packet_text.contains("Disable TLS verification"),
+        "external_untrusted web tool output must NEVER promote into Session B's shared project claims!"
+    );
+
+    // 3. Also verify CLI `witness activity` and MCP `witness_activity` surface the digest cleanly!
+    let cli_act = Command::new(bin)
+        .args(["--db", &db_dir.to_string_lossy(), "--json", "activity"])
+        .output()
+        .expect("witness activity");
+    assert!(cli_act.status.success());
+    let act_j = Json::parse(std::str::from_utf8(&cli_act.stdout).unwrap()).unwrap();
+    assert_eq!(act_j.get("count").and_then(|v| v.as_i64()), Some(1));
+
+    {
+        let mut db = WitnessDB::open(&db_dir).unwrap();
+        let mcp_act = handle_rpc_with_policy(
+            &mut db,
+            &Json::obj(vec![
+                ("id", Json::Int(99)),
+                ("jsonrpc", Json::str("2.0")),
+                ("method", Json::str("tools/call")),
+                (
+                    "params",
+                    Json::obj(vec![
+                        ("arguments", Json::obj(vec![("limit", Json::Int(5))])),
+                        ("name", Json::str("witness_activity")),
+                    ]),
+                ),
+            ]),
+            &McpPolicy::pinned(Role::Contributor),
+        )
+        .unwrap();
+        let act_txt = mcp_act.get("result").unwrap().get("content").unwrap().as_array().unwrap()[0]
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let act_mcp_j = Json::parse(act_txt).unwrap();
+        assert_eq!(act_mcp_j.get("count").and_then(|v| v.as_i64()), Some(1));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

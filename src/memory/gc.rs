@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 use crate::engine::resolver::load_all_assertions;
 use crate::engine::WitnessDB;
 use crate::json::Json;
+use crate::memory::capture::{
+    prune_captured_events, EventPruneReport, DEFAULT_EVENT_MAX_BYTES, DEFAULT_EVENT_RETENTION_MS,
+};
 use crate::memory::topics::UNSORTED_TOPIC;
 use crate::model::{EvidenceLevel, EvidenceType, FreshnessState, LifecycleState, Status};
 use crate::storage::repo::now_ms;
@@ -25,6 +28,7 @@ pub struct MemoryGcReport {
     pub unsorted_expired_archived_count: usize,
     pub unsorted_pending_count: usize,
     pub unsorted_pending_ids: Vec<String>,
+    pub event_prune: EventPruneReport,
     pub dry_run: bool,
 }
 
@@ -37,6 +41,7 @@ impl MemoryGcReport {
             ),
             ("archived_count", Json::Int(self.archived_count as i64)),
             ("dry_run", Json::Bool(self.dry_run)),
+            ("event_prune", self.event_prune.to_json()),
             ("index_keys_pruned", Json::Int(self.index_keys_pruned as i64)),
             (
                 "scanned_assertions",
@@ -59,15 +64,42 @@ impl MemoryGcReport {
 }
 
 /// Archive superseded, rejected, and TTL-expired claims out of active recall indexes while
-/// keeping full immutable assertion records and commit history intact.
-/// Also surfaces active unfiled `unsorted` holding-bucket items so nothing rots silently!
+/// keeping full immutable assertion records and commit history intact, AND enforce the Layer 1
+/// rolling event retention cap (default: 14 days OR 100 MB per repo).
 pub fn gc_archive_stale_claims(
     db: &mut WitnessDB,
     dry_run: bool,
     as_of_ms: Option<u64>,
 ) -> Result<MemoryGcReport, String> {
+    gc_archive_stale_claims_with_limits(
+        db,
+        dry_run,
+        as_of_ms,
+        DEFAULT_EVENT_RETENTION_MS,
+        DEFAULT_EVENT_MAX_BYTES,
+    )
+}
+
+/// Same as [`gc_archive_stale_claims`], with configurable Layer 1 rolling retention limits.
+pub fn gc_archive_stale_claims_with_limits(
+    db: &mut WitnessDB,
+    dry_run: bool,
+    as_of_ms: Option<u64>,
+    event_max_age_ms: u64,
+    event_max_bytes: u64,
+) -> Result<MemoryGcReport, String> {
     db.refresh_from_disk()?;
     let eval_now = as_of_ms.unwrap_or_else(now_ms);
+    let event_prune = if let Some(dir) = db.repo().root_dir() {
+        prune_captured_events(dir, event_max_age_ms, event_max_bytes, dry_run, Some(eval_now))?
+    } else {
+        EventPruneReport {
+            max_age_ms: event_max_age_ms,
+            max_bytes: event_max_bytes,
+            dry_run,
+            ..Default::default()
+        }
+    };
     let _wlock = db.repo_mut().acquire_write_lock()?;
     let tree = db.current_tree()?;
     let all = load_all_assertions(&tree)?;
@@ -110,6 +142,7 @@ pub fn gc_archive_stale_claims(
             unsorted_expired_archived_count: 0,
             unsorted_pending_count,
             unsorted_pending_ids,
+            event_prune,
             dry_run,
         });
     }
@@ -204,6 +237,7 @@ pub fn gc_archive_stale_claims(
         unsorted_expired_archived_count,
         unsorted_pending_count,
         unsorted_pending_ids,
+        event_prune,
         dry_run,
     })
 }
